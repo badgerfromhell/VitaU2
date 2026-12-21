@@ -1,0 +1,32 @@
+// The cube looked up per pixel along the interpolated R, as IDI_CAR_FX's
+// pixel shader samples its cube along the vertex shader's oT0. The six faces
+// are stacked +X to -Z down one 128 x 768 texture and picked by the major
+// axis as Direct3D picks a cube's, the ties to x and then y
+// (`car_envmap::lookup`; the same arithmetic is tested there), read half a
+// texel inside the face (`car_envmap::EDGE`). `uScale` is the shader's 4,
+// times the 2 the weight is stored over and the menu's strength. The blend
+// adds it at the frame's alpha, the texel's texA.
+float4 main(
+    float3 vReflect : TEXCOORD0,
+    float4 vWeight : TEXCOORD1,
+    uniform sampler2D atlas : TEXUNIT0,
+    uniform float uScale) : COLOR
+{
+    float3 r = vReflect;
+    float3 a = abs(r);
+    float3 sgn = step(float3(0.0f, 0.0f, 0.0f), r) * 2.0f - 1.0f;
+    float isx = step(a.y, a.x) * step(a.z, a.x);
+    float isy = (1.0f - isx) * step(a.z, a.y);
+    float isz = 1.0f - isx - isy;
+    float axis_len = isx * a.x + isy * a.y + isz * a.z;
+    float2 st = isx * float2(-sgn.x * r.z, -r.y)
+        + isy * float2(r.x, sgn.y * r.z)
+        + isz * float2(sgn.z * r.x, -r.y);
+    float which = isx * (0.5f - 0.5f * sgn.x)
+        + isy * (2.5f - 0.5f * sgn.y)
+        + isz * (4.5f - 0.5f * sgn.z);
+    float2 uv = st / max(axis_len, 0.000001f) * 0.5f + float2(0.5f, 0.5f);
+    uv = clamp(uv, float2(0.00390625f, 0.00390625f), float2(0.99609375f, 0.99609375f));
+    float3 seen = tex2D(atlas, float2(uv.x, (which + uv.y) / 6.0f)).rgb;
+    return float4(seen * vWeight.rgb * uScale, 1.0f);
+}

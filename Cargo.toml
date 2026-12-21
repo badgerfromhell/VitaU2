@@ -1,0 +1,53 @@
+cargo-features = ["trim-paths"]
+
+[package]
+name = "nfsu2-vita"
+version = "0.91.4"
+edition = "2021"
+build = "build.rs"
+license = "GPL-3.0-or-later"
+
+[dependencies.gizmo-nfs]
+git = "https://github.com/bdrtr/PryHUB"
+package = "gizmo-nfs"
+default-features = false
+
+[target.armv7-sony-vita-newlibeabihf.dependencies.vitasdk-sys]
+version = "0.3.3"
+features = [
+    "SceDisplay_stub",
+    "SceSysmem_stub",
+    "SceAudio_stub",
+    "SceAppMgr_stub",
+    "ScePower_stub",
+    # The power callback and its thread's wait, and the screen kept awake
+    # (`sleep_wake`).
+    "SceKernelThreadMgr_stub",
+    "SceProcessmgr_stub",
+    "SceAudiodec_stub",
+    # LAN play's stack (`net_vita`): the module, `sceNetInit` on the port's
+    # own pool, SceNetCtl's state and address.
+    "SceSysmodule_stub",
+    "SceNet_stub",
+    "SceNetCtl_stub"
+]
+
+# `public`: the build released to players. No Developer pages, one log
+# overwritten each run with nothing personal in it, its own data folder
+# (`build.rs`). The released build's manifest turns it on by default.
+[features]
+public = []
+default = ["public"]
+
+[package.metadata.vita]
+title_id = "NFSU2PORT"
+title_name = "VitaU2"
+assets = "./static"
+# The app version the system shows, the version's first two parts
+# (0.90.x is 00.90). ATTRIBUTE2=12 is cargo-vita's own default, which
+# naming the flags replaces.
+vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=00.91"]
+
+# Build paths (the user name, the cargo cache) never reach the binaries.
+[profile.release]
+trim-paths = "all"

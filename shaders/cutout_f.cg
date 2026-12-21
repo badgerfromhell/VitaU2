@@ -1,0 +1,19 @@
+// The world's alpha-cut materials (foliage, fences, grates) as the original
+// draws them: alpha-tested at ALPHAREF 95 of 255 (the 147 cutout textures'
+// pass state, tools/research-run41-42/LIGHTS.md 1.2), ALPHAFUNC GREATER
+// (0x5C2473, research note N48): a texel at 95 or under writes neither colour nor
+// depth. vita2d's texture-tint program otherwise:
+// the texel times the tint, the tint's colour carrying the world's doubling.
+// Without the test a clear texel claims depth and the fog's layers drawn
+// after it never reach what lies behind (run 0165 mark 1).
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 uTintColor) : COLOR
+{
+    float4 c = tex2D(tex, vTexcoord) * uTintColor;
+    if (c.a <= 0.37254902f) {
+        discard;
+    }
+    return c;
+}

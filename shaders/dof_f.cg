@@ -1,0 +1,16 @@
+// Depth of Field's composite (N86, IDI_DEPTH_OF_FIELD_FX's PS2.0, 0x5CCCD0):
+// the frame and its half-size blur, `full + (blur - full) w`, w the two
+// sides' weights from the frame's alpha, each capped at 0.8. uDof is
+// (DofFalloff, DofOffset1, DofOffset2, 0).
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D blur : TEXUNIT1,
+    uniform float4 uDof) : COLOR
+{
+    float4 full = tex2D(tex, vTexcoord);
+    float4 soft = tex2D(blur, vTexcoord);
+    float beyond = clamp(full.a * uDof.x + uDof.y, 0.0f, 0.8f);
+    float before = clamp(-full.a * uDof.x + uDof.z, 0.0f, 0.8f);
+    return full + (soft - full) * (beyond + before);
+}

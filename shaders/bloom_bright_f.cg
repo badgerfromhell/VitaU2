@@ -1,0 +1,16 @@
+// The original's bright pass (IDI_OVERBRIGHT_FX's ps_1_1; item 57,
+// src/bloom.rs): b = sat(4 (c - OverBrightOffset)), then
+// (b dot(b, OverBrightGreyScale))^2, alpha 0. The offset, uOffset.x, is the
+// cutoff's byte over 255 x 0.5 (0x7FF10C, 0x784260): 205 on the first
+// frame, then 0x5BC180's each frame (N60, src/screen_fx.rs). The grey is
+// 150/255 (0x5C63EB's immediate); the dp3 reads the grey's colour only.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 uOffset) : COLOR
+{
+    float3 c = tex2D(tex, vTexcoord).rgb;
+    float3 b = saturate(4.0f * (c - uOffset.x));
+    float3 lit = b * dot(b, float3(0.58823532f, 0.58823532f, 0.58823532f));
+    return float4(lit * lit, 0.0f);
+}

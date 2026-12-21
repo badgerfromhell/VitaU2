@@ -1,0 +1,27 @@
+// The movies' picture (item 170, src/movie_player.rs): VP6's three planes,
+// full-range Y and 4:2:0 chroma, to colour as the original's MMX path does
+// (0x6FFD4A over 0x7004F7's tables): each chroma term (c - 128) k rounded
+// half away from zero, added to Y, each lane clamped to a byte. The
+// coefficients are the f32s at 0x7C3504, 0x7C3500, 0x7C34FC and 0x7C34F8.
+// The planes are read bilinearly, so between texels the terms come from
+// the filtered chroma; at a texel's centre they are the tables'.
+float term(float c, float k)
+{
+    float t = (c - 128.0f) * k;
+    return sign(t) * floor(abs(t) + 0.5f);
+}
+
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D yPlane : TEXUNIT0,
+    uniform sampler2D uPlane : TEXUNIT1,
+    uniform sampler2D vPlane : TEXUNIT2) : COLOR
+{
+    float y = tex2D(yPlane, vTexcoord).r * 255.0f;
+    float u = tex2D(uPlane, vTexcoord).r * 255.0f;
+    float v = tex2D(vPlane, vTexcoord).r * 255.0f;
+    float b = y + term(u, 1.7719999551773071f);
+    float g = y + term(u, -0.3440999984741211f) + term(v, -0.7141000032424927f);
+    float r = y + term(v, 1.4019999504089355f);
+    return float4(saturate(float3(r, g, b) / 255.0f), 1.0f);
+}

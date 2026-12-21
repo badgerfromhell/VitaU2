@@ -1,0 +1,20 @@
+// The world's opaque faces in one pass (item 62, A3): the texture and the
+// cook's light per vertex together, as IDI_WORLD_FX draws them in one
+// (`mul r0,t0,v0; add r0.xyz,r0,r0`), where the world was drawn plain and
+// its light pass multiplied it again (item 60). `wvp` is the world's
+// view-projection as vita2d's programs take it; stream 0 is the world's
+// textured buffer and stream 1 the light pass's own light buffer, so the
+// geometry is not copied. No depth bias: this pass writes the depth itself.
+void main(
+    float3 aPosition,
+    float2 aTexcoord,
+    float4 aLight,
+    uniform float4x4 wvp,
+    float4 out vPosition : POSITION,
+    float2 out vTexcoord : TEXCOORD0,
+    float4 out vLight : TEXCOORD1)
+{
+    vPosition = mul(float4(aPosition, 1.f), wvp);
+    vTexcoord = aTexcoord;
+    vLight = aLight;
+}

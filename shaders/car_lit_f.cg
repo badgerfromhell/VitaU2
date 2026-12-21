@@ -1,0 +1,44 @@
+// IDI_CAR_FX in one pass (item 62, A6): the texel at the draw's tint, as the
+// plain draw left it; times twice the light per vertex, as the light pass
+// multiplied (item 60); plus the specular at the texel's alpha, texA, as the
+// specular pass added it (DST_ALPHA/ONE over the skin's gloss); plus the
+// cube along the reflected vector at the weight, the scale and texA, as the
+// environment pass added it (item 14, envmap_f.cg, whose lookup this is:
+// the six faces stacked down one 128 x 768 texture, picked by the major
+// axis as Direct3D picks a cube's). Each term saturated as the 8-bit frame
+// saturated it between the passes. The alpha written is texA, as the skin's
+// opaque draw wrote it. Patched with no blend, so it draws opaque.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    float4 vLight : TEXCOORD1,
+    float4 vSpecular : TEXCOORD2,
+    float4 vWeight : TEXCOORD3,
+    float3 vReflect : TEXCOORD4,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D atlas : TEXUNIT1,
+    uniform float4 uTint,
+    uniform float uScale) : COLOR
+{
+    float4 texel = tex2D(tex, vTexcoord);
+    float3 shaded = saturate(texel.rgb * uTint.rgb);
+    shaded = saturate(2.0f * shaded * vLight.rgb);
+    shaded = saturate(shaded + texel.a * vSpecular.rgb);
+    float3 r = vReflect;
+    float3 a = abs(r);
+    float3 sgn = step(float3(0.0f, 0.0f, 0.0f), r) * 2.0f - 1.0f;
+    float isx = step(a.y, a.x) * step(a.z, a.x);
+    float isy = (1.0f - isx) * step(a.z, a.y);
+    float isz = 1.0f - isx - isy;
+    float axis_len = isx * a.x + isy * a.y + isz * a.z;
+    float2 st = isx * float2(-sgn.x * r.z, -r.y)
+        + isy * float2(r.x, sgn.y * r.z)
+        + isz * float2(sgn.z * r.x, -r.y);
+    float which = isx * (0.5f - 0.5f * sgn.x)
+        + isy * (2.5f - 0.5f * sgn.y)
+        + isz * (4.5f - 0.5f * sgn.z);
+    float2 uv = st / max(axis_len, 0.000001f) * 0.5f + float2(0.5f, 0.5f);
+    uv = clamp(uv, float2(0.00390625f, 0.00390625f), float2(0.99609375f, 0.99609375f));
+    float3 seen = tex2D(atlas, float2(uv.x, (which + uv.y) / 6.0f)).rgb;
+    shaded = saturate(shaded + texel.a * seen * vWeight.rgb * uScale);
+    return float4(shaded, texel.a);
+}

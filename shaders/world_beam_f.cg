@@ -1,0 +1,26 @@
+// The original's sat(2 t0 (v0 + t1 t2 HeadlightColor)) in one pass (item
+// 62, A4): v0 the light per vertex at the World light level uTint.rgb, t1
+// HEADLIGHTS projected from the lamps, t2 the 64-texel clip by depth,
+// `uColour` the bulb's colour at that level with the clip's scale in w, as
+// the pool's own program takes them (pool_f.cg). The alpha as world_lit_f.cg
+// writes it. Patched with no blend, so it draws opaque.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    float4 vLight : TEXCOORD1,
+    float4 vBeam : TEXCOORD2,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D headlights : TEXUNIT1,
+    uniform sampler2D clip : TEXUNIT2,
+    uniform float4 uTint,
+    uniform float4 uColour) : COLOR
+{
+    float4 texel = tex2D(tex, vTexcoord);
+    // Behind the lamps the clip is dark, so the guard only keeps the
+    // division finite.
+    float depth = max(vBeam.w, 0.001f);
+    float3 beam = tex2D(headlights, vBeam.xy / depth).rgb;
+    float fall = tex2D(clip, float2(uColour.w * vBeam.w + 0.5f, 0.5f)).r;
+    float3 shaded = saturate(
+        2.0f * texel.rgb * (vLight.rgb * uTint.rgb + beam * fall * uColour.rgb));
+    return float4(shaded, texel.a * vLight.a * uTint.a);
+}

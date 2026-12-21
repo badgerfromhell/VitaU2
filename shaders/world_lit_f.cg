@@ -1,0 +1,17 @@
+// IDI_WORLD_FX's one pass: sat(2 t0 v0), v0 the cook's light per vertex
+// and uTint.rgb the World light level the opaque pass drew at (item 62, A3).
+// Patched with no blend, so GXM draws it opaque and the tile's hidden
+// surface removal applies. uTint.a weighs the alpha written: 1 on a road or
+// a shop's floor, whose t0.a v0.a is the reflectivity IDI_WORLDREFLECT_FX
+// adds the mirrored coronas at (item 57), 0 elsewhere while the reflection
+// is on, so the frame keeps 0 there as the clear left it.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    float4 vLight : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 uTint) : COLOR
+{
+    float4 texel = tex2D(tex, vTexcoord);
+    float3 shaded = saturate(2.0f * texel.rgb * vLight.rgb * uTint.rgb);
+    return float4(shaded, texel.a * vLight.a * uTint.a);
+}

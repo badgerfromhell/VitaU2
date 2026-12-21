@@ -1,0 +1,43 @@
+// Enhanced Contrast (0x870D00), the screen effects' layer 3: technique 0 of
+// the original's SCREENFILTER (0x5C68D0) in one program, each of its three
+// passes stored to 8 bits as its target was (src/screen_contrast.rs pixel(),
+// the reference). TEXUNIT0 the frame, 1 the 32 x 32 gain map, 2 the ramp
+// (256 x 1, read along its length; the original's is 1 x 256). uTint is the
+// TintColor (its colour by the gain, the input in alpha), uScale.x the
+// SaturationScale.
+float4 store8(float4 x)
+{
+    return floor(saturate(x) * 255.0 + 0.5) / 255.0;
+}
+
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D frame : TEXUNIT0,
+    uniform sampler2D gainMap : TEXUNIT1,
+    uniform sampler2D rampMap : TEXUNIT2,
+    uniform float4 uTint,
+    uniform float4 uScale) : COLOR
+{
+    // Pass 0: each channel through its curve, the luminance through the
+    // fourth, towards the curves where the luminance's curve is low.
+    float4 s = tex2D(frame, vTexcoord);
+    float lum = dot(s.rgb, float3(0.3, 0.59, 0.11));
+    float4 a = tex2D(gainMap, float2(lum, s.r));
+    float4 b = tex2D(gainMap, float2(s.g, s.b));
+    float w = saturate(1.0 - a.a);
+    float iw = 1.0 - w;
+    float4 p0 = store8(float4(
+        s.r * iw + a.r * w,
+        s.g * iw + b.g * w,
+        s.b * iw + b.b * w,
+        a.r * iw + a.a * w));
+    // Pass 1: the tint where red or green leads blue.
+    float lead = (p0.r - p0.g >= 0.0) ? p0.r : p0.g;
+    float w1 = saturate(1.0 - (lead - p0.b)) * uScale.x;
+    float4 p1 = store8(float4(w1 * uTint.rgb + p0.rgb, p0.a));
+    // Pass 2: blue through the ramp, towards pass 0's luminance curve.
+    float ramped = tex2D(rampMap, float2(p1.b, 0.5)).b;
+    float w2 = 1.0 - uTint.a;
+    float base = p1.a * uTint.a;
+    return float4(base + p1.r * w2, base + p1.g * w2, base + ramped * w2, uTint.a + w2 * w2);
+}

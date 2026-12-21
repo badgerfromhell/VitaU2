@@ -1,0 +1,537 @@
+<title>NFSU2 PC Drive Runtime</title>
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#05070b;color:#f3f6fb;font:14px/1.35 system-ui,sans-serif}
+#gl{display:block;width:100%;height:100%;outline:none}
+#hud{position:fixed;left:18px;top:18px;min-width:310px;padding:13px 15px;border:1px solid #ffffff2b;border-radius:8px;background:#07101bd9;box-shadow:0 8px 30px #0009;white-space:pre-line;pointer-events:none}
+#title{font-size:17px;font-weight:700;color:#7fffd4;margin-bottom:6px}
+#help{position:fixed;right:18px;bottom:18px;padding:11px 14px;border:1px solid #ffffff24;border-radius:8px;background:#07101bcf;text-align:right;pointer-events:none}
+#drive-hud{position:fixed;left:18px;bottom:18px;display:grid;grid-template-columns:auto auto;align-items:end;gap:2px 15px;min-width:185px;padding:10px 14px;border:1px solid #ffffff30;border-radius:9px;background:#07101be3;box-shadow:0 8px 28px #0009;pointer-events:none;font-variant-numeric:tabular-nums}
+#speed-value{font-size:38px;line-height:.9;font-weight:750;letter-spacing:-1px}#speed-unit{align-self:end;color:#aeb9c7;font-size:12px;text-transform:uppercase}#gear-value{font-size:27px;line-height:1;color:#7fffd4;font-weight:750}#rpm-value{color:#ffd166;font-size:14px;font-weight:650}.drive-label{color:#8d9baa;font-size:10px;letter-spacing:.12em;text-transform:uppercase}
+#diagnostic{display:none;position:fixed;right:18px;top:18px;max-width:390px;padding:11px 14px;border:1px solid #ffffff24;border-radius:8px;background:#07101be8;white-space:pre-line;pointer-events:none}
+#tuning{display:none;position:fixed;right:18px;top:18px;width:min(390px,calc(100vw - 36px));max-height:calc(100vh - 36px);overflow:auto;padding:14px;border:1px solid #7fffd455;border-radius:9px;background:#07101bf2;box-shadow:0 10px 36px #000b}
+#tuning.open{display:block}
+#tuning h2{margin:0 0 4px;color:#7fffd4;font-size:17px}
+#tuning p{margin:0 0 10px;color:#c8d0dc;font-size:12px}
+.tune-row{display:grid;grid-template-columns:1fr 145px 52px;align-items:center;gap:8px;margin:7px 0}
+.tune-row input{width:100%}.tune-row output{text-align:right;font-variant-numeric:tabular-nums;color:#ffd166}
+.tune-actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.tune-actions button{border:1px solid #ffffff35;border-radius:5px;background:#172635;color:#fff;padding:7px 9px;cursor:pointer}
+#tune-report{margin-top:9px;color:#9fd7c5;font-size:11px;overflow-wrap:anywhere}
+#status{color:#ffd166;margin-top:4px}
+#error{display:none;position:fixed;inset:20px;padding:20px;background:#24080a;color:#ffb4b4;border:1px solid #ff6262;white-space:pre-wrap;overflow:auto}
+</style>
+<canvas id="gl" tabindex="0"></canvas>
+<div id="hud"><div id="title">NFSU2 PC DRIVE RUNTIME</div><div id="readout">Loading original assets…</div><div id="status"></div></div>
+<div id="drive-hud"><div><span id="speed-value">0</span> <span id="speed-unit">km/h</span></div><div><span class="drive-label">gear</span> <span id="gear-value">1</span></div><div id="rpm-value">800 rpm</div><div class="drive-label">stock telemetry</div></div>
+<div id="help">W / ↑ throttle · S / ↓ brake then reverse · automatic gearbox<br>A / ← steer left · D / → steer right · Space rear handbrake<br>Gamepad: left stick steer · RT throttle · LT brake/reverse · A/Cross handbrake<br>Drag: orbit · Wheel: zoom · C: chassis/motion chase · R: reset car<br>T: handling tune · M: diagnostics/car mapping · B: body-collision source</div>
+<div id="diagnostic"></div>
+<div id="tuning"><h2>LIVE HANDLING TUNE</h2><p>Experimental multipliers over the decoded stock 240SX. Saved in this browser; stock data is never changed. Tyre alignment is a load/grip-limited test response, not decoded caster. Signed pitch, roll, and sway-bar values deliberately allow negative tests; +1 is the normal force direction.</p><div id="tune-controls"></div><div class="tune-actions"><button id="tune-road-grip">Road-grip preset</button><button id="tune-stable">Stable chassis</button><button id="tune-front-track">Front-track test</button><button id="tune-baseline">All 1.00</button><button id="tune-copy">Copy values</button><button id="tune-close">Close</button></div><div id="tune-report"></div></div>
+<div id="error"></div>
+<script>
+'use strict';
+const canvas=document.getElementById('gl'),readout=document.getElementById('readout'),status=document.getElementById('status'),diagnostic=document.getElementById('diagnostic'),tuningPanel=document.getElementById('tuning'),tuneControls=document.getElementById('tune-controls'),tuneReport=document.getElementById('tune-report'),speedValue=document.getElementById('speed-value'),gearValue=document.getElementById('gear-value'),rpmValue=document.getElementById('rpm-value'),errorBox=document.getElementById('error');
+function fail(message){errorBox.style.display='block';errorBox.textContent=String(message);throw new Error(message)}
+addEventListener('error',event=>{errorBox.style.display='block';errorBox.textContent=event.message});
+addEventListener('unhandledrejection',event=>{errorBox.style.display='block';errorBox.textContent=String(event.reason)});
+const gl=canvas.getContext('webgl',{antialias:true,alpha:false});
+if(!gl)fail('WebGL is unavailable. Enable browser hardware acceleration.');
+
+const vertexSource=`
+attribute vec3 aPosition;
+attribute vec3 aNormal;
+attribute vec2 aUv;
+uniform mat4 uViewProjection;
+uniform mat4 uModel;
+varying vec3 vNormal;
+varying vec2 vUv;
+void main(){
+  vec4 world=uModel*vec4(aPosition,1.0);
+  gl_Position=uViewProjection*world;
+  vNormal=mat3(uModel)*aNormal;
+  vUv=aUv;
+}`;
+const fragmentSource=`
+precision mediump float;
+uniform vec3 uColor;
+uniform sampler2D uTexture;
+uniform float uUseTexture;
+uniform float uAlphaScale;
+uniform float uUseAlpha;
+varying vec3 vNormal;
+varying vec2 vUv;
+void main(){
+  vec4 tex=mix(vec4(1.0),texture2D(uTexture,vUv),uUseTexture);
+  float alpha=mix(1.0,tex.a,uUseAlpha);
+  if(alpha<0.28)discard;
+  vec3 normal=normalize(vNormal);
+  vec3 sun=normalize(vec3(-0.42,0.55,0.72));
+  float diffuse=max(dot(normal,sun),0.0);
+  float light=0.34+diffuse*0.66;
+  gl_FragColor=vec4(tex.rgb*uColor*light,alpha*uAlphaScale);
+}`;
+function compile(type,source){const shader=gl.createShader(type);gl.shaderSource(shader,source);gl.compileShader(shader);if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS))fail(gl.getShaderInfoLog(shader));return shader}
+const program=gl.createProgram();
+gl.attachShader(program,compile(gl.VERTEX_SHADER,vertexSource));
+gl.attachShader(program,compile(gl.FRAGMENT_SHADER,fragmentSource));
+gl.linkProgram(program);
+if(!gl.getProgramParameter(program,gl.LINK_STATUS))fail(gl.getProgramInfoLog(program));
+gl.useProgram(program);
+const loc={position:gl.getAttribLocation(program,'aPosition'),normal:gl.getAttribLocation(program,'aNormal'),uv:gl.getAttribLocation(program,'aUv'),vp:gl.getUniformLocation(program,'uViewProjection'),model:gl.getUniformLocation(program,'uModel'),color:gl.getUniformLocation(program,'uColor'),texture:gl.getUniformLocation(program,'uTexture'),useTexture:gl.getUniformLocation(program,'uUseTexture'),alphaScale:gl.getUniformLocation(program,'uAlphaScale'),useAlpha:gl.getUniformLocation(program,'uUseAlpha')};
+
+function makeBuffer(data,size){const value=gl.createBuffer(),array=data instanceof Float32Array?data:new Float32Array(data);gl.bindBuffer(gl.ARRAY_BUFFER,value);gl.bufferData(gl.ARRAY_BUFFER,array,gl.STATIC_DRAW);return{value,size}}
+function prepareBatch(batch){batch.positionBuffer=makeBuffer(batch.positions,3);batch.normalBuffer=makeBuffer(batch.normals,3);batch.uvBuffer=makeBuffer(batch.uvs,2);batch.count=batch.positions.length/3;delete batch.positions;delete batch.normals;delete batch.uvs}
+function rgbaFromBase64(text){const raw=atob(text),bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);return bytes}
+function powerOfTwo(value){return value>0&&(value&(value-1))===0}
+function textHash(text){let value=2166136261;for(let i=0;i<text.length;i++){value^=text.charCodeAt(i);value=Math.imul(value,16777619)}return value>>>0}
+function classifyAlpha(bytes){let clear=0,partial=0,opaque=0;for(let i=3;i<bytes.length;i+=4){const alpha=bytes[i];if(alpha<=8)clear++;else if(alpha>=247)opaque++;else partial++}const pixels=Math.max(1,clear+partial+opaque);if(opaque/pixels>=.995)return'opaque';if((clear+opaque)/pixels>=.98)return'cutout';if(opaque/pixels<.05)return'mostly transparent';return'blended'}
+function prepareTexture(source){const bytes=rgbaFromBase64(source.rgba),texture=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,texture);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,source.width,source.height,0,gl.RGBA,gl.UNSIGNED_BYTE,bytes);if(powerOfTwo(source.width)&&powerOfTwo(source.height)){gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.REPEAT)}else{gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE)}gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);const name=(source.name||'').toUpperCase(),effect=name.includes('SFX_')||name.includes('GLOW')||name.includes('FLARE'),alphaClass=classifyAlpha(bytes),transparent=effect||alphaClass==='blended'||alphaClass==='mostly transparent';return{value:texture,name:source.name||'',hash:(source.hash??textHash(source.name||''))>>>0,format:source.format||'unknown',alphaClass,effect,transparent,alphaScale:effect ? .35 : 1}}
+function prepareTextures(sources){return sources.map(prepareTexture)}
+function prepareAsset(batches,textures){for(const batch of batches)prepareBatch(batch);return{batches,textures:prepareTextures(textures),cull:false}}
+function mirroredWheelBatches(batches){return batches.map(batch=>{const positions=Array.from(batch.positions),normals=Array.from(batch.normals),uvs=Array.from(batch.uvs);for(let vertex=0;vertex<positions.length/3;vertex++){positions[vertex*3+1]*=-1;normals[vertex*3+1]*=-1}for(let triangle=0;triangle<positions.length/9;triangle++)for(const [values,size] of [[positions,3],[normals,3],[uvs,2]]){const left=(triangle*3+1)*size,right=(triangle*3+2)*size;for(let axis=0;axis<size;axis++)[values[left+axis],values[right+axis]]=[values[right+axis],values[left+axis]]}return{...batch,positions,normals,uvs}})}
+function nextFrame(){return new Promise(resolve=>requestAnimationFrame(resolve))}
+function preparationBudget(){return{sliceStart:performance.now(),slices:0,maxSlice:0}}
+async function yieldPreparation(budget,force=false){const elapsed=performance.now()-budget.sliceStart;if(!force&&elapsed<5)return;budget.maxSlice=Math.max(budget.maxSlice,elapsed);budget.slices++;await nextFrame();budget.sliceStart=performance.now()}
+async function prepareAssetAsync(batches,textures,budget){const preparedTextures=[];for(const source of textures){preparedTextures.push(prepareTexture(source));await yieldPreparation(budget)}for(const batch of batches){prepareBatch(batch);await yieldPreparation(budget)}return{batches,textures:preparedTextures,cull:false}}
+function destroyAsset(asset){if(!asset)return;for(const batch of asset.batches){gl.deleteBuffer(batch.positionBuffer.value);gl.deleteBuffer(batch.normalBuffer.value);gl.deleteBuffer(batch.uvBuffer.value)}for(const texture of asset.textures)gl.deleteTexture(texture.value)}
+function collisionDebugColor(role,bucket){const shade=bucket*.012;switch(role){case 1:return[.08+shade,.24+shade,.96];case 2:return[.98,.72+shade*.4,.08+shade];case 3:return[.94,.08+shade,.04+shade];default:return[.04+shade,.72+shade,.88]}}
+function prepareCollisionDebugAsset(layer){const batches=[];for(const [role,roleBuckets] of PcDriveCollision.debugGeometryByRole(layer).entries())for(const [bucket,positions] of roleBuckets.entries()){if(!positions.length)continue;const normals=[],uvs=[];for(let at=0;at<positions.length;at+=9){const a=positions.slice(at,at+3),b=positions.slice(at+3,at+6),c=positions.slice(at+6,at+9),normal=normalize(cross([b[0]-a[0],b[1]-a[1],b[2]-a[2]],[c[0]-a[0],c[1]-a[1],c[2]-a[2]]));normals.push(...normal,...normal,...normal);uvs.push(0,0,0,0,0,0)}const batch={texture:-1,color:collisionDebugColor(role,bucket),alphaMode:0,positions,normals,uvs};prepareBatch(batch);batches.push(batch)}return{batches,textures:[]}}
+
+const surfaceCellSize=24;
+function cellKey(x,y){return`${x},${y}`}
+function addSurfaceTriangle(layer,triangle,minUp){const values=layer.values,at=triangle*9,x0=values[at],y0=values[at+1],z0=values[at+2],x1=values[at+3],y1=values[at+4],z1=values[at+5],x2=values[at+6],y2=values[at+7],z2=values[at+8],ab=[x1-x0,y1-y0,z1-z0],ac=[x2-x0,y2-y0,z2-z0];let normal=normalize(cross(ab,ac));if(normal[2]<0)normal=normal.map(value=>-value);layer.normals[triangle*3]=normal[0];layer.normals[triangle*3+1]=normal[1];layer.normals[triangle*3+2]=normal[2];if(normal[2]<minUp)return;const minX=Math.floor(Math.min(x0,x1,x2)/surfaceCellSize),maxX=Math.floor(Math.max(x0,x1,x2)/surfaceCellSize),minY=Math.floor(Math.min(y0,y1,y2)/surfaceCellSize),maxY=Math.floor(Math.max(y0,y1,y2)/surfaceCellSize);for(let y=minY;y<=maxY;y++)for(let x=minX;x<=maxX;x++){const key=cellKey(x,y);if(!layer.cells.has(key))layer.cells.set(key,[]);layer.cells.get(key).push(triangle)}}
+function prepareSurfaceLayer(values,minUp,priorities=[],textures=[],sourceIds=[],sourceLabels=[]){const layer={values,cells:new Map(),normals:new Float32Array(values.length/3),priorities,textures,sourceIds,sourceLabels};for(let triangle=0;triangle<values.length/9;triangle++)addSurfaceTriangle(layer,triangle,minUp);return layer}
+async function prepareSurfaceLayerAsync(values,minUp,priorities=[],textures=[],sourceIds=[],sourceLabels=[],budget){const layer={values,cells:new Map(),normals:new Float32Array(values.length/3),priorities,textures,sourceIds,sourceLabels};for(let triangle=0;triangle<values.length/9;triangle++){addSurfaceTriangle(layer,triangle,minUp);if((triangle&511)===511)await yieldPreparation(budget)}return layer}
+async function prepareWorld(model){const budget=preparationBudget();streamPhase='textures and render batches';model.asset=await prepareAssetAsync(model.world,model.textures,budget);model.asset.cull=true;streamPhase='drive support index';model.visualSurfaceLayer=await prepareSurfaceLayerAsync(model.surfaces||[],.12,model.surfacePriorities||[],model.surfaceTextures||[],model.surfaceSourceIds||[],model.surfaceSources||[],budget);model.collisionSurfaceLayer=await prepareSurfaceLayerAsync(model.collisionSurfaces||[],.12,[],[],[],[],budget);streamPhase='body collision index';model.collisionObstacleLayer=PcDriveCollision.prepareObstacleLayerAsync?await PcDriveCollision.prepareObstacleLayerAsync(model.collisionGeometry||[],model.collisionSourceIds||[],model.collisionSources||[],'original',model.surfaces||[],model.routes||[],[],[],()=>yieldPreparation(budget)):PcDriveCollision.prepareObstacleLayer(model.collisionGeometry||[],model.collisionSourceIds||[],model.collisionSources||[],'original',model.surfaces||[],model.routes||[]);model.visualObstacleLayer=PcDriveCollision.prepareObstacleLayerAsync?await PcDriveCollision.prepareObstacleLayerAsync(model.visualCollisionGeometry||[],model.visualCollisionSourceIds||[],model.visualCollisionSources||[],'visual',model.surfaces||[],model.routes||[],model.visualCollisionSourceRoles||[],model.visualCollisionSourceSemantics||[],()=>yieldPreparation(budget)):PcDriveCollision.prepareObstacleLayer(model.visualCollisionGeometry||[],model.visualCollisionSourceIds||[],model.visualCollisionSources||[],'visual',model.surfaces||[],model.routes||[],model.visualCollisionSourceRoles||[],model.visualCollisionSourceSemantics||[]);model.collisionDebug={original:null,visual:null};model.prepareStats={slices:budget.slices,maxSlice:budget.maxSlice};streamPhase='prepared';return model}
+function destroyWorld(world){if(!world)return;destroyAsset(world.asset);destroyAsset(world.collisionDebug?.original);destroyAsset(world.collisionDebug?.visual)}
+function heightOnTriangle(layer,triangle,x,y){const at=triangle*9,values=layer.values,ax=values[at],ay=values[at+1],az=values[at+2],bx=values[at+3],by=values[at+4],bz=values[at+5],cx=values[at+6],cy=values[at+7],cz=values[at+8],v0x=bx-ax,v0y=by-ay,v1x=cx-ax,v1y=cy-ay,v2x=x-ax,v2y=y-ay,den=v0x*v1y-v1x*v0y;if(Math.abs(den)<1e-7)return null;const u=(v2x*v1y-v1x*v2y)/den,v=(v0x*v2y-v2x*v0y)/den,w=1-u-v;if(u<-.001||v<-.001||w<-.001)return null;return az*w+bz*u+cz*v}
+function surfaceContactLayer(layer,x,y,reference,stepUp=1.5,drop=2.5){const list=layer.cells.get(cellKey(Math.floor(x/surfaceCellSize),Math.floor(y/surfaceCellSize)));if(!list)return null;let best=null;for(const triangle of list){const height=heightOnTriangle(layer,triangle,x,y);if(height===null||height>reference+stepUp||height<reference-drop||best&&height<=best.height)continue;const at=triangle*3,sourceId=layer.sourceIds[triangle]??-1;best={height,normal:[layer.normals[at],layer.normals[at+1],layer.normals[at+2]],priority:layer.priorities[triangle]??0,texture:layer.textures[triangle]??0,source:layer.sourceLabels[sourceId]||'',triangle}}return best}
+function surfaceContactCandidates(layer,x,y,reference,stepUp,drop,kind){const list=layer.cells.get(cellKey(Math.floor(x/surfaceCellSize),Math.floor(y/surfaceCellSize)));if(!list)return[];const candidates=[];for(const triangle of list){const height=heightOnTriangle(layer,triangle,x,y);if(height===null||height>reference+stepUp||height<reference-drop)continue;const at=triangle*3,sourceId=layer.sourceIds[triangle]??-1;candidates.push({height,normal:[layer.normals[at],layer.normals[at+1],layer.normals[at+2]],priority:layer.priorities[triangle]??0,texture:layer.textures[triangle]??0,source:layer.sourceLabels[sourceId]||'',triangle,kind})}return candidates}
+function surfaceContactAny(x,y,reference,stepUp=1.5,drop=2.5,previous=null){const visual=surfaceContactCandidates(activeWorld.visualSurfaceLayer,x,y,reference,stepUp,drop,'visual'),original=surfaceContactCandidates(activeWorld.collisionSurfaceLayer,x,y,reference,Math.min(stepUp,.7),Math.min(drop,1.4),'original').filter(candidate=>candidate.normal[2]>=.9||visual.some(surface=>Math.abs(surface.height-candidate.height)<=.45&&dot(surface.normal,candidate.normal)>.88));return PcDriveHandling.selectStableSurfaceContact([...visual,...original],previous,{maxRise:.14,maxDrop:drop})}
+
+function bindAttribute(location,buffer){gl.bindBuffer(gl.ARRAY_BUFFER,buffer.value);gl.enableVertexAttribArray(location);gl.vertexAttribPointer(location,buffer.size,gl.FLOAT,false,0,0)}
+function identity(){return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])}
+function perspective(fov,aspect,near,far){const f=1/Math.tan(fov/2),nf=1/(near-far);return new Float32Array([f/aspect,0,0,0,0,f,0,0,0,0,(far+near)*nf,-1,0,0,2*far*near*nf,0])}
+function normalize(v){const n=Math.hypot(...v)||1;return v.map(x=>x/n)}
+function cross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]}
+function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
+function lookAt(eye,center,up){const z=normalize(eye.map((x,i)=>x-center[i])),x=normalize(cross(up,z)),y=cross(z,x);return new Float32Array([x[0],y[0],z[0],0,x[1],y[1],z[1],0,x[2],y[2],z[2],0,-dot(x,eye),-dot(y,eye),-dot(z,eye),1])}
+function multiply(a,b){const out=new Float32Array(16);for(let col=0;col<4;col++)for(let row=0;row<4;row++){let sum=0;for(let k=0;k<4;k++)sum+=a[k*4+row]*b[col*4+k];out[col*4+row]=sum}return out}
+function rayBoxDistance(origin,direction,min,max){let near=0,far=Infinity;for(let axis=0;axis<3;axis++){const low=Math.min(min[axis],max[axis]),high=Math.max(min[axis],max[axis]);if(Math.abs(direction[axis])<1e-6){if(origin[axis]<low||origin[axis]>high)return null;continue}let a=(low-origin[axis])/direction[axis],b=(high-origin[axis])/direction[axis];if(a>b)[a,b]=[b,a];near=Math.max(near,a);far=Math.min(far,b);if(near>far)return null}return far>=0?near:null}
+function renderSourceAlongRay(world,eye,target){const direction=normalize(target.map((value,index)=>value-eye[index]));let best=null;for(const source of world?.renderSources||[]){const distance=rayBoxDistance(eye,direction,source.min,source.max);if(distance===null||distance>1800||best&&distance>=best.distance)continue;best={distance,source}}return best}
+function chassisPose(car){const frame=PcDriveHandling.chassisFrame(car);return{...frame,height:car.z,pitch:car.pitch,roll:car.roll}}
+function carMatrix(car){const pose=chassisPose(car),f=pose.forward,l=pose.left,u=pose.up;return new Float32Array([f[0],f[1],f[2],0,l[0],l[1],l[2],0,u[0],u[1],u[2],0,car.x,car.y,pose.height+carModel.groundOffset,1])}
+function wheelMatrix(car,index){const pose=chassisPose(car),f=pose.forward,l=pose.left,u=pose.up,mount=carModel.wheelContacts[index],reference=PcDriveHandling.wheelReferencePoints(car,carModel.wheelContacts,carModel.groundOffset)[index],steer=car.wheelStates?.[index]?.steerAngle||0,spin=(car.wheelRotations?.[index]||0)*(mount[1]>0?-1:1),suspension=car.suspensionOffsets?.[index]||0,cs=Math.cos(steer),ss=Math.sin(steer),cw=Math.cos(spin),sw=Math.sin(spin),scale=mount[3]/Math.max(.001,carModel.wheelSourceRadius||1),local=[[cs*cw,ss*cw,-sw],[-ss,cs,0],[cs*sw,ss*sw,cw]],world=local.map(axis=>[f[0]*axis[0]+l[0]*axis[1]+u[0]*axis[2],f[1]*axis[0]+l[1]*axis[1]+u[1]*axis[2],f[2]*axis[0]+l[2]*axis[1]+u[2]*axis[2]]).map(axis=>axis.map(value=>value*scale)),hubOffset=mount[3]+suspension,origin=[reference.x+u[0]*hubOffset,reference.y+u[1]*hubOffset,reference.z+u[2]*hubOffset];return new Float32Array([world[0][0],world[0][1],world[0][2],0,world[1][0],world[1][1],world[1][2],0,world[2][0],world[2][1],world[2][2],0,origin[0],origin[1],origin[2],1])}
+function drawCar(diagnosticMode=materialDiagnostic){drawBatches(carAsset,carMatrix(car),diagnosticMode);if(wheelAsset)for(let index=0;index<carModel.wheelContacts.length;index++)drawBatches(carModel.wheelContacts[index][1]>0?mirroredWheelAsset:wheelAsset,wheelMatrix(car,index),diagnosticMode)}
+const linePosition=gl.createBuffer(),lineNormal=gl.createBuffer(),lineUv=gl.createBuffer();
+function drawLines(positions,color,model=identity()){if(!positions.length)return;gl.disable(gl.CULL_FACE);gl.disable(gl.BLEND);gl.depthMask(true);gl.uniformMatrix4fv(loc.model,false,model);const count=positions.length/3,normals=new Float32Array(count*3),uvs=new Float32Array(count*2);for(let index=0;index<count;index++)normals[index*3+2]=1;for(const [location,buffer,data,size] of [[loc.position,linePosition,new Float32Array(positions),3],[loc.normal,lineNormal,normals,3],[loc.uv,lineUv,uvs,2]]){gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,data,gl.DYNAMIC_DRAW);gl.enableVertexAttribArray(location);gl.vertexAttribPointer(location,size,gl.FLOAT,false,0,0)}gl.uniform3fv(loc.color,color);gl.uniform1f(loc.alphaScale,1);gl.uniform1f(loc.useAlpha,0);gl.uniform1f(loc.useTexture,0);gl.drawArrays(gl.LINES,0,count)}
+function boxLines(min,max){const p=[[min[0],min[1],min[2]],[max[0],min[1],min[2]],[max[0],max[1],min[2]],[min[0],max[1],min[2]],[min[0],min[1],max[2]],[max[0],min[1],max[2]],[max[0],max[1],max[2]],[min[0],max[1],max[2]]],edges=[[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];return edges.flatMap(([a,b])=>[...p[a],...p[b]])}
+function crossLines(point,size=.16){return[point[0]-size,point[1],point[2],point[0]+size,point[1],point[2],point[0],point[1]-size,point[2],point[0],point[1]+size,point[2],point[0],point[1],point[2]-size,point[0],point[1],point[2]+size]}
+function drawArrow(origin,vector,color){
+  const magnitude=Math.hypot(...vector);
+  if(magnitude<.035)return;
+  const scale=Math.min(1,4.5/magnitude),shaft=vector.map(value=>value*scale);
+  const direction=shaft.map(value=>value/(Math.hypot(...shaft)||1));
+  const end=origin.map((value,index)=>value+shaft[index]);
+  let side=normalize(cross(direction,[0,0,1]));
+  if(Math.abs(direction[2])>.92)side=[1,0,0];
+  const back=end.map((value,index)=>value-direction[index]*.42);
+  const left=back.map((value,index)=>value+side[index]*.23);
+  const right=back.map((value,index)=>value-side[index]*.23);
+  drawLines([...origin,...end,...end,...left,...end,...right],color);
+}
+const forceDisplay={};
+function displayedForce(name,target,response=.18){const previous=forceDisplay[name]||target;const value=target.map((item,index)=>previous[index]+(item-previous[index])*response);forceDisplay[name]=value;return value}
+function drawCarForces(){
+  const roof=car.z+(carModel.groundOffset||0)+(carModel.bodyGeometryBounds?.max?.[2]??(carModel.body?.[2]||1.3))+.85;
+  const heading=car.heading||0,c=Math.cos(heading),s=Math.sin(heading);
+  const origin=(forward,left)=>[car.x+c*forward-s*left,car.y+s*forward+c*left,roof];
+  const frontWheels=(car.wheelStates||[]).slice(0,2);
+  const wheelAngle=frontWheels.length
+    ?frontWheels.reduce((sum,wheel)=>sum+(wheel.steerAngle||0),0)/frontWheels.length:0;
+  const wheelDirection=[Math.cos(heading+wheelAngle)*2.1,Math.sin(heading+wheelAngle)*2.1,0];
+  const velocity=displayedForce('velocity',[car.velocityX||0,car.velocityY||0,car.vz||0].map(value=>value*.12),.28);
+  const sideways=[-s*(car.lateralSpeed||0)*.28,c*(car.lateralSpeed||0)*.28,0];
+  const push=[c*(car.engineForce||0)/4200,s*(car.engineForce||0)/4200,0];
+  const tyreSide=[-s*(car.forceY||0)/4200,c*(car.forceY||0)/4200,0];
+  const net=[(c*(car.forceX||0)-s*(car.forceY||0))/4200,
+    (s*(car.forceX||0)+c*(car.forceY||0))/4200,0];
+  const gravityScale=2.1*(tuning.gravity??1);
+  const supported=displayedForce('support',[0,0,2.1*(car.normalLoads||[]).reduce((sum,value)=>sum+value,0)/Math.max(1,carModel.mass*9.81)],.12);
+  drawArrow(origin(.45,.62),wheelDirection,[1,1,1]);
+  drawArrow(origin(.45,-.62),velocity,[.1,1,1]);
+  drawArrow(origin(-.42,.9),sideways,[.72,.2,1]);
+  drawArrow(origin(.42,.9),push,[1,.55,.05]);
+  drawArrow(origin(-.42,-.9),tyreSide,[1,.1,.62]);
+  drawArrow(origin(.42,-.9),net,[1,.12,.08]);
+  drawArrow(origin(0,-.28),[0,0,-gravityScale],[.15,.38,1]);
+  drawArrow(origin(0,.28),supported,[.15,1,.25]);
+  drawArrow(origin(-.62,0),[0,0,(car.vz||0)*.22],[1,.9,.08]);
+}
+function drawCarMapping(){const decoded=carModel.bodyGeometryBounds;if(decoded)drawLines(boxLines(decoded.min,decoded.max),[.1,1,.42],carMatrix(car));const body=carModel.body||[4.52,1.69,1.29],offset=carModel.groundOffset||0,physicalMin=[-body[0]/2,-body[1]/2,.18-offset],physicalMax=[body[0]/2,body[1]/2,Math.min(body[2],1.18)-offset];drawLines(boxLines(physicalMin,physicalMax),[1,.72,.08],carMatrix(car));const frame=PcDriveHandling.chassisFrame(car),references=PcDriveHandling.wheelReferencePoints(car,carModel.wheelContacts,carModel.groundOffset),lines=[];for(const reference of references){const suspension=car.suspensionOffsets?.[reference.index]||0,radius=carModel.wheelContacts[reference.index][3],hub=[reference.x+frame.up[0]*(radius+suspension),reference.y+frame.up[1]*(radius+suspension),reference.z+frame.up[2]*(radius+suspension)];lines.push(reference.x,reference.y,reference.z,hub[0],hub[1],hub[2],...crossLines(reference,.13))}drawLines(lines,[1,.12,.76]);drawCarForces()}
+const diagnosticModes=['normal','alpha categories','texture hashes','collision tattletale','car mapping'];
+const requestedDiagnostic=new URLSearchParams(location.search).get('materialDebug');
+let materialDiagnostic=Math.max(0,diagnosticModes.indexOf(requestedDiagnostic||'normal'));
+function hueColor(hash){const h=(hash%360)/60,c=.82,x=c*(1-Math.abs(h%2-1)),m=.12;let rgb=h<1?[c,x,0]:h<2?[x,c,0]:h<3?[0,c,x]:h<4?[0,x,c]:h<5?[x,0,c]:[c,0,x];return rgb.map(value=>value+m)}
+function categoryColor(source){if(!source)return[1,.05,.8];if(source.effect)return[.72,.2,1];switch(source.alphaClass){case'opaque':return[.1,.72,1];case'cutout':return[.25,1,.3];case'blended':return[1,.62,.08];case'mostly transparent':return[1,.12,.08];default:return[.72,.72,.72]}}
+function updateDiagnostic(){if(materialDiagnostic===0){diagnostic.style.display='none';return}diagnostic.style.display='block';if(materialDiagnostic===1)diagnostic.textContent='MATERIAL VIEW · ALPHA CATEGORIES · FORCED OPAQUE\ncyan opaque · green cutout · orange blended\nred mostly transparent · purple effect · pink missing texture';else if(materialDiagnostic===2)diagnostic.textContent='MATERIAL VIEW · TEXTURE HASHES · FORCED OPAQUE\neach stable colour is one decoded texture hash\npink means the material has no decoded texture';else if(materialDiagnostic===3)diagnostic.textContent=`COLLISION TATTLETALE · ${collisionMode.toUpperCase()}\nred: decoded collision · cyan: structural wall\nblue: rail/gate · yellow: physical prop\nconnected rail caps are omitted · supported road seams open conditionally\nB changes which collision source is active`;else diagnostic.textContent=`CAR GEOMETRY + FORCES\ngreen bounds/support (fades airborne) · yellow vertical motion · pink tyre side-force\nwhite front-wheel direction · cyan direction of motion · purple sideways motion\norange engine push · red net horizontal force · blue gravity\nCONTACT GUARD · ${contactTrace.length?contactTrace[0].message:'no discontinuity recorded'}`}
+function cycleDiagnostic(){materialDiagnostic=(materialDiagnostic+1)%diagnosticModes.length;updateDiagnostic()}
+function batchRenderMode(batch,source){switch(batch.alphaMode??3){case 0:return source?.alphaClass==='cutout'?'cutout':'opaque';case 1:return'cutout';case 2:return'blend';default:return source?.transparent?'blend':source?.alphaClass==='cutout'?'cutout':'opaque'}}
+function setBatchCulling(asset,mode){if(asset.cull&&mode!=='cutout'){gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);gl.frontFace(gl.CCW)}else gl.disable(gl.CULL_FACE)}
+function drawBatches(asset,model,diagnosticMode=materialDiagnostic){if(asset.cull){gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);gl.frontFace(gl.CCW)}else gl.disable(gl.CULL_FACE);gl.uniformMatrix4fv(loc.model,false,model);if(diagnosticMode===1||diagnosticMode===2){gl.disable(gl.BLEND);gl.depthMask(true);for(const batch of asset.batches){const source=batch.texture>=0?asset.textures[batch.texture]:null;bindAttribute(loc.position,batch.positionBuffer);bindAttribute(loc.normal,batch.normalBuffer);bindAttribute(loc.uv,batch.uvBuffer);gl.uniform3fv(loc.color,diagnosticMode===1?categoryColor(source):source?hueColor(source.hash):[1,.05,.8]);gl.uniform1f(loc.alphaScale,1);gl.uniform1f(loc.useAlpha,0);gl.uniform1f(loc.useTexture,0);gl.drawArrays(gl.TRIANGLES,0,batch.count)}return}for(let blendPass=0;blendPass<2;blendPass++){if(blendPass){gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false)}else{gl.disable(gl.BLEND);gl.depthMask(true)}for(const batch of asset.batches){const source=batch.texture>=0?asset.textures[batch.texture]:null,mode=batchRenderMode(batch,source);if((mode==='blend')!==Boolean(blendPass))continue;setBatchCulling(asset,mode);bindAttribute(loc.position,batch.positionBuffer);bindAttribute(loc.normal,batch.normalBuffer);bindAttribute(loc.uv,batch.uvBuffer);gl.uniform3fv(loc.color,batch.color);gl.uniform1f(loc.alphaScale,source?.alphaScale??1);gl.uniform1f(loc.useAlpha,mode==='opaque'?0:1);if(source){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,source.value);gl.uniform1f(loc.useTexture,1)}else gl.uniform1f(loc.useTexture,0);gl.drawArrays(gl.TRIANGLES,0,batch.count)}}gl.disable(gl.BLEND);gl.depthMask(true)}
+function ensureCollisionDebug(world){if(!world||world.debugPreparing)return;const needsOriginal=(collisionMode==='hybrid'||collisionMode==='original')&&!world.collisionDebug.original,needsVisual=(collisionMode==='hybrid'||collisionMode==='visual')&&!world.collisionDebug.visual;if(!needsOriginal&&!needsVisual)return;world.debugPreparing=true;streamState='PREPARING COLLISION TATTLETALE';nextFrame().then(()=>{if(needsOriginal)world.collisionDebug.original=prepareCollisionDebugAsset(world.collisionObstacleLayer);if(needsVisual)world.collisionDebug.visual=prepareCollisionDebugAsset(world.visualObstacleLayer);world.debugPreparing=false;streamState=`COLLISION TATTLETALE READY · ${world.region}`})}
+function drawCollisionTattletale(world){ensureCollisionDebug(world);gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(-2,-2);if((collisionMode==='hybrid'||collisionMode==='original')&&world.collisionDebug.original)drawBatches(world.collisionDebug.original,identity(),0);if((collisionMode==='hybrid'||collisionMode==='visual')&&world.collisionDebug.visual)drawBatches(world.collisionDebug.visual,identity(),0);gl.disable(gl.POLYGON_OFFSET_FILL)}
+
+const tuningSchema=[
+  ['grip','Overall tyre grip',.5,2.5,.05],
+  ['frontGrip','Front axle grip',.5,2.5,.05],
+  ['rearGrip','Rear axle grip',.5,2.5,.05],
+  ['cornering','Cornering stiffness',.4,2.5,.05],
+  ['frontResponse','Front cornering response',.5,2.5,.05],
+  ['alignment','Tyre velocity alignment',.25,3,.05],
+  ['relaxation','Tyre relaxation time',.35,2.5,.05],
+  ['lowSpeedHold','Low-speed hold',.25,3,.05],
+  ['yawRecovery','Yaw recovery',.25,3,.05],
+  ['steering','Steering angle',.5,1.5,.025],
+  ['steeringSlew','Steering response',.4,2,.05],
+  ['yawInertia','Yaw inertia',.4,2.5,.025],
+  ['acceleration','Engine force',.25,2.5,.05],
+  ['gravity','Gravity',.5,2,.025],
+  ['mass','Car weight',.5,2,.025],
+  ['frontSpring','Front spring',.5,2,.025],
+  ['rearSpring','Rear spring',.5,2,.025],
+  ['frontDamping','Front shock damping',.35,2.5,.025],
+  ['rearDamping','Rear shock damping',.35,2.5,.025],
+  ['pitchResponse','Body pitch response (signed)',-2,2,.025],
+  ['rollResponse','Body roll response (signed)',-2,2,.025],
+  ['pitchDamping','Body pitch damping',0,4,.025],
+  ['rollDamping','Body roll damping',0,4,.025],
+  ['rollCoupling','Sway-bar / roll coupling (signed)',-2.5,2.5,.025],
+];
+const tuningBaseline=Object.fromEntries(tuningSchema.map(([key])=>[key,1]));
+const tuningRoadGrip={...tuningBaseline,grip:1.55,rearGrip:1.35,cornering:1.4,
+  relaxation:.65,lowSpeedHold:1.5,yawRecovery:1.35};
+const tuningStable={...tuningRoadGrip,steeringSlew:.85,acceleration:1,
+  rollResponse:.725,pitchDamping:1.8,rollDamping:2.675,rollCoupling:2.5};
+const tuningFrontTrack={...tuningStable,grip:1.65,frontGrip:1.2,rearGrip:1.55,
+  cornering:1.65,frontResponse:1.35,alignment:1.35,relaxation:.45};
+const tuningStorageKey='nfsu2-pcdrive-handling-v4';
+let tuning={...tuningRoadGrip};
+try{tuning={...tuning, ...JSON.parse(localStorage.getItem(tuningStorageKey)||'{}')}}catch(_error){}
+function tuningText(){return tuningSchema.map(([key])=>`${key}=${tuning[key].toFixed(3)}`).join(' ')}
+function saveTuning(){try{localStorage.setItem(tuningStorageKey,JSON.stringify(tuning))}catch(_error){}tuneReport.textContent=tuningText()}
+function setTuning(values){for(const [key] of tuningSchema)tuning[key]=values[key]??1;for(const input of tuneControls.querySelectorAll('input')){input.value=tuning[input.dataset.key];input.nextElementSibling.value=Number(input.value).toFixed(2)}saveTuning()}
+for(const [key,label,min,max,step] of tuningSchema){const row=document.createElement('label');row.className='tune-row';row.innerHTML=`<span>${label}</span><input type="range" min="${min}" max="${max}" step="${step}" value="${tuning[key]}" data-key="${key}"><output>${Number(tuning[key]).toFixed(2)}</output>`;const input=row.querySelector('input'),output=row.querySelector('output');input.addEventListener('input',()=>{tuning[key]=Number(input.value);output.value=tuning[key].toFixed(2);saveTuning()});tuneControls.appendChild(row)}
+function toggleTuning(force){const open=force??!tuningPanel.classList.contains('open');tuningPanel.classList.toggle('open',open);if(open){keys.clear();tuningPanel.querySelector('input')?.focus()}else canvas.focus()}
+document.getElementById('tune-road-grip').addEventListener('click',()=>setTuning(tuningRoadGrip));
+document.getElementById('tune-stable').addEventListener('click',()=>setTuning(tuningStable));
+document.getElementById('tune-front-track').addEventListener('click',()=>setTuning(tuningFrontTrack));
+document.getElementById('tune-baseline').addEventListener('click',()=>setTuning(tuningBaseline));
+document.getElementById('tune-copy').addEventListener('click',async()=>{try{await navigator.clipboard.writeText(tuningText());tuneReport.textContent=`COPIED · ${tuningText()}`}catch(_error){tuneReport.textContent=`COPY THIS · ${tuningText()}`}});
+document.getElementById('tune-close').addEventListener('click',()=>toggleTuning(false));
+saveTuning();
+
+const regionsByRecord=new Map(CONFIG.regions.map(region=>[region.record,region]));
+function contains(region,x,y){return region&&x>=region.min[0]&&x<=region.max[0]&&y>=region.min[1]&&y<=region.max[1]}
+function regionAt(x,y,preferred){const preferredRegion=regionsByRecord.get(preferred);if(contains(preferredRegion,x,y))return preferredRegion;let best=null,bestDistance=Infinity;for(const region of CONFIG.regions){if(!contains(region,x,y))continue;const dx=x-region.center[0],dy=y-region.center[1],distance=dx*dx+dy*dy;if(distance<bestDistance){best=region;bestDistance=distance}}return best}
+
+let activeWorld=null,parkedWorld=null,stagedWorld=null,carAsset=null,wheelAsset=null,mirroredWheelAsset=null,carModel=null,car=null,spawn=null,safeResetPose=null,lastSafeResetAt=0;
+let streamState='STARTING LOCAL ASSET LOADER',streamPhase='',streamFailure='',streamToken=0,pendingRecord=null,failedRecord=null,retryAfter=0,streamStarted=0,lastLoadMs=0;
+const collisionModes=['visual','original','hybrid','off'];
+const requestedCollision=new URLSearchParams(location.search).get('bodyCollision');
+let collisionMode=collisionModes.includes(requestedCollision)?requestedCollision:'visual';
+let lastCollision='none',lastCollisionAt=0;
+const contactTrace=[];
+function recordContactEvent(message){const now=performance.now();if(contactTrace[0]?.message===message&&now-contactTrace[0].at<500)return;contactTrace.unshift({at:now,message});contactTrace.length=Math.min(contactTrace.length,8)}
+function collisionLabel(){return performance.now()-lastCollisionAt<1500?lastCollision:'none'}
+function cycleCollisionMode(){collisionMode=collisionModes[(collisionModes.indexOf(collisionMode)+1)%collisionModes.length];lastCollision='none';lastCollisionAt=0;updateDiagnostic()}
+async function fetchJson(path){const response=await fetch(path,{cache:'no-store'}),value=await response.json();if(!response.ok)throw new Error(value.error||`${response.status} ${response.statusText}`);return value}
+let regionWorker=null,regionWorkerSequence=0,regionWorkerDisabled=false;
+const regionWorkerRequests=new Map();
+function disableRegionWorker(message='background region worker failed'){
+  regionWorkerDisabled=true;
+  regionWorker?.terminate();
+  regionWorker=null;
+  for(const pending of regionWorkerRequests.values())pending.reject(new Error(message));
+  regionWorkerRequests.clear();
+}
+function createRegionWorker(){
+  if(!CONFIG.live||regionWorkerDisabled||typeof Worker==='undefined')return null;
+  const source=`
+self.onmessage=async event=>{
+  const {id,url}=event.data;
+  try{
+    const response=await fetch(url,{cache:'no-store'});
+    const model=await response.json();
+    if(!response.ok)throw new Error(model.error||response.status+' '+response.statusText);
+    const transfers=[];
+    const f32=value=>{const out=new Float32Array(value||[]);transfers.push(out.buffer);return out};
+    const u32=value=>{const out=new Uint32Array(value||[]);transfers.push(out.buffer);return out};
+    const u8=value=>{const out=new Uint8Array(value||[]);transfers.push(out.buffer);return out};
+    for(const batch of model.world||[]){batch.positions=f32(batch.positions);batch.normals=f32(batch.normals);batch.uvs=f32(batch.uvs)}
+    model.surfaces=f32(model.surfaces);model.collisionSurfaces=f32(model.collisionSurfaces);
+    model.collisionGeometry=f32(model.collisionGeometry);model.visualCollisionGeometry=f32(model.visualCollisionGeometry);
+    model.surfacePriorities=u8(model.surfacePriorities);model.surfaceTextures=u32(model.surfaceTextures);
+    model.surfaceSourceIds=u32(model.surfaceSourceIds);model.collisionSourceIds=u32(model.collisionSourceIds);
+    model.visualCollisionSourceIds=u32(model.visualCollisionSourceIds);
+    model.visualCollisionSourceRoles=u8(model.visualCollisionSourceRoles);
+    model.visualCollisionSourceSemantics=u8(model.visualCollisionSourceSemantics);
+    self.postMessage({id,model},transfers);
+  }catch(error){self.postMessage({id,error:String(error.message||error)})}
+}`;
+  let worker,blobUrl;
+  try{
+    blobUrl=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+    worker=new Worker(blobUrl);
+    setTimeout(()=>URL.revokeObjectURL(blobUrl),0);
+  }catch(_error){
+    if(blobUrl)URL.revokeObjectURL(blobUrl);
+    regionWorkerDisabled=true;
+    return null;
+  }
+  worker.onmessage=event=>{const pending=regionWorkerRequests.get(event.data.id);if(!pending)return;regionWorkerRequests.delete(event.data.id);event.data.error?pending.reject(new Error(event.data.error)):pending.resolve(event.data.model)};
+  worker.onerror=event=>{event.preventDefault?.();disableRegionWorker(event.message)};
+  return worker;
+}
+function fetchRegionJson(record){
+  const url=new URL(`/region/${record}`,location.href).href;
+  regionWorker??=createRegionWorker();
+  if(!regionWorker)return fetchJson(url);
+  return new Promise((resolve,reject)=>{const id=++regionWorkerSequence;regionWorkerRequests.set(id,{resolve,reject});regionWorker.postMessage({id,url})})
+    .catch(error=>{disableRegionWorker(error.message);return fetchJson(url)});
+}
+function installWorld(next){if(activeWorld&&activeWorld.record===next.record){if(next!==activeWorld)destroyWorld(next);return}if(stagedWorld===next)stagedWorld=null;if(parkedWorld)destroyWorld(parkedWorld);parkedWorld=activeWorld;activeWorld=next;refreshSpawn();lastLoadMs=performance.now()-streamStarted;streamState=`RESIDENT ${next.region} ACTIVE · ${lastLoadMs.toFixed(0)} ms · ${next.prepareStats?.slices??0} soft slices`;streamFailure='';failedRecord=null;pendingRecord=null}
+function stageWorld(next){if(stagedWorld&&stagedWorld!==next)destroyWorld(stagedWorld);stagedWorld=next;lastLoadMs=performance.now()-streamStarted;streamState=`${next.region} PREPARED AHEAD · ${lastLoadMs.toFixed(0)} ms · ${next.prepareStats?.slices??0} soft slices`;streamFailure='';failedRecord=null;pendingRecord=null}
+function actualRegion(){return car&&activeWorld?regionAt(car.x,car.y,activeWorld.record):null}
+function predictedRegion(){if(!car||!activeWorld)return null;const speed=Math.hypot(car.velocityX||0,car.velocityY||0),heading=car.heading||0,dx=speed>1?(car.velocityX||0)/speed:Math.cos(heading),dy=speed>1?(car.velocityY||0)/speed:Math.sin(heading),distance=Math.min(300,Math.max(115,speed*7.5));return regionAt(car.x+dx*distance,car.y+dy*distance,activeWorld.record)}
+async function requestWorld(record,initial=false){if(activeWorld&&activeWorld.record===record)return;if(stagedWorld?.record===record)return;const current=actualRegion();if(parkedWorld&&parkedWorld.record===record){const next=parkedWorld;parkedWorld=null;if(current&&current.record===record)installWorld(next);else stageWorld(next);return}const token=++streamToken;pendingRecord=record;streamStarted=performance.now();const region=regionsByRecord.get(record);streamPhase='background download and decode';streamState=`PREFETCHING ${region?region.name:record} · CURRENT WORLD REMAINS ACTIVE`;try{const raw=CONFIG.live?await fetchRegionJson(record):INITIAL_WORLD;if(token!==streamToken)return;await nextFrame();const next=await prepareWorld(raw);if(token!==streamToken){destroyWorld(next);return}const now=actualRegion();if(!activeWorld||now?.record===record)installWorld(next);else stageWorld(next)}catch(error){if(token!==streamToken)return;pendingRecord=null;failedRecord=record;retryAfter=performance.now()+5000;streamFailure=`STREAM FAILED: ${error.message}`;streamState='';if(initial)fail(streamFailure)}}
+function considerStreaming(){if(!CONFIG.live||!activeWorld||!car)return;const current=actualRegion();if(current&&current.record!==activeWorld.record){if(stagedWorld?.record===current.record){installWorld(stagedWorld);return}if(pendingRecord!==current.record&&(current.record!==failedRecord||performance.now()>=retryAfter))requestWorld(current.record);return}const target=predictedRegion();if(!target||target.record===activeWorld.record||stagedWorld?.record===target.record||pendingRecord!==null)return;if(target.record!==failedRecord||performance.now()>=retryAfter)requestWorld(target.record)}
+
+const keys=new Set();
+addEventListener('keydown',event=>{if(event.code==='KeyT'&&!event.repeat){toggleTuning();return}if(event.code==='Escape'&&tuningPanel.classList.contains('open')){toggleTuning(false);return}if(tuningPanel.contains(event.target))return;keys.add(event.code);if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(event.code))event.preventDefault();if(event.code==='KeyR')resetCar();if(event.code==='KeyC'&&!event.repeat)cycleCamera();if(event.code==='KeyM'&&!event.repeat)cycleDiagnostic();if(event.code==='KeyB'&&!event.repeat)cycleCollisionMode()});
+addEventListener('keyup',event=>keys.delete(event.code));
+addEventListener('blur',()=>keys.clear());
+function gamepadButton(button){return typeof button==='number'?button:((button?.value??Number(button?.pressed))||0)}
+function stickDeadzone(value,deadzone=.14){const magnitude=Math.abs(value||0);return magnitude<=deadzone?0:Math.sign(value)*(magnitude-deadzone)/(1-deadzone)}
+function readDriveActions(){
+  const keyboardSteer=(keys.has('KeyA')||keys.has('ArrowLeft')?1:0)
+    -(keys.has('KeyD')||keys.has('ArrowRight')?1:0);
+  const actions={
+    forward:keys.has('KeyW')||keys.has('ArrowUp')?1:0,
+    back:keys.has('KeyS')||keys.has('ArrowDown')?1:0,
+    steer:keyboardSteer,
+    handbrake:keys.has('Space')?1:0,
+    inputSource:'keyboard',
+  };
+  const pads=typeof navigator.getGamepads==='function'?navigator.getGamepads():[];
+  const pad=Array.from(pads||[]).find(Boolean);
+  if(!pad)return actions;
+  const padSteer=-stickDeadzone(pad.axes?.[0]||0);
+  const dpadSteer=gamepadButton(pad.buttons?.[14])-gamepadButton(pad.buttons?.[15]);
+  const gamepadSteer=Math.abs(dpadSteer)>Math.abs(padSteer)?dpadSteer:padSteer;
+  if(Math.abs(gamepadSteer)>Math.abs(actions.steer))actions.steer=gamepadSteer;
+  actions.forward=Math.max(actions.forward,gamepadButton(pad.buttons?.[7]));
+  actions.back=Math.max(actions.back,gamepadButton(pad.buttons?.[6]));
+  actions.handbrake=Math.max(actions.handbrake,gamepadButton(pad.buttons?.[0]));
+  if(Math.abs(gamepadSteer)>.01||actions.forward>.01||actions.back>.01||actions.handbrake>.01)
+    actions.inputSource='gamepad';
+  return actions;
+}
+function spawnClearanceAt(x,y,height,heading){const c=Math.cos(heading),s=Math.sin(heading),bodyHeight=Math.max(1.15,carModel.body?.[2]||1.3);for(const [forward,left] of [[-1.4,-.65],[-1.4,.65],[0,0],[1.4,-.65],[1.4,.65]]){const px=x+c*forward-s*left,py=y+s*forward+c*left;if(PcDriveCollision.collisionVolumeAtWorld(activeWorld,px,py,height+.12,height+bodyHeight,.48,'visual'))return false;const overhead=surfaceContactLayer(activeWorld.visualSurfaceLayer,px,py,height+bodyHeight+.2,.1,bodyHeight-.35);if(overhead&&overhead.height>height+.42)return false}return true}
+function refreshSpawn(){if(!activeWorld||!carModel)return;const start=activeWorld.start,heading=start[3],c=Math.cos(heading),s=Math.sin(heading),candidates=[[0,0],[2,0],[-2,0],[0,2],[0,-2],[4,0],[-4,0],[0,4],[0,-4],[6,2],[6,-2],[-6,2],[-6,-2],[0,7],[0,-7]];let fallback={x:start[0],y:start[1],z:start[2],heading,pitch:0,roll:0,grounded:false,groundedWheels:0,surfaceTexture:0};for(const [forward,left] of candidates){const x=start[0]+forward*c-left*s,y=start[1]+forward*s+left*c,probe={x,y,z:start[2]+2,heading,pitch:0,roll:0},support=wheelSupportAt(probe,3,6);if(support.height===null)continue;const value={x,y,z:support.height,heading,pitch:support.pitch||0,roll:support.roll||0,grounded:true,groundedWheels:support.contacts.length,surfaceTexture:support.texture};if(spawnClearanceAt(x,y,support.height,heading)){spawn=value;return}fallback=value}spawn=fallback}
+function angleDistance(a,b){return Math.abs(Math.atan2(Math.sin(a-b),Math.cos(a-b)))}
+function routeResetPose(state,maxDistance=6){const routeLayer=activeWorld.visualObstacleLayer?.routeLayer,segments=new Set();if(routeLayer){const radius=Math.ceil(maxDistance/PcDriveCollision.cellSize)+1,cx=Math.floor(state.x/PcDriveCollision.cellSize),cy=Math.floor(state.y/PcDriveCollision.cellSize);for(let y=cy-radius;y<=cy+radius;y++)for(let x=cx-radius;x<=cx+radius;x++)for(const segment of routeLayer.cells.get(`${x},${y}`)||[])segments.add(segment)}else for(const route of activeWorld.routes||[])for(let index=0;index+1<(route.points||[]).length;index++)segments.add({a:route.points[index],b:route.points[index+1]});let best=null;for(const segment of segments){const a=segment.a,b=segment.b,dx=b[0]-a[0],dy=b[1]-a[1],length2=dx*dx+dy*dy;if(length2<.01)continue;const amount=clamp(((state.x-a[0])*dx+(state.y-a[1])*dy)/length2,0,1),x=a[0]+dx*amount,y=a[1]+dy*amount,distance=Math.hypot(x-state.x,y-state.y);if(distance>maxDistance||best&&distance>=best.distance)continue;let heading=Math.atan2(dy,dx);if(angleDistance(state.heading,heading+Math.PI)<angleDistance(state.heading,heading))heading+=Math.PI;let support=null;for(const reference of [state.z+1.5,(spawn?.z??state.z)+1.5,(activeWorld.start?.[2]??state.z)+1.5]){const candidate=wheelSupportAt({x,y,z:reference,heading,pitch:0,roll:0},4,12);if(candidate.contacts.length===4){support=candidate;break}}if(!support||!spawnClearanceAt(x,y,support.height,heading))continue;best={distance,x,y,z:support.height,heading,pitch:support.pitch||0,roll:support.roll||0,grounded:true,groundedWheels:4,surfaceTexture:support.texture,surfaceSource:support.source||''}}return best}
+function rememberSafeReset(support){const now=performance.now();if(now-lastSafeResetAt<800||support.contacts.length<4||Math.abs(car.pitch)>.65||Math.abs(car.roll)>.65||now-lastCollisionAt<900||Math.hypot(car.longitudinalSpeed||0,car.lateralSpeed||0)<1)return;const candidate=routeResetPose(car,5.5);if(!candidate)return;safeResetPose=candidate;lastSafeResetAt=now}
+function resetCar(){if(!car||!activeWorld)return;let target=safeResetPose?routeResetPose(safeResetPose,6):null;target??=routeResetPose(car,80);if(!target){refreshSpawn();target=spawn}Object.assign(car,PcDriveHandling.resetState(target));for(const key of Object.keys(forceDisplay))delete forceDisplay[key];lastCollision='none';lastCollisionAt=0}
+let camera={yawOffset:0,pitch:.34,distance:11,mode:'chassis',motionHeading:null};
+function cycleCamera(){camera.mode=camera.mode==='chassis'?'motion':'chassis';camera.yawOffset=0;camera.motionHeading=car?.heading??0}
+function chaseHeading(dt){
+  if(camera.mode!=='motion')return car.heading;
+  const speed=Math.hypot(car.velocityX||0,car.velocityY||0);
+  let target=car.heading;
+  if(speed>.75){
+    const travel=Math.atan2(car.velocityY||0,car.velocityX||0);
+    const offset=Math.atan2(Math.sin(travel-car.heading),Math.cos(travel-car.heading));
+    target=car.heading+clamp(offset,-Math.PI/6,Math.PI/6);
+  }
+  const current=camera.motionHeading??car.heading;
+  camera.motionHeading=current+Math.atan2(Math.sin(target-current),Math.cos(target-current))
+    *(1-Math.exp(-5*dt));
+  return camera.motionHeading;
+}
+let drag=null;
+canvas.addEventListener('pointerdown',event=>{drag={x:event.clientX,y:event.clientY};canvas.setPointerCapture(event.pointerId)});
+canvas.addEventListener('pointerup',()=>drag=null);
+canvas.addEventListener('pointermove',event=>{if(!drag)return;camera.yawOffset-=(event.clientX-drag.x)*.006;camera.pitch=Math.max(.08,Math.min(1.25,camera.pitch+(event.clientY-drag.y)*.005));drag.x=event.clientX;drag.y=event.clientY});
+canvas.addEventListener('wheel',event=>{event.preventDefault();camera.distance=Math.max(3,Math.min(45,camera.distance*Math.exp(event.deltaY*.001)))},{passive:false});
+canvas.addEventListener('contextmenu',event=>event.preventDefault());
+canvas.focus();
+
+function approach(value,target,amount){return value<target?Math.min(target,value+amount):Math.max(target,value-amount)}
+function clamp(value,min,max){return Math.max(min,Math.min(max,value))}
+function wheelSupportAt(state,stepUp=2.1,drop=2.6){
+  const frame=PcDriveHandling.chassisFrame(state),references=PcDriveHandling.wheelReferencePoints(state,carModel.wheelContacts,carModel.groundOffset),contacts=[],wheels=[];
+  for(const reference of references){
+    const previous=state.suspensionState?.[reference.index]||null;
+    const contact=surfaceContactAny(reference.x,reference.y,reference.z,stepUp,drop,previous);
+    if(contact&&Number.isFinite(previous?.contactHeight)){
+      const delta=contact.height-previous.contactHeight;
+      const previousNormal=previous.contactNormal||contact.normal;
+      const normalDot=dot(previousNormal,contact.normal);
+      if(Math.abs(delta)>.1||normalDot<.78)recordContactEvent(`wheel ${reference.index+1}: ${delta>=0?'+':''}${delta.toFixed(2)} m · normal ${normalDot.toFixed(2)} · ${contact.kind}`);
+    }
+    const sample={index:reference.index,dx:reference.x-state.x,dy:reference.y-state.y,reference,contact,grounded:Boolean(contact)};
+    wheels.push(sample);if(contact)contacts.push(sample);
+  }
+  if(contacts.length<2)return{grounded:false,wheels,contacts,height:null,pitch:null,roll:null,texture:0,source:''};
+  let nx=0,ny=0,nz=0;for(const sample of contacts){nx+=sample.contact.normal[0];ny+=sample.contact.normal[1];nz+=sample.contact.normal[2]}
+  const normal=normalize([nx,ny,nz]),safeZ=Math.max(.12,normal[2]);let height=0;
+  for(const sample of contacts)height+=sample.contact.height+(normal[0]*sample.dx+normal[1]*sample.dy)/safeZ;
+  height/=contacts.length;
+  const forwardSlope=-(normal[0]*frame.forward[0]+normal[1]*frame.forward[1])/safeZ,leftSlope=-(normal[0]*frame.left[0]+normal[1]*frame.left[1])/safeZ,textureCounts=new Map();
+  for(const sample of contacts)if(sample.contact.texture){const item=textureCounts.get(sample.contact.texture)||{count:0,source:sample.contact.source||''};item.count++;textureCounts.set(sample.contact.texture,item)}
+  const dominant=[...textureCounts].sort((a,b)=>b[1].count-a[1].count)[0],texture=dominant?.[0]||0,source=dominant?.[1].source||contacts.find(sample=>sample.contact.source)?.contact.source||'';
+  return{grounded:true,wheels,contacts,height,pitch:Math.atan(forwardSlope),roll:Math.atan(leftSlope),texture,source};
+}
+function surfaceTextureLabel(hash){if(!hash)return'collision fallback';const texture=activeWorld?.textures?.find(item=>(item.hash>>>0)===(hash>>>0));return texture?`${texture.name} · ${hash.toString(16).toUpperCase().padStart(8,'0')}`:hash.toString(16).toUpperCase().padStart(8,'0')}
+function resolveBodyMotion(car,dx,dy,z,support){return PcDriveCollision.resolveBodyMotion(car,dx,dy,z,activeWorld,collisionMode,{grounded:car.grounded,supportHeight:support?.height??z,body:carModel.body})}
+function enforceChassisFloor(){
+  const body=carModel.body||[4.52,1.69,1.29],points=PcDriveHandling.chassisContactPoints(car,body,carModel.groundOffset,carModel.bodyGeometryBounds),contacts=[];
+  // An upward-facing triangle can be either ground below the shell or the top
+  // of an overpass/diagonal collision face above it. Only the lowest part of
+  // the oriented chassis can be landing on ground. Without this world-space
+  // filter, roof and mid-floor probes caught a steep original-collision plane
+  // in R33 and repeatedly lifted the car up an invisible ramp.
+  const lowestPoint=Math.min(...points.map(point=>point.z));
+  for(const point of points){
+    if(point.z>lowestPoint+.32)continue;
+    const pointVz=(car.vz||0)+(car.pitchRate||0)*point.forward+(car.rollRate||0)*point.left;
+    if(pointVz>.3)continue;
+    const candidate=surfaceContactAny(point.x,point.y,point.z+.12,0,.42);
+    if(!candidate||candidate.normal[2]<.45)continue;
+    const penetration=candidate.height-point.z;
+    if(penetration>0&&penetration<=.32)contacts.push({...point,penetration,contact:candidate});
+  }
+  if(!contacts.length)return null;
+  const deepest=contacts.reduce((best,item)=>item.penetration>best.penetration?item:best,contacts[0]);
+  Object.assign(car,PcDriveHandling.resolveChassisGroundContact(car,contacts,{mass:carModel.mass,body,tuning}));
+  const correction=Math.min(.025,Math.max(0,deepest.penetration-.01)*.24+.001),normal=deepest.contact.normal,alongNormal=correction/Math.max(.45,normal[2]);
+  car.x+=normal[0]*alongNormal;car.y+=normal[1]*alongNormal;car.z+=normal[2]*alongNormal;
+  if(deepest.penetration>.12)recordContactEvent(`chassis: ${(deepest.penetration*100).toFixed(0)} cm correction · normal ${normal[2].toFixed(2)}`);
+  return deepest.contact;
+}
+function simulateCar(stepDt){
+  const actions=readDriveActions();
+  const controls=PcDriveHandling.automaticDriveControls(car,actions,stepDt);
+  car.reverseMode=controls.reverseMode;
+  car.reverseHold=controls.reverseHold;
+  car.inputSource=actions.inputSource;
+  const headingCos=Math.cos(car.heading),headingSin=Math.sin(car.heading),worldVx=headingCos*(car.longitudinalSpeed||0)-headingSin*(car.lateralSpeed||0),worldVy=headingSin*(car.longitudinalSpeed||0)+headingCos*(car.lateralSpeed||0);
+  const supportPose=resolveBodyMotion(car,worldVx*stepDt,worldVy*stepDt,car.z,null);
+  const supportProbe={...car,x:supportPose.x,y:supportPose.y};
+  const initialSupport=wheelSupportAt(supportProbe,.48,Math.max(.75,-car.vz*stepDt+.55));
+  const vertical=PcDriveHandling.suspensionStep(car,initialSupport,stepDt,{
+    mass:carModel.mass,body:carModel.body,tyreWidths:carModel.tyreWidths,
+    wheelContacts:carModel.wheelContacts,suspensionCandidate:carModel.suspensionCandidate,
+    tuning,
+  });
+  Object.assign(car,vertical);
+  const handling=PcDriveHandling.step(car,{
+    throttle:controls.throttle,reverse:controls.reverse,steer:actions.steer,
+    serviceBrake:controls.serviceBrake,handbrake:controls.handbrake,
+    grounded:vertical.grounded,supportedWheels:vertical.groundedWheels,wheels:initialSupport.wheels.map((wheel,index)=>({...wheel,grounded:(vertical.normalLoads[index]||0)>1,normalLoad:vertical.normalLoads[index]||0})),
+  },stepDt,{
+    mass:carModel.mass,body:carModel.body,rearDrive:carModel.rearDrive,
+    tyreWidths:carModel.tyreWidths,wheelContacts:carModel.wheelContacts,
+    steerRatio:carModel.steerRatio,wheelbase:carModel.wheelbase,
+    engine:carModel.engine,gearbox:carModel.gearbox,torqueCurve:carModel.torqueCurve,
+    tuning,
+  });
+  Object.assign(car,handling);
+  const c=Math.cos(car.heading),s=Math.sin(car.heading);
+  const velocityX=c*car.longitudinalSpeed-s*car.lateralSpeed;
+  const velocityY=s*car.longitudinalSpeed+c*car.lateralSpeed;
+  const dx=velocityX*stepDt,dy=velocityY*stepDt;
+  const resolved=resolveBodyMotion(car,dx,dy,car.z,initialSupport);
+  car.x=resolved.x;
+  car.y=resolved.y;
+  if(resolved.hit){
+    car.blocked=true;
+    lastCollision=resolved.contact?.source||resolved.contact?.kind||'unknown collision';
+    lastCollisionAt=performance.now();
+    const collisionVelocity=PcDriveHandling.resolveCollision(car,{
+      x:resolved.contact.normal[0],y:resolved.contact.normal[1],
+    });
+    Object.assign(car,collisionVelocity);
+    car.speed=car.longitudinalSpeed;
+    car.yawRate*=.88;
+  }
+  const floorContact=enforceChassisFloor();
+  const support=wheelSupportAt(car,.48,Math.max(.75,-car.vz*stepDt+.55));
+  if(vertical.grounded||floorContact){
+    car.grounded=true;
+    car.chassisGrounded=Boolean(floorContact);
+    car.surfaceTexture=support.texture||floorContact?.texture||car.surfaceTexture;
+    car.surfaceSource=support.source||floorContact?.source||car.surfaceSource;
+    car.airTime=0;
+    rememberSafeReset(support);
+  }else{car.grounded=false;car.chassisGrounded=false;car.airTime+=stepDt}
+  if(car.z<(activeWorld.bounds?.min?.[2]??-100)-35)resetCar();
+}
+const fixedPhysicsStep=1/240;
+let physicsAccumulator=0;
+function updateCar(dt){
+  if(!car||!activeWorld)return;
+  car.blocked=false;
+  physicsAccumulator=Math.min(.08,physicsAccumulator+dt);
+  while(physicsAccumulator>=fixedPhysicsStep){simulateCar(fixedPhysicsStep);physicsAccumulator-=fixedPhysicsStep}
+  considerStreaming();
+}
+function resize(){const ratio=Math.min(devicePixelRatio||1,2),width=Math.floor(innerWidth*ratio),height=Math.floor(innerHeight*ratio);if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height;gl.viewport(0,0,width,height)}}
+
+gl.uniform1i(loc.texture,0);gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.disable(gl.CULL_FACE);
+let previous=performance.now(),fpsTime=previous,fpsFrames=0,fps=0;
+function frame(now){
+  const dt=Math.min(.04,(now-previous)/1000);
+  previous=now;
+  updateCar(dt);
+  resize();
+  gl.clearColor(.018,.025,.038,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  if(activeWorld&&car&&carAsset){
+    const chase=chaseHeading(dt),forward=[Math.cos(chase),Math.sin(chase),0];
+    const cameraAngle=chase+Math.PI+camera.yawOffset,horizontal=camera.distance*Math.cos(camera.pitch);
+    const target=[car.x+forward[0]*2.8,car.y+forward[1]*2.8,car.z+1.05];
+    const eye=[car.x+Math.cos(cameraAngle)*horizontal,car.y+Math.sin(cameraAngle)*horizontal,car.z+Math.sin(camera.pitch)*camera.distance+1];
+    const aimedSource=materialDiagnostic?renderSourceAlongRay(activeWorld,eye,target):null;
+    const view=lookAt(eye,target,[0,0,1]),projection=perspective(Math.PI/3,canvas.width/canvas.height,.08,2500),vp=multiply(projection,view);
+    gl.uniformMatrix4fv(loc.vp,false,vp);
+    if(materialDiagnostic===3){
+      drawBatches(activeWorld.asset,identity(),0);
+      drawCollisionTattletale(activeWorld);
+      drawCar(0);
+    }else if(materialDiagnostic===4){
+      drawBatches(activeWorld.asset,identity(),0);
+      drawCar(0);
+      drawCarMapping();
+      updateDiagnostic();
+    }else{
+      drawBatches(activeWorld.asset,identity());
+      drawCar();
+    }
+    fpsFrames++;
+    if(now-fpsTime>=500){fps=fpsFrames*1000/(now-fpsTime);fpsFrames=0;fpsTime=now}
+    const speedKmh=Math.hypot(car.longitudinalSpeed||0,car.lateralSpeed||0)*3.6*Math.sign(car.longitudinalSpeed||1),limitedTyres=car.wheelStates?.filter(wheel=>wheel.saturated).length||0;
+    speedValue.textContent=Math.round(Math.abs(speedKmh));gearValue.textContent=car.gear===-1?'R':car.gear;rpmValue.textContent=`${Math.round(car.engineRpm)} rpm`;
+    readout.textContent=`Region ${activeWorld.region} · ${fps.toFixed(1)} fps\nSpeed ${speedKmh.toFixed(1)} km/h · gear ${car.gear===-1?'R':car.gear} · ${car.engineRpm.toFixed(0)} rpm · heading ${(car.heading*180/Math.PI).toFixed(0)}° · yaw ${(car.yawRate*180/Math.PI).toFixed(1)}°/s · slip ${(car.slipAngle*180/Math.PI).toFixed(1)}° · tyre limit ${limitedTyres}/4 · ${car.grounded?`${car.groundedWheels}/4 wheel support`:`airborne ${car.airTime.toFixed(2)} s · vz ${car.vz.toFixed(1)}`}\nPosition ${car.x.toFixed(1)}, ${car.y.toFixed(1)}, ${car.z.toFixed(1)} · pitch ${(car.pitch*180/Math.PI).toFixed(1)}° · roll ${(car.roll*180/Math.PI).toFixed(1)}° · ${camera.mode} chase · ${car.inputSource||'keyboard'}\nSurface ${surfaceTextureLabel(car.surfaceTexture)}${car.surfaceSource?`\n${car.surfaceSource}`:''}${aimedSource?`\nView source ${aimedSource.source.section} · ${aimedSource.source.family} · ${aimedSource.source.object} · ${aimedSource.source.mesh} · ${aimedSource.source.triangles} tris`:''}\nBody collision ${collisionMode} · current contact ${collisionLabel()}\nDrive triangles ${activeWorld.stats.surfaces.toLocaleString()} · original collision ${(activeWorld.stats.collisionGeometry??0).toLocaleString()} · visible structure ${(activeWorld.stats.visualCollisionGeometry??0).toLocaleString()} · route barriers hidden ${(activeWorld.stats.hiddenCollisionBarriers??0).toLocaleString()} · residents ${activeWorld.residents.join(', ')}${activeWorld.supplements?.length?' · supplements '+activeWorld.supplements.join(', '):''}${activeWorld.stats.missingSolids?' · unresolved solids '+activeWorld.stats.missingSolids:''}${activeWorld.stats.missingTextures?' · fallback materials '+activeWorld.stats.missingTextures:''}${activeWorld.stats.hiddenEventObjects?' · event objects hidden '+activeWorld.stats.hiddenEventObjects:''}\nOriginal ${carModel.name||'240SX'}: ${carModel.mass.toFixed(0)} kg · RWD ${(carModel.rearDrive*100).toFixed(0)}% · ${carModel.gearbox.gears.length}-speed · final ${carModel.gearbox.finalDrive.toFixed(3)} · limiter ${carModel.limiter.toFixed(0)} rpm · T tune`;
+    status.textContent=streamFailure||(car.blocked?'CHASSIS CONTACT — steering may slide along it':`${streamState}${pendingRecord!==null&&streamPhase?` · ${streamPhase}`:''}`);
+  }else{
+    status.textContent=streamFailure||streamState;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+updateDiagnostic();
+
+async function boot(){try{const carPromise=CONFIG.live?fetchJson('/car'):Promise.resolve(CAR_MODEL),worldPromise=CONFIG.live?fetchRegionJson(CONFIG.initialRecord):Promise.resolve(INITIAL_WORLD);carModel=await carPromise;carModel.wheelbase=PcDriveHandling.wheelbase(carModel.wheelContacts);carAsset=prepareAsset(carModel.car,carModel.textures);if(carModel.wheel?.length){const mirroredBatches=mirroredWheelBatches(carModel.wheel);wheelAsset=prepareAsset(carModel.wheel,carModel.textures);for(const batch of mirroredBatches)prepareBatch(batch);mirroredWheelAsset={batches:mirroredBatches,textures:wheelAsset.textures,cull:false}}streamStarted=performance.now();const rawWorld=await worldPromise;activeWorld=await prepareWorld(rawWorld);lastLoadMs=performance.now()-streamStarted;refreshSpawn();safeResetPose=spawn;car=PcDriveHandling.resetState(spawn);car.engineRpm=carModel.engine.idleRpm;streamState=CONFIG.live?`LIVE STREAMING READY · ${activeWorld.region} · background decode · ${activeWorld.prepareStats?.slices??0} soft slices`:'EMBEDDED SINGLE-REGION MODE'}catch(error){fail(`Startup failed: ${error.message}`)}}
+boot();
+</script>

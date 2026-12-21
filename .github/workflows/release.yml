@@ -1,0 +1,272 @@
+name: Release
+
+# A version tag (v0.90.0, v0.90.1, ...) builds the release from scratch and
+# publishes a GitHub pre-release with:
+# - the app, VitaU2-<version>.vpk;
+# - the setup, VitaU2-Setup-<version>.exe, with the app and a lean GPL
+#   ffmpeg inside;
+# - the exact sources of that ffmpeg build (FFmpeg, x264, libsoxr) and its
+#   build script, and the source of pthread-embedded (LGPL), which the app
+#   links statically;
+# - the licence and the third-party notices;
+# - SHA256SUMS over all of them.
+# GitHub adds this tag's source code to the release itself.
+
+on:
+  push:
+    tags: ["v0.*"]
+
+permissions:
+  contents: read
+
+env:
+  RUST_NIGHTLY: nightly-2026-08-23
+  CARGO_VITA_VERSION: 0.2.2
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Tag and manifest agree
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          manifest=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$tag" != "$manifest" ]; then
+            echo "::error::the tag says $tag, Cargo.toml says $manifest"
+            exit 1
+          fi
+          echo "version=$manifest" >> "$GITHUB_OUTPUT"
+
+  vpk:
+    name: App (.vpk)
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: vitasdk/vitasdk:2026.08
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host compiler and Rust
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_NIGHTLY" --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: cargo-vita
+        run: cargo install cargo-vita --version "$CARGO_VITA_VERSION" --locked
+
+      - name: Build the .vpk
+        run: cargo vita build vpk --release --locked --bin nfsu2-vita
+
+      # The notices are made from this very build, so the release's copy is
+      # right even when the repository's has drifted.
+      - name: Third-party notices
+        run: |
+          python3 licenses/gen_vpk_licenses.py --toolchain "$RUST_NIGHTLY"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git diff --quiet -- licenses/vpk-third-party.txt \
+            || echo "::warning::licenses/vpk-third-party.txt in the repository differs from this build's"
+
+      # pthread-embedded is LGPL-2.1 and linked statically: its source, at
+      # the commit this SDK was built from, goes with the release.
+      - name: Collect
+        run: |
+          set -eu
+          commit=$(awk '$1 == "pthread-embedded" { print $2 }' "$VITASDK/version_info.txt")
+          if [ -z "$commit" ]; then
+            echo "::error::no pthread-embedded commit in $VITASDK/version_info.txt"
+            exit 1
+          fi
+          mkdir -p out
+          curl -fsSL --retry 3 -o "out/pthread-embedded-$commit.tar.gz" \
+            "https://github.com/vitasdk/pthread-embedded/archive/$commit.tar.gz"
+          cp target/armv7-sony-vita-newlibeabihf/release/nfsu2-vita.vpk out/
+          cp licenses/vpk-third-party.txt out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vpk
+          path: out/
+          if-no-files-found: error
+
+  ffmpeg:
+    name: ffmpeg (lean, GPL)
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      LLVM_MINGW: llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64
+      X264_COMMIT: b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config xz-utils bzip2
+
+      # The pins are build.sh's own (its header) and
+      # setup/licenses/ffmpeg-source.txt's. A changed pin changes all three.
+      - name: Sources
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/ffmpeg-lean"
+          mkdir -p "$W/src" "$W/dl"
+          echo "W=$W" >> "$GITHUB_ENV"
+          fetch() { curl -fsSL --retry 3 -o "$W/dl/$1" "$2"; }
+          fetch "$LLVM_MINGW.tar.xz" "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/$LLVM_MINGW.tar.xz"
+          fetch ffmpeg-8.1.4.tar.xz https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz
+          fetch ffmpeg-8.1.4.tar.xz.asc https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz.asc
+          fetch nasm-2.16.03.tar.xz https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-2.16.03.tar.xz
+          fetch x264-stable.tar.bz2 https://code.videolan.org/videolan/x264/-/archive/stable/x264-stable.tar.bz2
+          fetch soxr-0.1.3-Source.tar.xz https://downloads.sourceforge.net/project/soxr/soxr-0.1.3-Source.tar.xz
+          cd "$W/dl"
+          got=$(bzcat x264-stable.tar.bz2 | git get-tar-commit-id || true)
+          if [ "$got" != "$X264_COMMIT" ]; then
+            echo "::error::x264's stable branch is at ${got:-an unknown commit}, not $X264_COMMIT: update the pin in setup/ffmpeg-lean/build.sh, setup/licenses/ffmpeg-source.txt and this workflow"
+            exit 1
+          fi
+          sha256sum -c - <<'EOF'
+          a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b  llvm-mingw-20261202-ucrt-ubuntu-22.04-x86_64.tar.xz
+          8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  ffmpeg-8.1.4.tar.xz
+          1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148  nasm-2.16.03.tar.xz
+          740126cb48549ca4e2f09b4ae13beed592d5b54744044e38f28662fd96d0ba56  x264-stable.tar.bz2
+          b111c15fdc8c029989330ff559184198c161100a59312f5dc19ddeb9b5a15889  soxr-0.1.3-Source.tar.xz
+          EOF
+          tar -xJf "$LLVM_MINGW.tar.xz" -C "$W"
+          tar -xJf ffmpeg-8.1.4.tar.xz -C "$W/src"
+          tar -xJf nasm-2.16.03.tar.xz -C "$W/src"
+          tar -xjf x264-stable.tar.bz2 -C "$W/src"
+          tar -xJf soxr-0.1.3-Source.tar.xz -C "$W/src"
+
+      - name: Build ffmpeg.exe
+        run: bash setup/ffmpeg-lean/build.sh "$W"
+
+      - name: Collect
+        run: |
+          set -eu
+          mkdir -p out/bin out/source
+          cp "$W/prefix/bin/ffmpeg.exe" out/bin/
+          cp "$W/src/ffmpeg-8.1.4/COPYING.GPLv2" out/bin/
+          cp "$W/dl/ffmpeg-8.1.4.tar.xz" "$W/dl/ffmpeg-8.1.4.tar.xz.asc" \
+             "$W/dl/x264-stable.tar.bz2" "$W/dl/soxr-0.1.3-Source.tar.xz" out/source/
+          cp setup/ffmpeg-lean/build.sh out/source/ffmpeg-lean-build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg
+          path: out/bin/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-source
+          path: out/source/
+          if-no-files-found: error
+
+  setup:
+    name: Setup (Windows)
+    needs: [version, vpk, ffmpeg]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vpk
+          path: dist/vpk
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg
+          path: dist/ffmpeg
+
+      - name: The ffmpeg runs and is the lean build
+        run: |
+          line=$(dist/ffmpeg/ffmpeg.exe -hide_banner -version | head -n 1)
+          echo "$line"
+          case "$line" in
+            *8.1.4-nfsu2-vita-lean*) ;;
+            *) echo "::error::unexpected ffmpeg: $line"; exit 1 ;;
+          esac
+
+      - name: Rust
+        run: rustup toolchain install "$RUST_NIGHTLY" --profile minimal
+
+      - name: Build the setup
+        working-directory: setup
+        env:
+          NFSU2_VITA_VPK: ${{ github.workspace }}/dist/vpk/nfsu2-vita.vpk
+          NFSU2_VITA_FFMPEG: ${{ github.workspace }}/dist/ffmpeg/ffmpeg.exe
+          NFSU2_VITA_FFMPEG_LICENSE: ${{ github.workspace }}/dist/ffmpeg/COPYING.GPLv2
+          NFSU2_VITA_BUILD_LABEL: ${{ needs.version.outputs.version }}
+        run: cargo +"$RUST_NIGHTLY" build --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: setup/target/release/VitaU2-Setup.exe
+          if-no-files-found: error
+
+  publish:
+    name: Draft the release
+    needs: [version, vpk, ffmpeg, setup]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+
+      - name: Assemble
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -eu
+          mkdir release
+          cp dl/vpk/nfsu2-vita.vpk "release/VitaU2-$VERSION.vpk"
+          cp dl/setup/VitaU2-Setup.exe "release/VitaU2-Setup-$VERSION.exe"
+          cp dl/vpk/pthread-embedded-*.tar.gz release/
+          cp dl/ffmpeg-source/* release/
+          cp LICENSE release/LICENSE.txt
+          cp dl/vpk/vpk-third-party.txt release/
+          cp setup/licenses/setup-third-party.txt release/
+          cp setup/licenses/ffmpeg-source.txt release/
+          (cd release && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          pthread=$(cd release && ls pthread-embedded-*.tar.gz)
+          cat > notes.md <<EOF
+          VitaU2 $VERSION.
+
+          **To install**, download \`VitaU2-Setup-$VERSION.exe\` and follow the README's Install section. The setup carries the app; \`VitaU2-$VERSION.vpk\` is also here on its own.
+
+          You need your own PC copy of Need for Speed Underground 2, patched to 1.2. No game files are included in this release.
+
+          **Sources.** This project's source is this tag. The setup carries a build of FFmpeg 8.1.4 with x264 and libsoxr (GPL-2.0-or-later); its exact sources and build script are attached: \`ffmpeg-8.1.4.tar.xz\`, \`x264-stable.tar.bz2\`, \`soxr-0.1.3-Source.tar.xz\`, \`ffmpeg-lean-build.sh\` (see \`ffmpeg-source.txt\`). The app links pthread-embedded (LGPL-2.1-or-later) statically; its source is \`$pthread\`. Licences: \`LICENSE.txt\`, \`vpk-third-party.txt\`, \`setup-third-party.txt\`.
+
+          **Checksums** are in \`SHA256SUMS\`.
+
+          Not affiliated with or endorsed by Electronic Arts.
+          EOF
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "VitaU2 $VERSION" --notes-file notes.md

@@ -1,0 +1,12 @@
+// Motion Blur over the frame (N60's layer 1, 0x5C6BE0; src/screen_fx.rs):
+// the filtered copy at the amount, BLENDFACTOR / INVBLENDFACTOR with the
+// factor floor(amount 255) in every byte. GXM has no blend constant, so the
+// amount, uMix.x, is the fragment's alpha, drawn SRC_ALPHA /
+// ONE_MINUS_SRC_ALPHA with the frame's alpha kept.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 uMix) : COLOR
+{
+    return float4(tex2D(tex, vTexcoord).rgb, uMix.x);
+}

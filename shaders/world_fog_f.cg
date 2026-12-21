@@ -1,0 +1,17 @@
+// A translucent world material fogged at its own depth (item 60's rest):
+// IDI_WORLD_FX's sat(2 t0 v0) and t0.a v0.a, the colour then taken toward
+// the fog's by the factor world_fog_v.cg passes, as D3D's fog mixes a
+// surface before the blend (SRCALPHA/INVSRCALPHA, the pack's blend 1).
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    float4 vLight : TEXCOORD1,
+    float vFog : TEXCOORD2,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 uTint,
+    uniform float4 uFogColour) : COLOR
+{
+    float4 texel = tex2D(tex, vTexcoord);
+    float3 shaded = saturate(2.0f * texel.rgb * vLight.rgb * uTint.rgb);
+    float3 fogged = lerp(uFogColour.rgb, shaded, vFog);
+    return float4(fogged, texel.a * vLight.a * uTint.a);
+}

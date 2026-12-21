@@ -1,0 +1,23 @@
+// Over Bright's last filter and its subtraction in one (item 62, A5b;
+// src/bloom.rs): IDI_FILTER_FX's fourth pass down B (uTaps as
+// bloom_blur_f.cg takes them), less the frame at half size times the cutoff
+// (`A - C x subtract`, REVSUBTRACT), saturated as the 8-bit target
+// saturated it, at the strength the add drew A into S with. `frame` is the
+// display's surface read bilinear at the half size, each texel the mean of
+// four as the copy into C was. uMix is (subtract, strength, 0, 0). Added
+// ONE/ONE over S faded, alpha not written.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D frame : TEXUNIT1,
+    uniform float4 uTaps[4],
+    uniform float4 uMix) : COLOR
+{
+    float4 sum = uTaps[0].z * tex2D(tex, vTexcoord + uTaps[0].xy);
+    sum += uTaps[1].z * tex2D(tex, vTexcoord + uTaps[1].xy);
+    sum += uTaps[2].z * tex2D(tex, vTexcoord + uTaps[2].xy);
+    sum += uTaps[3].z * tex2D(tex, vTexcoord + uTaps[3].xy);
+    float3 base = tex2D(frame, vTexcoord).rgb;
+    float3 glow = saturate(sum.rgb - base * uMix.x) * uMix.y;
+    return float4(glow, 0.0f);
+}

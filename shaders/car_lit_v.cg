@@ -1,0 +1,32 @@
+// The car in one pass (item 62, A6): IDI_CAR_FX's sum, where the car was
+// drawn plain, multiplied by its light pass, and its specular and the cube
+// added over it in two more passes (items 60 and 14). Stream 0 is the
+// part's textured buffer, 1 its light, 2 its specular, 3 its weight and
+// reflected vector (R in the part's own space, 2 d N - V), as the three
+// passes read them; `wvp` is the part's model-view-projection as vita2d's
+// programs take it and `uTurn` turns R into the cube's space, the view's
+// right, down and forward, as envmap_v.cg does. No depth bias: this pass
+// writes the depth itself.
+void main(
+    float3 aPosition,
+    float2 aTexcoord,
+    float4 aLight,
+    float4 aSpecular,
+    float4 aWeight,
+    float4 aReflect,
+    uniform float4x4 wvp,
+    uniform float4x4 uTurn,
+    float4 out vPosition : POSITION,
+    float2 out vTexcoord : TEXCOORD0,
+    float4 out vLight : TEXCOORD1,
+    float4 out vSpecular : TEXCOORD2,
+    float4 out vWeight : TEXCOORD3,
+    float3 out vReflect : TEXCOORD4)
+{
+    vPosition = mul(float4(aPosition, 1.f), wvp);
+    vTexcoord = aTexcoord;
+    vLight = aLight;
+    vSpecular = aSpecular;
+    vWeight = aWeight;
+    vReflect = mul(float4(aReflect.xyz, 0.f), uTurn).xyz;
+}

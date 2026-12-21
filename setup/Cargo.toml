@@ -1,0 +1,66 @@
+[package]
+name = "nfsu2-vita-setup"
+version = "0.91.4"
+edition = "2021"
+build = "build.rs"
+publish = false
+description = "Prepares the Vita port's card folder from an installed copy of the PC game"
+license = "GPL-3.0-or-later"
+
+# Its own workspace root, apart from the port's package one folder up.
+[workspace]
+
+# `public`: the setup for the port's public build (`--features public` on
+# both). It writes the public build's card folder (`build.rs`) and keeps one
+# log, the last run's. The public repository's manifest turns it on by
+# default.
+[features]
+public = []
+default = ["public"]
+
+[[bin]]
+name = "VitaU2-Setup"
+path = "src/main.rs"
+
+[dependencies]
+# The port's own dependency, for its cook (as the port's Cargo.toml has it).
+gizmo-nfs = { git = "https://github.com/bdrtr/PryHUB", package = "gizmo-nfs", default-features = false }
+# The window on DirectX 12 alone (lean, 2026-12-15): wgpu's Vulkan, GL,
+# Metal and web back ends left out. Glow, the GL renderer, drew a blank
+# white window on the build PC (`b5c31e7`).
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+rfd = "0.18"
+winreg = "0.56"
+sha1 = "0.11"
+zstd = { version = "0.14", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
+
+[build-dependencies]
+zstd = { version = "0.14", default-features = false, features = ["zstdmt"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Lean (the Author, 2026-12-15: "a lean and small runfile"): the window's
+# crates (eframe, wgpu and the rest) built for size; the setup's own code,
+# which holds the cook, and the crates the cook and the check lean on at
+# full speed.
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.gizmo-nfs]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3

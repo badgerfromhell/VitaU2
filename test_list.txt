@@ -1,0 +1,4 @@
+# The tests a development build lists under Developer > Test List: a
+# numbered line starts a test and is its title, the lines under it its page
+# (`src/test_list.rs`). A public build has no Developer pages and reads none
+# of this file; it stays so a build without the `public` feature compiles.

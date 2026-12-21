@@ -1,0 +1,16 @@
+// Motion Blur's filter (N60's layer 1, 0x5CC460 through 0x5C5C00; src/screen_fx.rs):
+// IDI_FILTER_FX's four taps at a quarter each, tap j the frame stretched so
+// its corners move by j times the offsets, TL (-j o0, -j o1) to BR
+// (1 - j o2, 1 - j o3). uTaps[j] is that stretch as (su, sv, ou, ov):
+// uv' = uv (su, sv) + (ou, ov). The shader's order is t1, t0, t2, t3.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 uTaps[4]) : COLOR
+{
+    float4 sum = 0.25f * tex2D(tex, vTexcoord * uTaps[1].xy + uTaps[1].zw);
+    sum += 0.25f * tex2D(tex, vTexcoord * uTaps[0].xy + uTaps[0].zw);
+    sum += 0.25f * tex2D(tex, vTexcoord * uTaps[2].xy + uTaps[2].zw);
+    sum += 0.25f * tex2D(tex, vTexcoord * uTaps[3].xy + uTaps[3].zw);
+    return sum;
+}

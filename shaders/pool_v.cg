@@ -1,0 +1,36 @@
+// The headlamps' pool as the original draws it (IDI_WORLDHEADLIGHT_FX,
+// items 57 and 92): a world batch in the beam again, its texture projected
+// from the car's lamps. `wvp` is the world's view-projection as vita2d's
+// programs take it; `uBeam` is `headlight_pool::Projector::matrix`, which
+// puts (u w, v w, 0, w) out, w the depth along the beam. `uBias` takes the
+// clip depth toward the eye: this program is compiled on the device and the
+// world's by the SDK, and a position of the map's size rounds differently in
+// its last bits through the two, which a depth equality cannot survive.
+// `uFog` fogs the term at the surface's own depth as world_fog_v.cg does,
+// for a translucent batch drawn after the fog's layers (its pool after the
+// surface, as IDI_WORLDHEADLIGHT_FX's FOGENABLE fogs the pool inside the
+// surface's own draw); (0, 0, 1, 0) leaves it whole under the layers.
+// `vCover` 1: the vertex's alpha is pool_lit_v.cg's, for a translucent
+// surface.
+void main(
+    float3 aPosition,
+    float2 aTexcoord,
+    uniform float4x4 wvp,
+    uniform float4x4 uBeam,
+    uniform float uBias,
+    uniform float4 uFog,
+    float4 out vPosition : POSITION,
+    float2 out vTexcoord : TEXCOORD0,
+    float4 out vBeam : TEXCOORD1,
+    float out vFog : TEXCOORD2,
+    float out vCover : TEXCOORD3)
+{
+    float4 position = float4(aPosition, 1.f);
+    vPosition = mul(position, wvp);
+    float whole = clamp((uFog.x - vPosition.w) * uFog.y, uFog.z, 1.0f);
+    vFog = 1.0f - (1.0f - whole) * uFog.w;
+    vPosition.z -= uBias;
+    vTexcoord = aTexcoord;
+    vBeam = mul(position, uBeam);
+    vCover = 1.0f;
+}

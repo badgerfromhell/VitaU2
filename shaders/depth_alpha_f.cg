@@ -1,0 +1,6 @@
+// Depth of Field's depth (N86): the vertex's depth as the fragment's alpha,
+// patched to write the frame's alpha alone (D3DRS_COLORWRITEENABLE 8).
+float4 main(float4 vDepth : TEXCOORD0) : COLOR
+{
+    return float4(0.0f, 0.0f, 0.0f, vDepth.x);
+}

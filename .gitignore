@@ -1,0 +1,45 @@
+# Build output
+/target/
+/setup/target/
+*.vpk
+*.elf
+*.velf
+*.self
+eboot.bin
+param.sfo
+**/*.rs.bk
+
+# The setup's output folder, and ffmpeg-lean's work folders
+VitaU2/
+/setup/ffmpeg-lean/*/
+
+# The original game's files, and anything extracted from them, never belong
+# here: the game is read from the player's own copy at run time.
+/nfsu2/
+*.BIN
+*.bin
+*.BUN
+*.bun
+*.lzc
+*.vp6
+*.mus
+*.abk
+*.asf
+*.fng
+
+# ...but this small file is the project's own
+!src/debug/font.bin
+
+# Logs from a card
+log.csv
+runlog-*.csv
+
+# Editors and systems
+*.bak
+*.swp
+*~
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

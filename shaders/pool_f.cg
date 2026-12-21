@@ -1,0 +1,29 @@
+// The pool's term, added over what the world's two passes left: the
+// original's sat(2 t0 (t1 t2 HeadlightColor + v0)) is exactly that sum
+// saturated, so this draws 2 t0 t1 t2 HeadlightColor at ONE/ONE.
+// `headlights` is HEADLIGHTS, `clip` the 64-texel clip by depth, `uColour`
+// the bulb's colour with the clip's scale in w; `uAlpha` 1 weighs the term by
+// the texel's alpha, as a cutout's own blend weighs it, and 0 leaves it
+// whole, a road's alpha being its reflectivity. `vFog` the fog's factor at
+// the surface (pool_v.cg), 1 where the layers fog it; `vCover` the vertex's
+// alpha on a translucent surface (pool_lit_v.cg), 1 elsewhere.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    float4 vBeam : TEXCOORD1,
+    float vFog : TEXCOORD2,
+    float vCover : TEXCOORD3,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D headlights : TEXUNIT1,
+    uniform sampler2D clip : TEXUNIT2,
+    uniform float4 uColour,
+    uniform float uAlpha) : COLOR
+{
+    float4 texel = tex2D(tex, vTexcoord);
+    // Behind the lamps the clip is dark, so the guard only keeps the
+    // division finite.
+    float depth = max(vBeam.w, 0.001f);
+    float3 beam = tex2D(headlights, vBeam.xy / depth).rgb;
+    float fall = tex2D(clip, float2(uColour.w * vBeam.w + 0.5f, 0.5f)).r;
+    float weight = lerp(1.0f, texel.a, uAlpha) * vCover;
+    return float4(2.0f * texel.rgb * beam * fall * weight * vFog * uColour.rgb, texel.a);
+}

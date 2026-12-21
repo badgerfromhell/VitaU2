@@ -1,0 +1,11 @@
+# Windows only: a static C runtime, so the exe needs no Visual C++ runtime.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Paths in the binary (panic locations) as `crate-version/src/...`, not the
+# build machine's folders. Needs nightly cargo, which the setup builds with.
+[unstable]
+trim-paths = true
+
+[profile.release]
+trim-paths = "all"

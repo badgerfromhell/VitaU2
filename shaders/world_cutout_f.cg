@@ -1,0 +1,22 @@
+// The world's alpha-tested materials lit per vertex, as IDI_WORLD_FX draws
+// them: sat(2 t0 v0) in rgb and t0.a v0.a in alpha (`mul r0,t0,v0; add
+// r0.xyz,r0,r0`), and a pixel whose alpha is 95/255 or under discarded, the
+// texture's pack state (blend byte 0, alpha-test byte 1: ALPHAREF 95,
+// ALPHAFUNC GREATER, 0x5BCC30, 0x5C2473). The test reads the shader's own
+// alpha, the texel's times the vertex's, as the original's fixed test reads
+// r0.a. Patched with no blend, as blend 0 draws, and writing depth. uTint as
+// world_lit_f.cg: the level in rgb, the alpha's weight in a.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    float4 vLight : TEXCOORD1,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 uTint) : COLOR
+{
+    float4 texel = tex2D(tex, vTexcoord);
+    float coverage = texel.a * vLight.a;
+    if (coverage <= 0.37254902f) {
+        discard;
+    }
+    float3 shaded = saturate(2.0f * texel.rgb * vLight.rgb * uTint.rgb);
+    return float4(shaded, coverage * uTint.a);
+}

@@ -1,0 +1,13 @@
+The files in this folder (font.bin, font.rs, mod.rs, screen.rs) are
+copied unchanged from the vita-rust examples, crates/4-vitasdk/src/debug:
+
+    https://github.com/vita-rust/examples
+
+They are used under the MIT License or the Apache License 2.0, at your
+option, as that repository licenses its code. Both texts are in
+licenses/texts/vita-rust-examples-LICENSE-MIT.txt and
+licenses/texts/vita-rust-examples-LICENSE-APACHE.txt, and in
+licenses/vpk-third-party.txt.
+
+The rest of this project is under the GNU General Public License,
+version 3 or later (LICENSE).

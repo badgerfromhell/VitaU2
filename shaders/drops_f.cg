@@ -1,0 +1,21 @@
+// The camera's drops as the original draws them (fx\rain_drop.efx,
+// IDI_RAIN_DROP_FX's ps_2_0 at resource offset 1932; N7, src/rain_camera.rs):
+// a texel of RAINDROPPC displaces where the scene is read. `uOffset` is
+// RAINDROPOFFSET, (x - q, y + q, q, -q) in the picture's own 0..1 (its
+// green scales its x, its blue its y), `uAlpha` RAINDROPALPHA (three times the
+// drop's remaining life, not clamped). The scene is read at that place
+// through a copy of the frame taken before the first drop (`scene`), times
+// 1.2 (c2.x = 0x3F99999A); the texture's alpha times `uAlpha` is the alpha
+// the blend, SRCALPHA / INVSRCALPHA over RGB only, weighs it by.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D displace : TEXUNIT0,
+    uniform sampler2D scene : TEXUNIT1,
+    uniform float4 uOffset,
+    uniform float uAlpha) : COLOR
+{
+    float4 d = tex2D(displace, vTexcoord);
+    float2 uv = float2(d.g * uOffset.z + uOffset.x, d.b * uOffset.w + uOffset.y);
+    float3 c = tex2D(scene, uv).rgb * 1.2000000476837158f;
+    return float4(c, d.a * uAlpha);
+}

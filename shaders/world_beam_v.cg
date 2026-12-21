@@ -1,0 +1,24 @@
+// IDI_WORLDHEADLIGHT_FX in one pass (item 62, A4): a world batch in the
+// headlamps' beam, its texture, its light per vertex and the pool together,
+// where the beam's batches were drawn by the world's passes and then once
+// more by the pool's program (items 57 and 92). `wvp` as vita2d's programs
+// take it; `uBeam` is `headlight_pool::Projector::matrix`, which puts
+// (u w, v w, 0, w) out, w the depth along the beam. Stream 0 is the world's
+// textured buffer, stream 1 its light buffer.
+void main(
+    float3 aPosition,
+    float2 aTexcoord,
+    float4 aLight,
+    uniform float4x4 wvp,
+    uniform float4x4 uBeam,
+    float4 out vPosition : POSITION,
+    float2 out vTexcoord : TEXCOORD0,
+    float4 out vLight : TEXCOORD1,
+    float4 out vBeam : TEXCOORD2)
+{
+    float4 position = float4(aPosition, 1.f);
+    vPosition = mul(position, wvp);
+    vTexcoord = aTexcoord;
+    vLight = aLight;
+    vBeam = mul(position, uBeam);
+}

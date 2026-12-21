@@ -1,0 +1,24 @@
+// A translucent world material fogged at its own depth (item 60's rest):
+// world_lit_v.cg's outputs and the fog's factor, which the original's
+// world vertex program takes from view Z (0x5BDDE0): clamp((far - z) /
+// (far - near), lowest, 1), taken `strength` of the way from 1
+// (rain::FogDraw::factor). The clip's w is the view depth here (the
+// world's projection keeps it so). uFog: far, 1 / (far - near), lowest
+// factor, strength.
+void main(
+    float3 aPosition,
+    float2 aTexcoord,
+    float4 aLight,
+    uniform float4x4 wvp,
+    uniform float4 uFog,
+    float4 out vPosition : POSITION,
+    float2 out vTexcoord : TEXCOORD0,
+    float4 out vLight : TEXCOORD1,
+    float out vFog : TEXCOORD2)
+{
+    vPosition = mul(float4(aPosition, 1.f), wvp);
+    vTexcoord = aTexcoord;
+    vLight = aLight;
+    float whole = clamp((uFog.x - vPosition.w) * uFog.y, uFog.z, 1.0f);
+    vFog = 1.0f - (1.0f - whole) * uFog.w;
+}

@@ -1,0 +1,31 @@
+// The pool's term on an alpha-tested surface (blend byte 0, alpha-test byte
+// 1), as the original draws it: IDI_WORLDHEADLIGHT_FX adds the pool inside
+// the surface's own draw, sat(2 t0 (t1 t2 HeadlightColor + v0)), and the
+// pack's state (0x5BCC30: no blend, ALPHAREF 95, ALPHAFUNC GREATER on
+// t0.a v0.a) writes it whole where the test passes and nowhere else. So the
+// term, 2 t0 t1 t2 HeadlightColor, is added whole where world_cutout_f.cg's
+// test passes, with the coverage from pool_lit_v.cg's `vCover`, the
+// vertex's alpha. `headlights` is HEADLIGHTS, `clip` the 64-texel clip by
+// depth, `uColour` the bulb's colour with the clip's scale in w; `vFog` as
+// pool_f.cg's.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    float4 vBeam : TEXCOORD1,
+    float vFog : TEXCOORD2,
+    float vCover : TEXCOORD3,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D headlights : TEXUNIT1,
+    uniform sampler2D clip : TEXUNIT2,
+    uniform float4 uColour) : COLOR
+{
+    float4 texel = tex2D(tex, vTexcoord);
+    if (texel.a * vCover <= 0.37254902f) {
+        discard;
+    }
+    // Behind the lamps the clip is dark, so the guard only keeps the
+    // division finite.
+    float depth = max(vBeam.w, 0.001f);
+    float3 beam = tex2D(headlights, vBeam.xy / depth).rgb;
+    float fall = tex2D(clip, float2(uColour.w * vBeam.w + 0.5f, 0.5f)).r;
+    return float4(2.0f * texel.rgb * beam * fall * vFog * uColour.rgb, texel.a);
+}

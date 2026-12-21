@@ -1,0 +1,16 @@
+// The original's filter (IDI_FILTER_FX's four-tap ps_1_1; item 57,
+// src/bloom.rs): four texels, each at its weight. uTaps[i] is (du, dv,
+// weight, 0), the offsets over the source's size: the tables 0x7FF1CC
+// (across) and 0x7FF19C (down), a third at one texel and a sixth at three
+// either side.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform float4 uTaps[4]) : COLOR
+{
+    float4 sum = uTaps[0].z * tex2D(tex, vTexcoord + uTaps[0].xy);
+    sum += uTaps[1].z * tex2D(tex, vTexcoord + uTaps[1].xy);
+    sum += uTaps[2].z * tex2D(tex, vTexcoord + uTaps[2].xy);
+    sum += uTaps[3].z * tex2D(tex, vTexcoord + uTaps[3].xy);
+    return sum;
+}

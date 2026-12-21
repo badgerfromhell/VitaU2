@@ -1,0 +1,158 @@
+name: Build
+
+# Every push and pull request: formatting and the host tests, the app (.vpk)
+# for the PS Vita, and the Windows setup without its ffmpeg. The release
+# workflow (release.yml) builds the full set for a version tag.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The toolchain the project is built and tested with. cargo-vita builds
+  # the standard library from source, so this is also the std the app links.
+  RUST_NIGHTLY: nightly-2026-08-23
+  CARGO_VITA_VERSION: 0.2.2
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host-tests:
+    name: Formatting and host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --component rustfmt
+          rustup default "$RUST_NIGHTLY"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: host-${{ env.RUST_NIGHTLY }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: host-${{ env.RUST_NIGHTLY }}-
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      # The runner has no game files. The tests that compare against the
+      # original files skip when the files are missing.
+      - name: Host tests
+        run: cargo test --release --locked --bin pcdrive --bin worldaudit
+
+  vpk:
+    name: App (.vpk)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # The official VitaSDK image of the 2026.08 series: Ubuntu 24.04 with the
+    # SDK in /usr/local/vitasdk (VITASDK and PATH set) and its packages,
+    # libvita2d among them. It runs as root.
+    container: vitasdk/vitasdk:2026.08
+    steps:
+      - uses: actions/checkout@v4
+
+      # Rust needs a host C compiler to link build scripts; the image has none.
+      - name: Host compiler and Rust
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_NIGHTLY" --component rust-src
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-vita
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: vpk-${{ env.RUST_NIGHTLY }}-${{ env.CARGO_VITA_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: vpk-${{ env.RUST_NIGHTLY }}-${{ env.CARGO_VITA_VERSION }}-
+
+      - name: cargo-vita
+        run: command -v cargo-vita >/dev/null || cargo install cargo-vita --version "$CARGO_VITA_VERSION" --locked
+
+      # The public manifest turns the `public` feature on by default.
+      - name: Build the .vpk
+        run: cargo vita build vpk --release --locked --bin nfsu2-vita
+
+      - name: Third-party notices match this build
+        run: |
+          python3 licenses/gen_vpk_licenses.py --toolchain "$RUST_NIGHTLY" --check \
+            || echo "::warning::licenses/vpk-third-party.txt differs from this build: run licenses/gen_vpk_licenses.py and commit the result"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vpk
+          path: target/armv7-sony-vita-newlibeabihf/release/nfsu2-vita.vpk
+          if-no-files-found: error
+
+  setup:
+    name: Setup (Windows, without ffmpeg)
+    needs: vpk
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vpk
+          path: dist
+
+      - name: Rust
+        run: rustup toolchain install "$RUST_NIGHTLY" --profile minimal
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            setup/target
+          key: setup-${{ env.RUST_NIGHTLY }}-${{ hashFiles('setup/Cargo.lock') }}
+          restore-keys: setup-${{ env.RUST_NIGHTLY }}-
+
+      # The setup names the build it carries; the public build's label is
+      # the manifest's version.
+      - name: Version
+        id: version
+        run: |
+          version=$(python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # NFSU2_VITA_FFMPEG=none: no ffmpeg inside, so this setup skips the
+      # movie step. The release workflow builds and embeds it.
+      - name: Build the setup
+        working-directory: setup
+        env:
+          NFSU2_VITA_VPK: ${{ github.workspace }}/dist/nfsu2-vita.vpk
+          NFSU2_VITA_FFMPEG: none
+          NFSU2_VITA_BUILD_LABEL: ${{ steps.version.outputs.version }}
+        run: cargo +"$RUST_NIGHTLY" build --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup-without-ffmpeg
+          path: setup/target/release/VitaU2-Setup.exe
+          if-no-files-found: error

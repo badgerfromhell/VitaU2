@@ -1,0 +1,16 @@
+// Depth of Field's depth (N86): IDI_WORLD_FX's and IDI_CAR_FX's second
+// pass, `min(max(view z x FocalRange, 0), 1)` per vertex into the frame's
+// alpha. `wvp` is the draw's view-projection as vita2d's programs take it;
+// its clip w is the view's depth. Stream 0 is a world or car buffer, its
+// position first, whatever its stride.
+void main(
+    float3 aPosition,
+    uniform float4x4 wvp,
+    uniform float4 uRange,
+    float4 out vPosition : POSITION,
+    float4 out vDepth : TEXCOORD0)
+{
+    vPosition = mul(float4(aPosition, 1.f), wvp);
+    float d = min(max(vPosition.w * uRange.x, 0.0f), 1.0f);
+    vDepth = float4(d, d, d, d);
+}

@@ -1,0 +1,6 @@
+# The nightly the project is built and tested with (the workflows pin the
+# same). The Vita target builds its standard library, so rust-src is needed.
+[toolchain]
+channel = "nightly-2026-08-23"
+components = ["rust-src", "rustfmt"]
+profile = "minimal"

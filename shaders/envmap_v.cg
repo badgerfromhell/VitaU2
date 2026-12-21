@@ -1,0 +1,25 @@
+// The car's environment pass (item 14, `car_envmap`): the car's opaque
+// textured faces once more, after the light pass and the specular, with each
+// vertex's weight and reflected vector from the car-light worker (R in the
+// part's own space, IDI_CAR_FX's 2 d N - V). `wvp` is the part's
+// model-view-projection as vita2d's programs take it; `uTurn` turns R from
+// the part's space into the cube's, the view's right, down and forward, as
+// the original's WorldView does (`v x uTurn`); `uBias` takes the clip depth
+// toward the eye, as the pool's program does, this one being compiled on the
+// device and the car's by the SDK.
+void main(
+    float3 aPosition,
+    float4 aWeight,
+    float4 aReflect,
+    uniform float4x4 wvp,
+    uniform float4x4 uTurn,
+    uniform float uBias,
+    float4 out vPosition : POSITION,
+    float3 out vReflect : TEXCOORD0,
+    float4 out vWeight : TEXCOORD1)
+{
+    vPosition = mul(float4(aPosition, 1.f), wvp);
+    vPosition.z -= uBias;
+    vReflect = mul(float4(aReflect.xyz, 0.f), uTurn).xyz;
+    vWeight = aWeight;
+}
