@@ -12,6 +12,8 @@ behave the way the original does.
 **This repository holds none of the game's files or assets, and neither do
 its releases.** You need your own legally owned copy of the PC game.
 
+Help, news and talk: the [VitaU2 Discord](https://discord.gg/CHPz5ycWes).
+
 ## What it is, and what it is not
 
 It is:
@@ -138,7 +140,8 @@ Start **VitaU2** from the home screen.
 
 ## Reporting a bug
 
-Open an issue on the [Issues](../../issues) page. Please give:
+Open an issue on the [Issues](../../issues) page, or post in #bug-reports on
+the [Discord](https://discord.gg/CHPz5ycWes). Please give:
 
 - the version (from the release you installed);
 - the hardware: PS Vita 1000, 2000 or PS TV, and the firmware;
@@ -249,11 +252,9 @@ llvm-mingw toolchain named at the top of that script; give its
 Releases are numbered `0.9x.y` until the project is complete enough to be
 called 1.0.0.
 
-- `0.90.0` is the first public release.
-- `0.91.0` adds LAN play.
-- A release of small fixes raises the last number: `0.90.1`, `0.90.2`.
-- A release with a major addition, such as LAN play, raises the middle one:
-  `0.91.0`.
+- `0.91.4` is the first public release.
+- A release of small fixes raises the last number: `0.91.5`, `0.91.6`.
+- A release with a major addition raises the middle one: `0.92.0`.
 
 A tag `v<version>` on a commit whose `Cargo.toml` has that version builds the
 release.
@@ -270,6 +271,17 @@ ffmpeg for the movies.
 Each release lists the SHA-256 of every file in `SHA256SUMS`, and every
 release is built from its tag by the workflow in this repository, so you can
 check what you downloaded, or build it yourself.
+
+## Community and support
+
+The [VitaU2 Discord](https://discord.gg/CHPz5ycWes) has help with the install,
+bug reports, news of releases, and people running it on their own Vitas.
+
+VitaU2 is free and stays free: nothing in it is behind a payment. If you'd
+like to buy the developer a coffee anyway, there's a
+[Ko-fi](https://ko-fi.com/badgerfromhell), also behind the Sponsor button at
+the top of this page. Need for Speed: Underground 2 belongs to Electronic
+Arts, so a tip is for the port's work only, never for the game.
 
 ## Licence
 
