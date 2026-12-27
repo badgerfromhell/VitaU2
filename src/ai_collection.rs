@@ -194,6 +194,25 @@ impl Element {
         [-left - (base + extra), right - (base + extra)]
     }
 
+    /// [`Element::raw_bounds`] of the five lanes, the node's widths read
+    /// once.
+    pub fn lanes_raw_bounds(&self) -> [[f64; 2]; 5] {
+        let n = &self.node;
+        let wider = f64::from(n.widths[0].max(n.widths[1]));
+        let (mut left, mut right) = (
+            f64::from(n.widths[0]) / 256.0,
+            f64::from(n.widths[1]) / 256.0,
+        );
+        if self.reverse {
+            std::mem::swap(&mut left, &mut right);
+        }
+        std::array::from_fn(|slot| {
+            let byte = n.lanes[mapped(self.reverse, LANES[slot]) as usize];
+            let line = f64::from(byte) * wider / 32768.0 + c(self.extra[slot]);
+            [-left - line, right - line]
+        })
+    }
+
     /// The element's tangent, at its start or end (`0x4122C0`'s axis).
     pub fn virtual_tangent(&self, start: bool) -> [f32; 2] {
         if start != self.reverse {
@@ -330,9 +349,8 @@ pub struct SpeedStep {
     pub speeds: [f32; 5],
 }
 
-/// The speeds propagated from `start` (`0x40A6E0`): forward each element's
-/// centre speed at most what the acceleration curve reaches from its
-/// neighbour's, backward what the braking does; the lanes' by a slope.
+/// [`propagate`]'s steps listed.
+#[cfg(test)]
 pub fn speed_limits(
     elements: &mut [Element],
     start: i64,
@@ -340,10 +358,29 @@ pub fn speed_limits(
     braking: f32,
     curve: &Curve,
 ) -> Vec<SpeedStep> {
+    let mut steps = Vec::new();
+    propagate(elements, start, forward, braking, curve, |step| {
+        steps.push(step);
+    });
+    steps
+}
+
+/// The speeds propagated from `start` (`0x40A6E0`): forward each element's
+/// centre speed at most what the acceleration curve reaches from its
+/// neighbour's, backward what the braking does; the lanes' by a slope.
+/// Each step to `each` (ours, item 62: every car's collection is refreshed
+/// every frame, and the lists of its steps were read by the tests alone).
+fn propagate(
+    elements: &mut [Element],
+    start: i64,
+    forward: bool,
+    braking: f32,
+    curve: &Curve,
+    mut each: impl FnMut(SpeedStep),
+) {
     let n = elements.len() as i64;
     let mut j = (n - 1).min((if forward { start - 1 } else { start + 1 }).max(0));
     let mut i = start;
-    let mut steps = Vec::new();
     while 0 <= i && i < n {
         let neighbor = elements[j as usize].speeds;
         let d = f32w(c(elements[i as usize].coord) - c(elements[j as usize].coord));
@@ -365,7 +402,7 @@ pub fn speed_limits(
         for k in 0..5 {
             e.speeds[k] = c(e.speeds[k]).min(candidates[k]) as f32;
         }
-        steps.push(SpeedStep {
+        each(SpeedStep {
             index: i as usize,
             neighbor: j as usize,
             distance: d as f32,
@@ -375,7 +412,6 @@ pub fn speed_limits(
         j = i;
         i += if forward { 1 } else { -1 };
     }
-    steps
 }
 
 /// The new elements' speeds seeded from their nodes (`0x40A8C0`): from the
@@ -394,7 +430,7 @@ pub fn seed_speeds(elements: &mut [Element], curve: &Curve) -> usize {
         }
     }
     if first < elements.len() {
-        speed_limits(elements, first as i64, true, 0.0, curve);
+        propagate(elements, first as i64, true, 0.0, curve, |_| {});
     }
     first
 }
@@ -421,7 +457,41 @@ pub struct ProgressInput {
     pub connection_flags: Vec<u32>,
 }
 
-pub fn lane_progress(elements: &[Element], inputs: &[ProgressInput], active: i64) -> LaneProgress {
+/// What `0x418AE0` asks of an element by its index, each fact only where it
+/// is read (ours, item 62: the facts were worked out for every element of
+/// every car every frame, a list for each and one of them all).
+pub trait ProgressFacts {
+    /// [`ProgressInput`]'s `side` and `lanes`: at the first element and at
+    /// each of another segment than the one before.
+    fn lanes(&mut self, at: usize, e: &Element) -> ([bool; 2], [bool; 10]);
+    /// Its `intersection_active`, until one is.
+    fn intersection(&mut self, at: usize, e: &Element) -> bool;
+    /// Its `connection_flags`, in their order.
+    fn connections(&mut self, at: usize, e: &Element, each: &mut dyn FnMut(u32));
+}
+
+impl ProgressFacts for &[ProgressInput] {
+    fn lanes(&mut self, at: usize, _: &Element) -> ([bool; 2], [bool; 10]) {
+        (self[at].side, self[at].lanes)
+    }
+
+    fn intersection(&mut self, at: usize, _: &Element) -> bool {
+        self[at].intersection_active
+    }
+
+    fn connections(&mut self, at: usize, _: &Element, each: &mut dyn FnMut(u32)) {
+        self[at]
+            .connection_flags
+            .iter()
+            .for_each(|flags| each(*flags));
+    }
+}
+
+pub fn lane_progress(
+    elements: &[Element],
+    mut facts: impl ProgressFacts,
+    active: i64,
+) -> LaneProgress {
     let mut ends = [99999.0f32; 5];
     let mut intersection = -1;
     let mut connection9 = -1;
@@ -431,9 +501,10 @@ pub fn lane_progress(elements: &[Element], inputs: &[ProgressInput], active: i64
         let e = &elements[i];
         if i == start || e.segment != elements[i - 1].segment {
             let coord = if i > 0 { elements[i - 1].coord } else { 0.0 };
-            let mut available = [inputs[i].side[usize::from(e.reverse)]; 5];
+            let (side, lanes) = facts.lanes(i, e);
+            let mut available = [side[usize::from(e.reverse)]; 5];
             for k in 2..6 {
-                available[k - 1] = inputs[i].lanes[mapped(e.reverse, k as i32) as usize];
+                available[k - 1] = lanes[mapped(e.reverse, k as i32) as usize];
             }
             for (end, open) in ends.iter_mut().zip(available) {
                 if !open {
@@ -441,16 +512,18 @@ pub fn lane_progress(elements: &[Element], inputs: &[ProgressInput], active: i64
                 }
             }
         }
-        if intersection == -1 && inputs[i].intersection_active {
+        if intersection == -1 && facts.intersection(i, e) {
             intersection = i as i64;
         }
-        for flags in &inputs[i].connection_flags {
-            if connection9 == -1 && flags & 15 == 9 {
-                connection9 = i as i64;
-            }
-            if flags & (1 << 21) != 0 {
-                flag21 = true;
-            }
+        if connection9 == -1 || !flag21 {
+            facts.connections(i, e, &mut |flags| {
+                if connection9 == -1 && flags & 15 == 9 {
+                    connection9 = i as i64;
+                }
+                if flags & (1 << 21) != 0 {
+                    flag21 = true;
+                }
+            });
         }
     }
     LaneProgress {
@@ -467,22 +540,22 @@ pub type LaneBounds = [[f32; 2]; 5];
 /// The lateral envelope (`0x41FD50`): each element's raw bounds, narrowed
 /// to its successor's widened by the distance (three times on the centre
 /// line when the curve turns past `0x785368`/`0x7854E0`).
-pub fn envelope(elements: &[Element], curve_value: f64) -> Vec<LaneBounds> {
-    let n = elements.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut result = vec![[[0.0f32; 2]; 5]; n];
-    for (slot, lane) in LANES.iter().enumerate() {
-        let raw = elements[n - 1].raw_bounds(*lane);
-        result[n - 1][slot] = [raw[0] as f32, raw[1] as f32];
-    }
+/// Written into the elements, from the last back.
+pub fn envelope(elements: &mut [Element], curve_value: f64) {
+    let Some(last) = elements.last_mut() else {
+        return;
+    };
+    last.bounds = last
+        .lanes_raw_bounds()
+        .map(|raw| [raw[0] as f32, raw[1] as f32]);
     let f = f32w(curve_value);
-    for i in (0..n - 1).rev() {
-        let e = &elements[i];
-        let d = f32w((c(elements[i + 1].coord) - c(e.coord)) * c(t::FAR));
+    for i in (0..elements.len() - 1).rev() {
+        let (coord, following) = (elements[i + 1].coord, elements[i + 1].bounds);
+        let e = &mut elements[i];
+        let d = f32w((c(coord) - c(e.coord)) * c(t::FAR));
+        let raws = e.lanes_raw_bounds();
         for (slot, lane) in LANES.iter().enumerate() {
-            let [lo_raw, hi_raw] = e.raw_bounds(*lane);
+            let [lo_raw, hi_raw] = raws[slot];
             let (mut lo, mut hi) = (f32w(lo_raw), f32w(hi_raw));
             let (lower_step, upper_step) = if *lane == 0 {
                 let width = f32w(hi_raw - lo);
@@ -507,14 +580,13 @@ pub fn envelope(elements: &[Element], curve_value: f64) -> Vec<LaneBounds> {
             } else {
                 (d, d)
             };
-            let [a, b] = result[i + 1][slot];
-            result[i][slot] = [
+            let [a, b] = following[slot];
+            e.bounds[slot] = [
                 lo.max(c(a) - lower_step) as f32,
                 hi.min(c(b) + upper_step) as f32,
             ];
         }
     }
-    result
 }
 
 /// The collection's turn (`0x419E10`): the cross product of the directions
@@ -525,7 +597,18 @@ pub fn curve(
     start: usize,
     distance: f32,
 ) -> (f64, Option<[usize; 3]>) {
-    let count = coords.len();
+    turn(coords.len(), |i| coords[i], |i| points[i], start, distance)
+}
+
+/// [`curve`] over `count` places whose coordinates and points are worked
+/// out where they are read: three points of a collection's forty.
+pub fn turn(
+    count: usize,
+    coords: impl Fn(usize) -> f64,
+    points: impl Fn(usize) -> [f32; 2],
+    start: usize,
+    distance: f32,
+) -> (f64, Option<[usize; 3]>) {
     if count == 0 || count < start + 2 {
         return (0.0, None);
     }
@@ -533,11 +616,11 @@ pub fn curve(
     if distance >= 0.0 {
         let half = f32w(c(distance) * 0.5);
         let midpoint = (start..count)
-            .find(|&i| coords[i] - coords[start] >= half)
+            .find(|&i| coords(i) - coords(start) >= half)
             .map_or(-1, |i| i as i64);
         // A missing midpoint starts the end's search at 0.
         let end =
-            ((midpoint + 1) as usize..count).find(|&i| coords[i] - coords[start] >= c(distance));
+            ((midpoint + 1) as usize..count).find(|&i| coords(i) - coords(start) >= c(distance));
         if let Some(end) = end {
             let middle = if midpoint < 0 {
                 count - 1
@@ -548,7 +631,7 @@ pub fn curve(
         }
     }
     let (middle, end) = chosen.unwrap_or((start + (count - start) / 2, count - 1));
-    let (a, b, cc) = (points[start], points[middle], points[end]);
+    let (a, b, cc) = (points(start), points(middle), points(end));
     let norm = |v: [f64; 2]| {
         let v = [f32w(v[0]), f32w(v[1])];
         let length = f32w((v[0] * v[0] + v[1] * v[1]).sqrt());
@@ -571,29 +654,47 @@ pub fn curve(
 /// The bridge's anchors (`0x41A180`): back from the old tail past two
 /// unmarked elements, then each pair of unmarked elements with marked ones
 /// between.
+#[cfg(test)]
 pub fn bridge_pairs(flags: &[u8], old_count_minus1: i64) -> (usize, Vec<[usize; 2]>) {
-    let n = flags.len() as i64;
-    let mut i = (n - 1).min(old_count_minus1.max(0));
+    let marked = |j: usize| flags[j] != 0;
+    let begin = bridge_begin(flags.len(), marked, old_count_minus1);
+    let mut pairs = Vec::new();
+    let mut at = begin;
+    while let Some((pair, next)) = bridge_pair(flags.len(), marked, at) {
+        pairs.push(pair);
+        at = next;
+    }
+    (begin, pairs)
+}
+
+/// Where the anchors are looked for from.
+fn bridge_begin(count: usize, marked: impl Fn(usize) -> bool, old_count_minus1: i64) -> usize {
+    let mut i = (count as i64 - 1).min(old_count_minus1.max(0));
     let mut zero = 0;
     while i >= 0 && zero < 2 {
-        if flags[i as usize] == 0 {
+        if !marked(i as usize) {
             zero += 1;
         }
         i -= 1;
     }
-    let begin = i.max(0) as usize;
-    let n = flags.len();
-    let mut pairs = Vec::new();
-    let mut at = begin;
-    while at < n {
-        let a = (at..n).find(|&j| flags[j] == 0).unwrap_or(n);
-        let b = (a + 1..n).find(|&j| flags[j] == 0).unwrap_or(n);
-        if a < n && b < n && b - a > 1 {
-            pairs.push([a, b]);
+    i.max(0) as usize
+}
+
+/// The next pair from `at` on, and where the one after it is looked for.
+fn bridge_pair(
+    count: usize,
+    marked: impl Fn(usize) -> bool,
+    mut at: usize,
+) -> Option<([usize; 2], usize)> {
+    while at < count {
+        let a = (at..count).find(|&j| !marked(j)).unwrap_or(count);
+        let b = (a + 1..count).find(|&j| !marked(j)).unwrap_or(count);
+        if a < count && b < count && b - a > 1 {
+            return Some(([a, b], b));
         }
         at = b;
     }
-    (begin, pairs)
+    None
 }
 
 /// A vector scaled to `scale` (`0x43CEB0`), its components taken as the
@@ -637,22 +738,34 @@ pub struct BridgeUpdate {
     pub new: f32,
 }
 
+/// [`bridge_with`]'s updates listed.
+#[cfg(test)]
+pub fn bridge(elements: &mut [Element], old_count_minus1: i64) -> Vec<BridgeUpdate> {
+    let mut updates = Vec::new();
+    bridge_with(elements, old_count_minus1, |update| updates.push(update));
+    updates
+}
+
 /// The marked gap fillers bridged (`0x41A180`): for each pair, each lane's
 /// Hermite curve from anchor to anchor (tangents from the neighbours, or
-/// the elements' own), and every element between offset onto it.
-pub fn bridge(elements: &mut [Element], old_count_minus1: i64) -> Vec<BridgeUpdate> {
-    let flags: Vec<u8> = elements.iter().map(|e| e.flag74).collect();
-    let (_, pairs) = bridge_pairs(&flags, old_count_minus1);
-    let mut updates = Vec::new();
+/// the elements' own), and every element between offset onto it. Each
+/// update to `each` (ours, as [`propagate`]'s).
+pub fn bridge_with(
+    elements: &mut [Element],
+    old_count_minus1: i64,
+    mut each: impl FnMut(BridgeUpdate),
+) {
     let n = elements.len();
-    for [a, b] in pairs {
+    let mut at = bridge_begin(n, |j| elements[j].flag74 != 0, old_count_minus1);
+    while let Some(([a, b], next)) = bridge_pair(n, |j| elements[j].flag74 != 0, at) {
+        at = next;
         let span = f32w(c(elements[b].coord) - c(elements[a].coord));
         let tangent_scale = f32w(c(t::BRIDGE_TANGENT) * span) as f32;
         if span == 0.0 {
-            return updates;
+            return;
         }
         let inverse = f32w(1.0 / span);
-        let after = (b + 1..n).find(|&j| flags[j] == 0);
+        let after = (b + 1..n).find(|&j| elements[j].flag74 == 0);
         let mut curves = [[[0.0f32; 4]; 2]; 5];
         for (slot, lane) in LANES.iter().enumerate() {
             let p0 = elements[a].lane_point(*lane);
@@ -695,7 +808,7 @@ pub fn bridge(elements: &mut [Element], old_count_minus1: i64) -> Vec<BridgeUpda
                 let old = c(e.extra[slot]);
                 let new = (e.offset([c(xy[0]), c(xy[1])], *lane) + old) as f32;
                 elements[j].extra[slot] = new;
-                updates.push(BridgeUpdate {
+                each(BridgeUpdate {
                     lane: *lane,
                     index: j,
                     t: tt,
@@ -705,7 +818,6 @@ pub fn bridge(elements: &mut [Element], old_count_minus1: i64) -> Vec<BridgeUpda
             }
         }
     }
-    updates
 }
 
 /// An element appended, if there is room.
@@ -883,6 +995,18 @@ impl Segment {
 }
 
 pub type Network = BTreeMap<i32, Segment>;
+
+/// The connection of id `id` a step from `e` took: the original reads it by
+/// its number; here it is among the node's own, one id one connection
+/// wherever it is listed, so the network is not looked through for it (item
+/// 62: 855 routes at each junction a racer's collection crosses).
+fn taken<'a>(network: &'a Network, e: &Element, id: Option<i32>) -> Option<&'a Connection> {
+    let own = network.get(&e.segment)?.connections.get(&e.index);
+    own.into_iter()
+        .flatten()
+        .find(|c| Some(c.id) == id)
+        .or_else(|| find_connection(network, id))
+}
 
 fn find_connection(network: &Network, id: Option<i32>) -> Option<&Connection> {
     let id = id?;
@@ -1328,7 +1452,7 @@ pub fn extend(
             return done(ExtendStop::StepFailed, coord, special_coord, stamp, counter);
         };
         cursor = adopt(&moved.step, nodes);
-        let mut connection = find_connection(network, moved.step.connection);
+        let mut connection = taken(network, &old, moved.step.connection);
         let mut origin = old.clone();
         origin.coord = 0.0;
         origin.along = 0.0;
@@ -1355,8 +1479,8 @@ pub fn extend(
                                 counter,
                             );
                         };
+                        connection = taken(network, &cursor, skipped.step.connection);
                         cursor = adopt(&skipped.step, nodes);
-                        connection = find_connection(network, skipped.step.connection);
                         compare = origin.projection(cursor.node.xy);
                         d = compare as f32;
                         counter += 1;
@@ -1752,8 +1876,8 @@ pub fn process_corners(
                 e.speeds[k] = c(e.speeds[k]).min(cand[1]) as f32;
             }
         }
-        speed_limits(elements, i - 1, false, braking, curve);
-        speed_limits(elements, j + 1, true, braking, curve);
+        propagate(elements, i - 1, false, braking, curve, |_| {});
+        propagate(elements, j + 1, true, braking, curve, |_| {});
     }
     CornerStop::Completed
 }

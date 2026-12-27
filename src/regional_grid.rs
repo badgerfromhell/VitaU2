@@ -239,6 +239,41 @@ impl Grid {
         }
     }
 
+    /// [`Grid::query`]'s row alone, for a caller that asks every frame: the
+    /// same walk with nothing allocated.
+    pub fn row_at(&self, x: f64, y: f64) -> usize {
+        let (x, y) = (f(x), f(y));
+        let [mut xlo, mut ylo, mut xhi, mut yhi] = self.bounds;
+        if x < xlo && x > xhi && y < ylo && y > yhi {
+            return 0;
+        }
+        let mut node = 0usize;
+        for _ in 0..=DEPTH_LIMIT {
+            let Some(words) = self.nodes.get(node) else {
+                return 0;
+            };
+            if words[0] == 0 {
+                return usize::from(words[1]);
+            }
+            let mx = (xlo + xhi) * 0.5;
+            let my = f((ylo + yhi) * 0.5);
+            let right = x >= mx;
+            let up = y >= my;
+            if right {
+                xlo = f(mx);
+            } else {
+                xhi = f(mx);
+            }
+            if up {
+                ylo = my;
+            } else {
+                yhi = my;
+            }
+            node = usize::from(words[2 * usize::from(right) + usize::from(up)]);
+        }
+        0
+    }
+
     /// The row a query names, its fields.
     pub fn row(&self, row: usize) -> &[f64] {
         &self.rows[row.min(self.rows.len().saturating_sub(1))]
@@ -308,21 +343,38 @@ impl Smoother {
     }
 }
 
-/// What `0x5FA660` answered.
+/// What the getter reads of a wrapper with no row.
+static NO_ROW: [f64; 32] = [0.0; 32];
+
+impl Smoother {
+    /// What the getter reads: the remembered row, or zeros where the last
+    /// query found no `resource` or no row.
+    pub fn getter_values(&self, resource: bool) -> &[f64] {
+        if resource && self.selected_present {
+            &self.values
+        } else {
+            &NO_ROW[..self.values.len().min(NO_ROW.len())]
+        }
+    }
+}
+
+/// What `0x5FA660` answered; the row itself is the memory's
+/// ([`Smoother::getter_values`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Regional {
     /// How far the new row is blended in.
     pub amount: f64,
     /// The distance from the last point, where it was measured.
     pub wide_distance: Option<f64>,
-    pub selected: Option<Query>,
-    /// What the getter reads: the remembered row, or zeros.
-    pub getter_values: Vec<f64>,
+    /// The grid's row there.
+    pub selected: Option<usize>,
 }
 
 /// `0x5FA660` at `(x, y)` with `radius` (50 for the weather's resources).
 /// `resource` and `buffer` say whether the wrapper has its resource and its
-/// row buffer: without either the memory keeps its row.
+/// row buffer: without either the memory keeps its row. The weather asks
+/// several of these every frame, dry or not: nothing here is allocated but a
+/// wrapper's first row.
 pub fn regional(
     grid: &Grid,
     state: &mut Smoother,
@@ -346,10 +398,11 @@ pub fn regional(
         }
     }
     if resource && buffer {
-        let query = grid.query(x, y);
-        let row = grid.row(query.row).to_vec();
+        let query = grid.row_at(x, y);
+        let row = grid.row(query);
         if !state.row_initialized {
-            state.values = row;
+            state.values.clear();
+            state.values.extend_from_slice(row);
         } else {
             for (i, value) in row.iter().enumerate() {
                 if grid.field_offsets.get(i).copied().unwrap_or(-1) < 0 {
@@ -378,16 +431,10 @@ pub fn regional(
     }
     state.previous_xy = [x, y];
     state.position_initialized = true;
-    let getter_values = if resource && state.selected_present {
-        state.values.clone()
-    } else {
-        vec![0.0; state.values.len()]
-    };
     Regional {
         amount,
         wide_distance: distance,
         selected,
-        getter_values,
     }
 }
 

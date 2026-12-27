@@ -23,6 +23,7 @@
 //! body other than one rule of one phrase with no constraints is refused,
 //! as is a bank with an availability bitmap, neither of which the set has.
 
+use crate::heap_room;
 use std::io::{Read, Seek, SeekFrom};
 
 /// The archive under the game's root.
@@ -621,6 +622,64 @@ pub struct Stream {
     pub samples: Vec<i16>,
 }
 
+/// A stream's file as its decoder takes it: at most a step of it in memory
+/// at once, or one block where a block is longer (ours: the original reads
+/// its streams from the card as they play). An ending's file is 1.8 MB, its
+/// largest block 2.6 KB.
+struct Window<'a, R> {
+    reader: &'a mut R,
+    /// Bytes of the entry not read yet.
+    left: usize,
+    held: Vec<u8>,
+    /// Where the decoder stands in `held`.
+    at: usize,
+}
+
+/// How much of a stream's file is read at a time.
+const READ_STEP: usize = 128 * 1024;
+
+impl<R: Read> Window<'_, R> {
+    /// The next `wanted` bytes, fewer where the entry ends first.
+    fn ahead(&mut self, wanted: usize) -> Result<&[u8], String> {
+        let kept = self.held.len() - self.at;
+        if kept < wanted && self.left > 0 {
+            self.held.copy_within(self.at.., 0);
+            self.held.truncate(kept);
+            self.at = 0;
+            let take = self.left.min(wanted.max(READ_STEP) - kept);
+            heap_room::reserve(&mut self.held, take, "a stream's file")?;
+            self.held.resize(kept + take, 0);
+            self.reader
+                .read_exact(&mut self.held[kept..])
+                .map_err(|error| error.to_string())?;
+            self.left -= take;
+        }
+        let end = self.held.len().min(self.at.saturating_add(wanted));
+        Ok(&self.held[self.at..end])
+    }
+
+    /// Past `count` bytes [`Window::ahead`] gave.
+    fn skip(&mut self, count: usize) {
+        self.at = (self.at.saturating_add(count)).min(self.held.len());
+    }
+}
+
+/// How much of a stream is decoded: all of it, or up to the end of the block
+/// that reaches so many samples a channel or seconds (ours: the original
+/// streams a long one from the card as it plays).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Until {
+    End,
+    Samples(usize),
+    Seconds(f32),
+}
+
+/// The heap a decoded stream leaves in one piece, or as much again as it
+/// took where that is less: with less than this left the next thing to load
+/// would be the one refused, and not every one of them can be (the racers'
+/// 1 MiB texture decodes).
+const LEFT_BESIDE: usize = 2 * 1024 * 1024;
+
 /// An EA `SCHl` stream from its first byte: the `PT` header's tags (a byte,
 /// a length, a big-endian value; `0xFC` to `0xFE` alone, `0xFF` the end),
 /// mono or stereo (`0x82`, the blown engine's one channel, the thunder's two)
@@ -630,29 +689,45 @@ pub struct Stream {
 /// a channel offset each, data}` decoded with each channel's history carried,
 /// and `SCEl`. Ours: a stereo stream is played as the mean of its channels,
 /// the mixer's streams being mono.
+#[allow(dead_code)]
 pub fn decode_stream(bytes: &[u8]) -> Option<Stream> {
-    decode_stream_capped(bytes, None)
+    decode_from(&mut &*bytes, bytes.len(), Until::End).ok()
 }
 
-/// [`decode_stream`] stopping after the block that reaches `cap` samples a
-/// channel, and at the end of what was read (ours: the original streams a
-/// long one from the card as it plays).
-pub fn decode_stream_capped(bytes: &[u8], cap: Option<usize>) -> Option<Stream> {
-    if bytes.get(..4)? != b"SCHl" || bytes.get(8..12)? != b"PT\0\0" {
-        return None;
+/// [`decode_stream`] from a file of `size` bytes as it is read, up to
+/// `until`. One lane of samples is reserved, once, and the second channel
+/// mixed into it a block at a time: an ending's 54 s asked for 8.4 MB in
+/// three pieces, its file and a lane a channel, and now asks for 3.3 in one.
+/// A heap without it refuses the stream, never the game.
+fn decode_from(reader: &mut impl Read, size: usize, until: Until) -> Result<Stream, String> {
+    let none = || "no stream".to_string();
+    let mut window = Window {
+        reader,
+        left: size,
+        held: Vec::new(),
+        at: 0,
+    };
+    let start = window.ahead(12)?;
+    if start.get(..4) != Some(b"SCHl") || start.get(8..12) != Some(b"PT\0\0") {
+        return Err(none());
     }
-    let size = u32_le(bytes, 4)? as usize;
+    let header = u32_le(start, 4).ok_or_else(none)? as usize;
+    let bytes = window.ahead(header)?;
     let mut tags = std::collections::HashMap::new();
     let mut at = 12;
-    while *bytes.get(at)? != 0xFF && at < size {
-        let tag = bytes[at];
+    while at < header {
+        let tag = *bytes.get(at).ok_or_else(none)?;
+        if tag == 0xFF {
+            break;
+        }
         if (0xFC..=0xFE).contains(&tag) {
             at += 1;
             continue;
         }
-        let length = usize::from(*bytes.get(at + 1)?);
+        let length = usize::from(*bytes.get(at + 1).ok_or_else(none)?);
         let value = bytes
-            .get(at + 2..at + 2 + length)?
+            .get(at + 2..at + 2 + length)
+            .ok_or_else(none)?
             .iter()
             .fold(0u32, |value, &b| value << 8 | u32::from(b));
         tags.entry(tag).or_insert(value);
@@ -660,158 +735,154 @@ pub fn decode_stream_capped(bytes: &[u8], cap: Option<usize>) -> Option<Stream> 
     }
     let channels = tags.get(&0x82).copied().unwrap_or(1) as usize;
     if !(1..=2).contains(&channels) || tags.contains_key(&0x83) {
-        return None;
+        return Err(none());
     }
     let rate = tags.get(&0x84).copied().unwrap_or(22_050);
     let count = tags.get(&0x85).copied().unwrap_or(0) as usize;
+    let cap = match until {
+        Until::End => None,
+        Until::Samples(samples) => Some(samples),
+        Until::Seconds(seconds) => Some((seconds.max(0.0) * rate as f32) as usize),
+    };
+    const SAMPLES: &str = "a stream's samples";
     // The speech set's MicroTalk (`0xA0 = 0x16`, `crate::microtalk`): mono
     // and version 2 or later only (ours: version 1 would run without the
     // `0xEE` variant, `0x732A0C`, and none exist); any other `0xA0` refused.
+    // Its bit reader looks past a block's end, so its file (264 KB at most)
+    // is read whole.
     match tags.get(&0xA0) {
         Some(&0x16) => {
             if channels != 1 || tags.get(&0x80).copied().unwrap_or(0) < 2 {
-                return None;
+                return Err(none());
             }
-            let samples = crate::microtalk::decode(bytes, size, count)?;
-            return Some(Stream { rate, samples });
+            let mut samples = Vec::new();
+            heap_room::reserve(&mut samples, count, SAMPLES)?;
+            let bytes = window.ahead(size)?;
+            let samples =
+                crate::microtalk::decode(bytes, header, count, samples).ok_or_else(none)?;
+            return room_beside(Stream { rate, samples });
         }
-        Some(_) => return None,
+        Some(_) => return Err(none()),
         None => {}
     }
     // Room for what is decoded: the whole stream, or a capped read's cap,
-    // each block past it reserved exactly as it comes. Run 0401's nitrous
-    // stream reserved GB_NOS's whole 89.5 s a channel, 5.7 MB twice at
-    // every 64 KB step of a 7.5 s read, and its race's heap had no such
-    // run free.
+    // and a frame's overrun. Run 0401's nitrous stream reserved GB_NOS's
+    // whole 89.5 s a channel for a 7.5 s read, and its race's heap had no
+    // such run free.
+    let mut samples = Vec::new();
     let room = match cap {
         Some(cap) if count > 0 => cap.min(count),
         Some(cap) => cap,
         None => count,
-    } + 28;
-    let mut lanes: [Vec<i16>; 2] = [
-        Vec::with_capacity(room),
-        Vec::with_capacity(if channels == 2 { room } else { 0 }),
-    ];
+    };
+    heap_room::reserve(&mut samples, room.saturating_add(28), SAMPLES)?;
+    // The second channel's block, until it is mixed in.
+    let mut right = Vec::new();
     let mut history = [crate::aems::History::default(); 2];
-    let mut block = size;
-    loop {
-        if cap.is_some_and(|cap| lanes[0].len() >= cap) {
-            break;
-        }
-        let (Some(tag), Some(length)) = (bytes.get(block..block + 4), u32_le(bytes, block + 4))
-        else {
-            if cap.is_some() {
-                break;
-            }
-            return None;
+    window.skip(header);
+    while cap.is_none_or(|cap| samples.len() < cap) {
+        let next = window.ahead(8)?;
+        let (Some(tag), Some(length)) = (next.get(..4), u32_le(next, 4)) else {
+            return Err(none());
         };
-        let length = length as usize;
-        if cap.is_some() && block + length > bytes.len() {
-            break;
-        }
-        if tag == b"SCEl" {
+        let (tag, length) = ([tag[0], tag[1], tag[2], tag[3]], length as usize);
+        if &tag == b"SCEl" {
             break;
         }
         if length < 8 {
-            return None;
+            return Err(none());
         }
-        if tag == b"SCDl" {
-            let wanted = u32_le(bytes, block + 8)? as usize;
+        let block = window.ahead(length)?;
+        if &tag == b"SCDl" {
+            let wanted = u32_le(block, 8).ok_or_else(none)? as usize;
             // The offsets, one a channel, then the data they are from.
-            let table = block + 12;
-            let start = table + 4 * channels;
-            let mut whole = true;
-            for channel in 0..channels {
-                let data = start + u32_le(bytes, table + 4 * channel)? as usize;
-                if cap.is_some() {
-                    lanes[channel].reserve_exact(wanted);
+            let data = |channel: usize| {
+                let offset = u32_le(block, 12 + 4 * channel)? as usize;
+                Some(offset.saturating_add(12 + 4 * channels))
+            };
+            // No block decodes to more than its bytes can, 28 samples each
+            // 15, whatever count it states.
+            let more = wanted.min(2 * block.len()) + 28;
+            let start = samples.len();
+            heap_room::reserve(&mut samples, more, SAMPLES)?;
+            let mut whole = crate::aems::decode_frames(
+                block,
+                data(0).ok_or_else(none)?,
+                wanted,
+                &mut history[0],
+                &mut samples,
+            )
+            .is_some();
+            if channels == 2 {
+                right.clear();
+                if whole {
+                    heap_room::reserve(&mut right, more, SAMPLES)?;
+                    whole = crate::aems::decode_frames(
+                        block,
+                        data(1).ok_or_else(none)?,
+                        wanted,
+                        &mut history[1],
+                        &mut right,
+                    )
+                    .is_some();
                 }
-                if crate::aems::decode_frames(
-                    bytes,
-                    data,
-                    wanted,
-                    &mut history[channel],
-                    &mut lanes[channel],
-                )
-                .is_none()
-                {
-                    whole = false;
-                    break;
+                samples.truncate(start + right.len());
+                for (left, right) in samples[start..].iter_mut().zip(&right) {
+                    *left = ((i32::from(*left) + i32::from(*right)) / 2) as i16;
                 }
             }
             if !whole {
                 break;
             }
-        } else if tag != b"SCCl" {
-            return None;
+        } else if &tag != b"SCCl" {
+            return Err(none());
         }
-        block += length;
-    }
-    let [mut samples, right] = lanes;
-    if channels == 2 {
-        let both = samples.len().min(right.len());
-        samples.truncate(both);
-        for (left, right) in samples.iter_mut().zip(&right) {
-            *left = ((i32::from(*left) + i32::from(*right)) / 2) as i16;
-        }
+        window.skip(length);
     }
     if count > 0 {
         samples.truncate(count);
     }
-    Some(Stream { rate, samples })
+    room_beside(Stream { rate, samples })
+}
+
+/// `stream` where the heap still has [`LEFT_BESIDE`] with it in, else let go.
+fn room_beside(stream: Stream) -> Result<Stream, String> {
+    let bytes = stream.samples.len() * 2;
+    if heap_room::spare(bytes.min(LEFT_BESIDE)) {
+        Ok(stream)
+    } else {
+        Err(heap_room::no_room(bytes, "a stream's samples and the rest"))
+    }
 }
 
 /// One candidate's stream read from the archive at `path` and decoded, with
 /// its bank entry: what a worker thread does for a long stream.
 pub fn read_stream(path: &str, candidate: (u64, u32, usize)) -> Result<(usize, Stream), String> {
-    let (offset, size, entry) = candidate;
-    let mut file = std::fs::File::open(path).map_err(|error| format!("{path}: {error}"))?;
-    let mut bytes = vec![0u8; size as usize];
-    file.seek(SeekFrom::Start(offset))
-        .and_then(|_| file.read_exact(&mut bytes))
-        .map_err(|error| format!("entry {entry}: {error}"))?;
-    let stream = decode_stream(&bytes).ok_or(format!("entry {entry}: no stream"))?;
-    Ok((entry, stream))
+    read_stream_until(path, candidate, Until::End)
 }
 
 /// One candidate's first `seconds` read and decoded: the header and the
-/// blocks up to the sample a channel past it, read in 64 KB steps.
+/// blocks up to the sample a channel past it.
 pub fn read_stream_prefix(
     path: &str,
     candidate: (u64, u32, usize),
     seconds: f32,
 ) -> Result<(usize, Stream), String> {
+    read_stream_until(path, candidate, Until::Seconds(seconds))
+}
+
+fn read_stream_until(
+    path: &str,
+    candidate: (u64, u32, usize),
+    until: Until,
+) -> Result<(usize, Stream), String> {
     let (offset, size, entry) = candidate;
     let mut file = std::fs::File::open(path).map_err(|error| format!("{path}: {error}"))?;
     file.seek(SeekFrom::Start(offset))
-        .map_err(|error| format!("entry {entry}: {error}"))?;
-    let mut bytes = Vec::new();
-    let mut step = vec![0u8; 64 * 1024];
-    let mut cap = None;
-    loop {
-        let left = size as usize - bytes.len();
-        if left == 0 {
-            break;
-        }
-        let take = left.min(step.len());
-        file.read_exact(&mut step[..take])
-            .map_err(|error| format!("entry {entry}: {error}"))?;
-        bytes.extend_from_slice(&step[..take]);
-        if cap.is_none() {
-            // The rate from the header once it is in.
-            cap = decode_stream_capped(&bytes, Some(0))
-                .map(|stream| (seconds.max(0.0) * stream.rate as f32) as usize);
-        }
-        if let Some(cap) = cap {
-            if let Some(stream) = decode_stream_capped(&bytes, Some(cap)) {
-                if stream.samples.len() >= cap {
-                    return Ok((entry, stream));
-                }
-            }
-        }
-    }
-    let stream = decode_stream(&bytes).ok_or(format!("entry {entry}: no stream"))?;
-    Ok((entry, stream))
+        .map_err(|error| error.to_string())
+        .and_then(|_| decode_from(&mut file, size as usize, until))
+        .map(|stream| (entry, stream))
+        .map_err(|error| format!("entry {entry}: {error}"))
 }
 
 /// The streams a request can play: each candidate's place in the archive.
@@ -891,18 +962,18 @@ impl Effects {
     }
 
     /// One candidate's stream read and decoded, with its bank entry.
+    #[allow(dead_code)]
     pub fn stream_of(&self, candidate: (u64, u32, usize)) -> Result<(usize, Stream), String> {
         read_stream(&self.path, candidate)
     }
 
     /// The blown engine's sound (`0x484E78`): one of its streams picked,
-    /// read and decoded, with its bank entry.
-    pub fn blown_engine(&mut self) -> Result<(usize, Stream), String> {
+    /// for the caller to read.
+    pub fn pick_blown_engine(&mut self) -> Result<(u64, u32, usize), String> {
         if self.blown_engine.is_empty() {
             return Err("no candidates".into());
         }
-        let candidate = self.blown_engine[self.history.pick(self.blown_engine.len(), self.key)];
-        self.stream_of(candidate)
+        Ok(self.blown_engine[self.history.pick(self.blown_engine.len(), self.key)])
     }
 
     /// The stream the weather's thunder (`0x4852A0`) of variant 1 or 2 picks
@@ -989,6 +1060,21 @@ impl Effects {
         Self::pick_scene(&self.history, self.end.as_ref(), message)
     }
 
+    /// Every stream of the intros' and the endings' banks, for the tests of
+    /// what reading one asks of the heap and for `soundsweep`.
+    #[allow(dead_code)]
+    pub fn scene_streams(&self) -> Vec<(u64, u32, usize)> {
+        [&self.intro, &self.end]
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, bank, base)| {
+                bank.entries.iter().enumerate().map(move |(e, entry)| {
+                    (base + u64::from(entry.start), entry.end - entry.start, e)
+                })
+            })
+            .collect()
+    }
+
     /// [`Effects::pick_thunder`]'s stream read and decoded.
     pub fn thunder(&mut self, variant: u8) -> Result<(usize, Stream), String> {
         let candidate = self.pick_thunder(variant)?;
@@ -1038,7 +1124,7 @@ mod tests {
         let mut head = vec![0u8; 512 * 1024];
         file.seek(SeekFrom::Start(candidate.0)).unwrap();
         file.read_exact(&mut head).unwrap();
-        let start = decode_stream_capped(&head, Some(4096)).unwrap();
+        let start = decode_from(&mut &head[..], head.len(), Until::Samples(4096)).unwrap();
         assert_eq!(&prefix.samples[..4096], &start.samples[..4096]);
     }
 
@@ -1405,7 +1491,7 @@ mod tests {
         let stream = decode_stream(&bytes).unwrap();
         assert_eq!((stream.rate, stream.samples.len()), (32_000, 56));
         // Capped at the first block, only it is reserved.
-        let first = decode_stream_capped(&bytes, Some(28)).unwrap();
+        let first = decode_from(&mut &bytes[..], bytes.len(), Until::Samples(28)).unwrap();
         assert_eq!(first.samples.len(), 28);
         assert!(
             first.samples.capacity() <= 56,

@@ -106,6 +106,9 @@ pub struct Chassis {
     pub yaw_inertia_grounded: f32,
     /// `+0x30C`: the engine's inertia, t m^2.
     pub engine_inertia: f32,
+    /// `+0x3A0`: the speed limiter, mph; 0 for none, which the ECU parts
+    /// that remove it leave (`0x5A71C0`). [`governed`] holds it.
+    pub governor: f32,
 }
 
 fn f32_at(bytes: &[u8], at: usize) -> Option<f32> {
@@ -142,6 +145,7 @@ impl Chassis {
             yaw_inertia: f(0x258)?,
             yaw_inertia_grounded: f(0x270)?,
             engine_inertia: f(0x30C)?,
+            governor: f(0x3A0)?,
         };
         // A record read wrong is worse than the runtime's own model.
         (chassis
@@ -164,6 +168,26 @@ impl Chassis {
                 1.0
             }
     }
+}
+
+/// The speed limiter in `CRigid::Derivative` (`0x59C1E0`), `limit` the
+/// record's in mph (`+0x3A0`, set on the body every frame by `0x5A49A0`, and
+/// none while the dyno's lock is on, the mover's `+0x84` that only `0x599200`
+/// writes: `dyno_hold::roller_config`): past the limit and 1.9 mph more, by
+/// the planar speed `planar` in m/s, a force forward along the car, `push` in
+/// newtons, becomes a pull of 500 N, or 5,000 times the nose's slope when
+/// that is more. The limit is up to a tenth higher with the nose down and a
+/// tenth lower with it up, over a slope of 0.3; `nose` is the forward axis's
+/// vertical part, the pitch's sine. `None` leaves the push alone. A racer's
+/// on the mellow mover is `ai_mellow`'s own.
+pub fn governed(limit: f32, planar: f32, nose: f32, push: f32) -> Option<f32> {
+    const MPH: f32 = 2.236_024_9;
+    if limit == 0.0 || push <= 0.0 {
+        return None;
+    }
+    let slope = nose.abs().min(0.3);
+    let factor = 1.0 - nose.signum() * (0.1 / 0.3) * slope;
+    (factor * (limit + 1.9) < planar * MPH).then(|| (-5.0 * slope).min(-0.5) * 1000.0)
 }
 
 /// `0x5764D0`: a table of samples evenly over `[x0, x1]`, clamped at both
@@ -516,7 +540,24 @@ mod tests {
             yaw_inertia: 2.37,
             yaw_inertia_grounded: 2.1,
             engine_inertia: 0.00025,
+            governor: 132.0,
         }
+    }
+
+    /// `0x59C1E0`'s limiter: the level road's limit, the nose down's and
+    /// up's, the pull, and what it leaves alone.
+    #[test]
+    fn the_speed_limiter_turns_the_push_into_a_pull() {
+        let mph = |v: f32| v / 2.236_024_9;
+        assert_eq!(governed(132.0, mph(133.8), 0.0, 2000.0), None);
+        assert_eq!(governed(132.0, mph(134.0), 0.0, 2000.0), Some(-500.0));
+        assert_eq!(governed(132.0, mph(134.0), 0.0, -2000.0), None);
+        assert_eq!(governed(0.0, mph(300.0), 0.0, 2000.0), None);
+        // A tenth either way at a slope of 0.3 and past it.
+        assert_eq!(governed(132.0, mph(147.2), -0.4, 2000.0), None);
+        assert_eq!(governed(132.0, mph(147.4), -0.4, 2000.0), Some(-1500.0));
+        assert_eq!(governed(132.0, mph(120.4), 0.4, 2000.0), None);
+        assert_eq!(governed(132.0, mph(120.6), 0.4, 2000.0), Some(-1500.0));
     }
 
     /// Section 11 case 1: the table at 3,170 N and at 6,000 N.

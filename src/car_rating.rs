@@ -511,6 +511,9 @@ pub struct Showing<'a> {
     /// A vinyl, vinyl colour, decal or component paint under the cursor,
     /// `None` taking the slot's off.
     pub setup: Option<(u16, Option<u32>)>,
+    /// Whether that vinyl is shown on its layer alone
+    /// (`graphics_cart::browsed_alone`, `0x55C370`).
+    pub alone: bool,
     /// The rim under the cursor on both wheels, `Some(None)` the car's own.
     pub rim: Option<Option<u32>>,
     /// A Car Specialties part under the cursor.
@@ -538,6 +541,11 @@ pub fn showing_customisation(customisation: &[(u16, u32)], showing: &Showing) ->
         put(BASE_PAINT_SLOT as u16, Some(hash));
     }
     if let Some((slot, part)) = showing.setup {
+        if showing.alone {
+            for layer in crate::car_vinyls::LAYER_SLOTS {
+                put(layer, None);
+            }
+        }
         put(slot, part);
     }
     if let Some(rim) = showing.rim {
@@ -999,6 +1007,7 @@ mod tests {
         };
         let option = |part: &Part| BodyOption {
             label: db.name(part).to_string(),
+            label_hash: None,
             hash: part.hash,
             level: part.level(),
             pieces: Vec::new(),
@@ -1068,6 +1077,23 @@ mod tests {
         let mut same = showing_customisation(&customisation, &Showing::default());
         same.sort_unstable();
         assert_eq!(same, [(29, 200), (30, 200), (63, 100), (159, 300)]);
+        // A vinyl shown alone takes the other layers' off.
+        let layers = [(64u16, 1u32), (65, 2), (105, 3)];
+        for (alone, want) in [
+            (false, vec![(64, 1), (65, 2), (66, 9), (105, 3)]),
+            (true, vec![(66, 9), (105, 3)]),
+        ] {
+            let mut got = showing_customisation(
+                &layers,
+                &Showing {
+                    setup: Some((66, Some(9))),
+                    alone,
+                    ..Showing::default()
+                },
+            );
+            got.sort_unstable();
+            assert_eq!(got, want);
+        }
         // A rim under the cursor goes on both wheels.
         let mut rim = showing_customisation(
             &customisation,
@@ -1103,6 +1129,7 @@ mod tests {
         };
         let option = |part: &Part| BodyOption {
             label: db.name(part).to_string(),
+            label_hash: None,
             hash: part.hash,
             level: part.level(),
             pieces: Vec::new(),

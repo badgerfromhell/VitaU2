@@ -15,9 +15,10 @@
 //! - applies each category to a copy of the record's physics block with `a`
 //!   (`0x5AC4F0` and its callees, listed at [`upgrade_record`]).
 //!
-//! The runtime has no money and no career, so every level is on offer and
-//! nothing is charged. Aero, the tenth category, comes from the body kits and
-//! is not sold. A unique performance part's bonus ([`unique_bonuses`],
+//! What a career has on offer by its stage is `shop_access`'s and what a
+//! package costs `bank`'s; this module only fits. Aero, the tenth category,
+//! comes from the body kits and is not sold. A unique performance part's
+//! bonus ([`unique_bonuses`],
 //! `0x5997E0`) lands on the upgraded record before the tuning, which takes
 //! it off and puts it back round its own work (`0x5B4DC0`, `0x5B4780`).
 
@@ -1059,6 +1060,31 @@ pub fn unique_bonuses(record: &mut [u8], stock: &[u8], flags: &[bool; UNIQUE_FLA
     }
 }
 
+/// Where a record keeps each tier's gearbox (`car_driveline`'s own table,
+/// kept here too for the probes that read parts without a driveline).
+const GEARBOX_BLOCKS: [usize; 4] = [0x2C0, 0x460, 0x4A0, 0x4E0];
+
+/// [`unique_bonuses`] on the runtime's form of a record. Its fitted gearbox
+/// stays in its own block: the original has copied that block over the
+/// stock one (`0x5A6BD0`) when the unique transmission sets the rear's
+/// torque share, so the share set here is the fitted block's. Its torque
+/// curve is without the turbo's, which its readers add: the original's has
+/// the turbo's in it (`0x5A6E30`) and takes the unique turbo's once more,
+/// so here the boost curve alone does.
+fn runtime_bonuses(record: &mut [u8], stock: &[u8], fitted: &Fitted, remove: bool) {
+    unique_bonuses(record, stock, &fitted.unique, remove);
+    if fitted.unique[1] && !remove {
+        let block = GEARBOX_BLOCKS[fitted.gearbox_tier()];
+        put(record, block + 0x10, get(stock, 0x3C4));
+    }
+    if fitted.unique[4] {
+        let back = if remove { 1.0 } else { -1.0 };
+        for j in (0..36).step_by(4) {
+            add_at(record, 0x310 + j, back * get(stock, 0x428 + j));
+        }
+    }
+}
+
 impl Fitted {
     pub fn amount(&self, category: Category) -> f32 {
         self.amounts[category as usize]
@@ -1068,10 +1094,16 @@ impl Fitted {
         self.lanes[category as usize][lane.min(2)]
     }
 
-    /// Whether the record differs from the stock one: anything fitted, aero
-    /// included, or a test run's race mode, which changes a stock car too.
+    /// Whether the record may differ from the stock one: any part fitted,
+    /// those that move no category's amount included (the speed limiter's
+    /// removal, 45), a unique part, or a test run's race mode, which changes
+    /// a stock car too.
     pub fn is_upgraded(&self) -> bool {
-        self.amounts.iter().any(|&amount| amount > 0.0) || self.aero > 0.0 || self.race.is_some()
+        self.parts.iter().any(|&fitted| fitted)
+            || self.unique.iter().any(|&fitted| fitted)
+            || self.amounts.iter().any(|&amount| amount > 0.0)
+            || self.aero > 0.0
+            || self.race.is_some()
     }
 
     /// The same parts raced in `mode` (a test run).
@@ -1190,8 +1222,8 @@ fn add_block(record: &mut [u8], at: usize, gain: usize, count: usize, amount: f3
 ///   `+0x6A4 + +0x6B4` by the rear lane, `+0x37C` plus `+0x6A8 + +0x6B8`
 ///   by the amount.
 ///
-/// The inertia tensor the original recomputes from the new mass is not
-/// read by this runtime.
+/// Last, whatever is fitted, the inertia tensor `+0x230` is the body box's
+/// (`+0x224..+0x22C`) at the new mass ([`box_inertia`]).
 pub fn upgrade_record(record: &mut [u8], fitted: &Fitted) {
     let a = |category| fitted.amount(category);
     // Weight.
@@ -1279,6 +1311,32 @@ pub fn upgrade_record(record: &mut [u8], fitted: &Fitted) {
             put(record, at, value);
         }
     }
+    box_inertia(record);
+}
+
+/// `0x7875B0`: a box's inertia over its mass and the squares of its sides.
+const BOX_INERTIA: f32 = 0.083_333_336;
+
+/// `0x5AC4F0`'s tail: the inertia tensor (`+0x230`, sixteen lanes) set to
+/// the identity (`0x43C780`) with the diagonal of a box of the body's three
+/// dimensions (`+0x224..+0x22C`) at the record's mass, a twelfth
+/// ([`BOX_INERTIA`]) of the mass times the squares of the two sides across
+/// each axis. Every record ships its own box's to the bit, so a stock car
+/// keeps its own. The unique weight part's bonus comes after it
+/// (`0x5B4E07`) and does not move it.
+fn box_inertia(record: &mut [u8]) {
+    let f = |at: usize| f64::from(get(record, at));
+    let (mass, x, y, z) = (f(0x220), f(0x224), f(0x228), f(0x22C));
+    let across = |a: f64, b: f64| ((a * a + b * b) * mass * f64::from(BOX_INERTIA)) as f32;
+    let diagonal = [across(z, y), across(z, x), across(x, y), 1.0];
+    for lane in 0..16 {
+        let value = if lane % 5 == 0 {
+            diagonal[lane / 5]
+        } else {
+            0.0
+        };
+        put(record, 0x230 + 4 * lane, value);
+    }
 }
 
 /// One car's record with the levels applied, wrapped as a bundle of one
@@ -1295,10 +1353,11 @@ pub fn upgraded_bundle(globalb: &[u8], car_name: &str, fitted: &Fitted) -> Optio
     // fitted part offers a setting, as `0x5B4DC0` runs `0x5B4780` after
     // the upgrades (`car_tuning`): the bonuses off, the tuning, the bonuses
     // back (`0x599D90`, `0x5B4BCF`).
-    unique_bonuses(&mut record, stock, &fitted.unique, false);
+    let bonuses = |record: &mut [u8], remove: bool| runtime_bonuses(record, stock, fitted, remove);
+    bonuses(&mut record, false);
     if let Some(table) = crate::car_tuning::Table::parse(globalb) {
         let mut tuned = record.clone();
-        unique_bonuses(&mut tuned, stock, &fitted.unique, true);
+        bonuses(&mut tuned, true);
         let count = crate::car_tuning::tune_record(
             &mut tuned,
             stock,
@@ -1307,7 +1366,7 @@ pub fn upgraded_bundle(globalb: &[u8], car_name: &str, fitted: &Fitted) -> Optio
             fitted.tuning.unwrap_or_default(),
         );
         if count > 0 {
-            unique_bonuses(&mut tuned, stock, &fitted.unique, false);
+            bonuses(&mut tuned, false);
             record = tuned;
         }
     }
@@ -1384,6 +1443,144 @@ mod unique_tests {
         let unique = upgraded_bundle(&globalb, "240SX", &fitted).unwrap();
         let t = |b: &[u8]| get(&b[0x10..], 0x310 + 4 * 4);
         assert!((t(&unique) - t(&plain) - get(&stock, 0x3E0 + 16)).abs() < 1e-3);
+    }
+
+    /// Every car of the file, with the shop's parts, for the bonuses' tests.
+    fn garage() -> Option<(Vec<u8>, Shop, Vec<String>)> {
+        let globalb = std::fs::read("../nfsu2/GLOBAL/GLOBALB.BUN").ok()?;
+        let shop = Shop::parse(&globalb)?;
+        let base = crate::car_suspension::car_table_base(&globalb)?;
+        let names = (0..31)
+            .map(|k| {
+                let name = &globalb[base + k * RECORD_BYTES..][..0x20];
+                let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                String::from_utf8_lossy(&name[..end]).into_owned()
+            })
+            .collect();
+        Some((globalb, shop, names))
+    }
+
+    /// `0x5AC4F0`'s tail: the inertia tensor is the body box's at the mass
+    /// the weight parts leave. Every stock record already carries its own
+    /// box's, so a stock car's does not move.
+    #[test]
+    fn the_weight_parts_take_the_inertia_down_with_the_mass() {
+        let Some((globalb, shop, names)) = garage() else {
+            return;
+        };
+        for name in &names {
+            let at = crate::car_suspension::find_record(&globalb, name).unwrap();
+            let stock = &globalb[at..at + RECORD_BYTES];
+            let mut same = stock.to_vec();
+            upgrade_record(&mut same, &shop.fit(&Levels::default()));
+            for lane in 0..16 {
+                let (a, b) = (get(&same, 0x230 + 4 * lane), get(stock, 0x230 + 4 * lane));
+                assert_eq!(a, b, "{name} lane {lane}");
+            }
+            let mut levels = Levels::default();
+            levels.0[Category::Weight as usize] = 3;
+            let fitted = shop.fit(&levels);
+            let mut light = stock.to_vec();
+            upgrade_record(&mut light, &fitted);
+            let share = get(&light, 0x220) / get(stock, 0x220);
+            assert!(share < 1.0, "{name}: {share}");
+            for lane in [0, 5, 10] {
+                let ratio = get(&light, 0x230 + 4 * lane) / get(stock, 0x230 + 4 * lane);
+                assert!(
+                    (ratio - share).abs() < 1e-5,
+                    "{name} lane {lane}: {ratio} {share}"
+                );
+            }
+            // The unique weight part comes after it and leaves it alone.
+            let with = |fitted: &Fitted| upgraded_bundle(&globalb, name, fitted).unwrap();
+            let unique = with(&fitted.clone().with_unique(&[0]));
+            assert!(get(&unique[0x10..], 0x220) < get(&light, 0x220));
+            for lane in [0, 5, 10] {
+                let at = 0x230 + 4 * lane;
+                assert_eq!(get(&unique[0x10..], at), get(&light, at), "{name}");
+            }
+        }
+    }
+
+    /// `0x5997E0` sets the drive's rear share (`+0x2D0`) after `0x5A6BD0`
+    /// has copied the fitted gearbox's block over the stock one: the unique
+    /// transmission drives all four wheels in every gearbox, tuned or not.
+    #[test]
+    fn the_unique_transmission_drives_every_gearbox() {
+        let Some((globalb, shop, names)) = garage() else {
+            return;
+        };
+        for name in &names {
+            let at = crate::car_suspension::find_record(&globalb, name).unwrap();
+            let share = get(&globalb[at..], 0x3C4);
+            for level in 0..=3 {
+                let mut levels = Levels::default();
+                levels.0[Category::Transmission as usize] = level;
+                let fitted = shop.fit(&levels).with_unique(&[1]);
+                let tier = fitted.gearbox_tier();
+                assert_eq!(tier, usize::from(level));
+                let bundle = upgraded_bundle(&globalb, name, &fitted).unwrap();
+                let spec = crate::car_driveline::spec_from_record(&bundle[0x10..], tier).unwrap();
+                assert_eq!(spec.rear_bias, share, "{name} tier {tier}");
+                assert!(
+                    spec.final_drive_front > 0.0 && spec.final_drive_rear > 0.0,
+                    "{name} tier {tier}"
+                );
+            }
+        }
+    }
+
+    /// The record of `bundle`, in the original's form.
+    fn canon(bundle: &[u8], fitted: &Fitted) -> Vec<u8> {
+        crate::car_tuning::original_form(&bundle[0x10..], fitted.gearbox_tier())
+    }
+
+    /// `0x5997E0`'s unique turbo adds its curve once to the engine's torque,
+    /// the turbo's already in it (`0x5A6E30`), and once to the boost: once
+    /// for the runtime's readers too, which add the boost to the torque.
+    #[test]
+    fn the_unique_turbo_is_counted_once() {
+        let Some((globalb, shop, names)) = garage() else {
+            return;
+        };
+        for name in &names {
+            let at = crate::car_suspension::find_record(&globalb, name).unwrap();
+            let stock = &globalb[at..at + RECORD_BYTES];
+            for level in [0, 3] {
+                let plain = shop.fit(&Levels([level; CATEGORY_COUNT]));
+                let unique = plain.clone().with_unique(&[4]);
+                let with = |fitted: &Fitted| {
+                    canon(&upgraded_bundle(&globalb, name, fitted).unwrap(), fitted)
+                };
+                let (plain, unique) = (with(&plain), with(&unique));
+                for j in (0..36).step_by(4) {
+                    let by = get(stock, 0x428 + j);
+                    for lane in [0x310, 0x334] {
+                        let got = get(&unique, lane + j) - get(&plain, lane + j);
+                        assert!((got - by).abs() < 1e-5, "{name} {lane:X}: {got} {by}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A unique part, or a part that moves no category's amount (45, the
+    /// speed limiter's removal), is a fitted part: the record is built.
+    #[test]
+    fn a_unique_part_alone_upgrades_a_stock_car() {
+        let Some((_, shop, _)) = garage() else {
+            return;
+        };
+        let stock = shop.fit(&Levels::default());
+        assert!(!stock.is_upgraded());
+        for k in 0..UNIQUE_FLAGS as u8 {
+            assert!(stock.clone().with_unique(&[k]).is_upgraded(), "{k}");
+        }
+        for part in 0..PART_COUNT {
+            let mut parts = [false; PART_COUNT];
+            parts[part] = true;
+            assert!(shop.fit_parts(parts).is_upgraded(), "{part}");
+        }
     }
 }
 

@@ -259,6 +259,8 @@ called 1.0.0.
 A tag `v<version>` on a commit whose `Cargo.toml` has that version builds the
 release.
 
+What each release changed is in [CHANGELOG.md](CHANGELOG.md).
+
 ## The setup and Windows security
 
 The setup is not code-signed, so Windows SmartScreen may stop it with "Windows

@@ -16,9 +16,9 @@
 //!   `Init` (id `0x1744B3`) sets an object up.
 //! - **The frame**: 640 by 480 with the origin at the centre, y down, each
 //!   object's matrix `S(size) T(-pivot) R T(pivot) T(position)` times its
-//!   group's (`0x51B0B0`), drawn by level (position z plus the groups', held
-//!   to 0..255) highest first, then in package order (`0x51B850`); the canvas
-//!   stretches to the screen (`0x5C5020`).
+//!   group's (`0x51B0B0`), drawn by depth (position z plus the groups'),
+//!   farthest first ([`drawn_before`]), an object at 0 or nearer not at all;
+//!   the canvas stretches to the screen (`0x5C5020`).
 //! - **Fonts** are chunk `0x30201` (GLOBALA and the language file): a name, a
 //!   texture name and an `FNTF` table of glyphs and kerning (`0x51C110`
 //!   lays a string out).
@@ -87,7 +87,12 @@ const TARG: u32 = fourcc(b"Targ");
 
 /// FEng's name hash (`0x505450`): `bStringHash` of the name upper-cased.
 pub fn feng_hash(name: &str) -> u32 {
-    crate::car_materials::bstring_hash(&name.to_ascii_uppercase())
+    // `car_materials::bstring_hash` over the capitals, with no string made of
+    // them: a screen's changes name some fifty objects a frame (item 62).
+    name.bytes().fold(0xFFFF_FFFF, |hash: u32, byte| {
+        hash.wrapping_mul(33)
+            .wrapping_add(u32::from(byte.to_ascii_uppercase()))
+    })
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
@@ -219,10 +224,23 @@ pub fn gauge_placeholder(stem: &str) -> bool {
 }
 
 /// Names the original's own installation does not hold either (N18's
-/// audit of all 835 files): an image drawn with one shows the transparent
-/// `DEFAULTALPHA` (`0x4901D0`, `0x48FDF3`), which is what a skipped quad is.
-pub const ABSENT_IN_ORIGINAL: [&str; 3] =
-    ["3RDPERSON_TURBOLIGHT", "UI_ICON_MAP", "DECAL_ICON_NIZMO"];
+/// audit of all 835 files; `car_thumb` of `LS_LangSelect.fng`): an image
+/// drawn with one shows the transparent `DEFAULTALPHA` (`0x4901D0`,
+/// `0x48FDF3`), which is what a skipped quad is.
+pub const ABSENT_IN_ORIGINAL: [&str; 4] = [
+    "3RDPERSON_TURBOLIGHT",
+    "UI_ICON_MAP",
+    "DECAL_ICON_NIZMO",
+    "CAR_THUMB",
+];
+
+/// Whether `resource`'s name is one of [`ABSENT_IN_ORIGINAL`].
+pub fn absent_in_original(name: &str) -> bool {
+    let stem = resource_stem(name);
+    ABSENT_IN_ORIGINAL
+        .iter()
+        .any(|absent| stem.eq_ignore_ascii_case(absent))
+}
 
 /// A script's track: the words it writes and its keys.
 #[derive(Clone, Debug, PartialEq)]
@@ -376,6 +394,19 @@ pub struct Script {
     pub chain: Option<u32>,
     pub events: Vec<Event>,
     pub tracks: Vec<Track>,
+}
+
+impl Script {
+    /// Where `t` ms stands in the script: round again in a loop with no
+    /// chain, `t` itself otherwise.
+    pub fn looped(&self, t: f32) -> f32 {
+        let length = self.length as f32;
+        if self.flags & 3 == 1 && self.chain.is_none() && self.length > 0 && t > length {
+            t % length
+        } else {
+            t
+        }
+    }
 }
 
 fn parse_script(bytes: &[u8]) -> Script {
@@ -653,11 +684,12 @@ impl Object {
     /// code runs (`0x5178B0`, then the tick's `0x541DB0`): over the rest
     /// ([`Object::rest_words`]) through [`apply`]'s alpha-0 gate, so a
     /// script with no colour track leaves a hidden object hidden and one
-    /// that zeroes the alpha moves nothing. Its chain is not followed: a
-    /// screen's `t` is within the script, or past its end to hold it there.
+    /// that zeroes the alpha moves nothing. A loop goes round (`0x54CE60`).
+    /// A chain is not followed: a screen's `t` is within the script, or past
+    /// its end to hold it there.
     pub fn scripted_at(&self, script: &Script, t: f32) -> Vec<u32> {
         let mut words = self.rest_words.clone();
-        apply(&mut words, script, t);
+        apply(&mut words, script, script.looped(t));
         words
     }
 
@@ -703,6 +735,20 @@ pub fn apply(words: &mut Vec<u32>, script: &Script, t: f32) {
     }
     for track in &script.tracks {
         write(words, track, t);
+    }
+}
+
+/// `0x51B0B0`: an object's colour word `k` under its parent's. The original
+/// multiplies them as signed numbers and holds neither to a byte; an image
+/// and a string take the alpha's low byte as it falls (`0x536BB1`,
+/// `0x51C1FE`), so `HUD_Drift`'s shift light, whose `Pulse` goes from alpha
+/// 200 to -55, stays lit but for the crossing. The three colours are held to
+/// 0..255 (ours: past it theirs would spill into the next).
+fn tint(k: usize, word: u32, parent: u32) -> u32 {
+    if k == 3 {
+        ((word as i32).wrapping_mul(parent as i32).wrapping_add(128) >> 8) as u32
+    } else {
+        ((word as i32).clamp(0, 255) as u32 * parent + 128) >> 8
     }
 }
 
@@ -783,9 +829,29 @@ pub struct Rest {
     pub walks: Vec<(u32, Vec<u32>)>,
 }
 
+/// Which package one is, for the screens kept of it ([`QuadsCache`], ours):
+/// a number no other has had, so a package read where another stood is not
+/// taken for it. It is no part of what a package holds: all are equal.
+#[derive(Clone, Copy, Debug)]
+pub struct Serial(u64);
+
+impl Default for Serial {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl PartialEq for Serial {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// A package.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Package {
+    pub serial: Serial,
     pub name: String,
     pub resources: Vec<Resource>,
     pub objects: Vec<Object>,
@@ -808,6 +874,27 @@ pub struct Package {
 }
 
 impl Package {
+    /// Every object in the order the original draws a frame's
+    /// ([`drawn_before`]), at rest: for the pieces drawn by hand, whose
+    /// places among the package's are fixed once it is read.
+    pub fn drawing_order(&self) -> Vec<usize> {
+        fn visit(package: &Package, index: usize, z: f32, out: &mut Vec<(f32, usize)>) {
+            let object = &package.objects[index];
+            let z = z + float(&object.rest_words, 9);
+            out.push((z, index));
+            for &child in &object.children {
+                visit(package, child, z, out);
+            }
+        }
+        let mut found = Vec::with_capacity(self.objects.len());
+        for &root in &self.roots {
+            visit(self, root, 0.0, &mut found);
+        }
+        let mut order: Vec<usize> = (0..found.len()).collect();
+        order.sort_by(|&a, &b| drawn_before((found[a].0, a), (found[b].0, b)));
+        order.into_iter().map(|at| found[at].1).collect()
+    }
+
     pub fn parse(body: &[u8]) -> Self {
         let mut package = Package::default();
         let mut names: &[u8] = &[];
@@ -1783,12 +1870,12 @@ impl PackIndex {
 /// The hash a pack keys `name` by: its own when a pack holds it; otherwise,
 /// since a pack stores at most 23 characters of a name and keys by the full
 /// one's hash, the entry whose stored name is `name`'s first 23.
-pub fn texture_hash_named(packs: &[Vec<u8>], name: &str) -> Option<u32> {
+pub fn texture_hash_named(packs: &[impl AsRef<[u8]>], name: &str) -> Option<u32> {
     let full = feng_hash(name);
     let clipped = &name[..name.len().min(23)];
     let mut by_name = None;
     for bytes in packs {
-        let Ok(tpk) = crate::world_tpk::parse_world_tpk(bytes) else {
+        let Ok(tpk) = crate::world_tpk::parse_world_tpk(bytes.as_ref()) else {
             continue;
         };
         if tpk.entry(full).is_some() {
@@ -1980,6 +2067,20 @@ pub fn string_scale(font_hash: u32, language: crate::language::Language) -> f32 
     }
 }
 
+/// The font a package's string is drawn in, as [`quads`] finds it.
+pub fn font_of<'a>(
+    package: &Package,
+    hash: u32,
+    fonts: &'a HashMap<u32, Font>,
+) -> Option<&'a Font> {
+    let object = package.objects.iter().find(|object| object.hash == hash)?;
+    let font = *package.font_hashes.get(object.resource?)?;
+    let (missing, stand_in) = font_stand_in();
+    fonts
+        .get(&font)
+        .or_else(|| (font == missing).then(|| fonts.get(&stand_in)).flatten())
+}
+
 /// One textured quad to draw, in the 640 by 480 canvas (y down, origin top
 /// left): corners top left, top right, bottom right, bottom left.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1997,10 +2098,24 @@ pub struct Quad {
     pub glyph: bool,
 }
 
-/// A screen's quads in the order the original draws them (`0x51B850`):
-/// by level, highest first, then in package order; invisible objects and
-/// their children left out, and those at alpha 0 with theirs. `strings`
-/// gives labels their text; `fonts` are by `feng_hash` of the font's name.
+/// The order the original draws two objects of a frame in, each its depth
+/// (position z plus its groups') and its place in the package. A frame's
+/// objects are listed in the package's order (`0x51A970`), put nearest
+/// first by a sort that keeps the order of equals (`0x5114F0`) and drawn
+/// from the list's end (`0x50C2C0`): farthest first, the package's last
+/// first among equals. The 256 lists they are drawn through take a depth
+/// held to 0 to 255 (`0x51B850`) and keep that order, so two objects past
+/// 255 still stand by their depths.
+fn drawn_before(a: (f32, usize), b: (f32, usize)) -> std::cmp::Ordering {
+    b.0.total_cmp(&a.0).then(b.1.cmp(&a.1))
+}
+
+/// A screen's quads in the order the original draws them
+/// ([`drawn_before`]); invisible objects and their children left out, those
+/// at alpha 0 with theirs, and an object whose depth is 0 or less
+/// (`0x51A9D0`, how the packages shelve one), its children judged by their
+/// own. `strings` gives labels their text; `fonts` are by `feng_hash` of
+/// the font's name.
 ///
 /// Each object stands as the package's init and open broadcast leave it
 /// ([`Object::rest_words`], [`Package::rest`]), its words and matrix kept
@@ -2029,35 +2144,104 @@ pub fn quads_with(
     strings: &crate::language::Strings,
     hide_prompts: bool,
 ) -> Vec<Quad> {
-    struct Item {
-        level: i32,
-        order: usize,
-        object: usize,
-        /// Its words in the walk's buffer: start and length.
-        words: (usize, usize),
-        matrix: Matrix,
-        colour: [u32; 4],
-    }
-    struct Walk<'a> {
-        package: &'a Package,
-        changes: &'a Changes,
-        hide_prompts: bool,
-        /// `changes.only`, sorted.
-        only: Option<&'a [u32]>,
-        wanted: Option<&'a [bool]>,
-        items: Vec<Item>,
-        words: Vec<u32>,
-    }
-    fn visit(
-        walk: &mut Walk,
-        index: usize,
-        parent: &Matrix,
-        parent_colour: [u32; 4],
-        parent_z: f32,
-        picked: bool,
-    ) {
-        let (package, changes) = (walk.package, walk.changes);
+    let asked = Asked {
+        package,
+        changes,
+        fonts,
+        strings,
+        hide_prompts,
+        language: crate::language::current(),
+    };
+    let mut out = Vec::new();
+    Walked::default().build(&asked, &mut Vec::new(), &mut out);
+    out
+}
+
+/// What a screen is drawn from ([`quads_with`]'s inputs).
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    package: &'a Package,
+    changes: &'a Changes,
+    fonts: &'a HashMap<u32, Font>,
+    strings: &'a crate::language::Strings,
+    hide_prompts: bool,
+    /// The language shown ([`string_scale`]).
+    language: crate::language::Language,
+}
+
+/// What an object takes from the one it hangs from.
+#[derive(Clone, Copy)]
+struct Above {
+    matrix: Matrix,
+    colour: [u32; 4],
+    z: f32,
+    /// Under an object of `Changes::only`, or one itself.
+    picked: bool,
+}
+
+/// What the package's own objects hang from.
+const TOP: Above = Above {
+    matrix: IDENTITY,
+    colour: [255; 4],
+    z: 0.0,
+    picked: false,
+};
+
+/// One object as the walk met it.
+#[derive(Clone, Copy)]
+struct Visit {
+    object: usize,
+    /// The visit it was met from, [`NO_VISIT`] at the package's top, and
+    /// the first visit past those under it: a subtree's visits stand in a
+    /// row.
+    parent: usize,
+    end: usize,
+    /// How it stands, for the objects under it.
+    here: Above,
+    /// Hidden, or at alpha 0: nothing under it was walked.
+    closed: bool,
+    /// Its depth when it is drawn, and then its words in the walk's buffer,
+    /// start and length.
+    depth: Option<f32>,
+    words: (usize, usize),
+}
+
+const NO_VISIT: usize = usize::MAX;
+
+/// The walk down a package's tree.
+struct Walk<'a> {
+    asked: &'a Asked<'a>,
+    /// `Changes::only`, sorted.
+    only: Option<&'a [u32]>,
+    wanted: Option<&'a [bool]>,
+    /// Where `visits`' first one stands among the screen's.
+    base: usize,
+    visits: &'a mut Vec<Visit>,
+    words: &'a mut Vec<u32>,
+}
+
+impl Walk<'_> {
+    fn visit(&mut self, index: usize, parent: usize, above: &Above) {
+        let Asked {
+            package,
+            changes,
+            hide_prompts,
+            ..
+        } = *self.asked;
         let object = &package.objects[index];
+        let picked = above.picked
+            || self
+                .only
+                .is_some_and(|only| only.binary_search(&object.hash).is_ok());
+        // Drawing only some objects, a subtree holding none of them is not
+        // walked.
+        if !picked
+            && self
+                .wanted
+                .is_some_and(|wanted| !wanted.get(index).copied().unwrap_or(true))
+        {
+            return;
+        }
         let mine = changes.mine(index, object.hash);
         let mine = || mine.iter().flatten().copied();
         // Nothing under a hidden object is drawn, so its subtree is not
@@ -2065,7 +2249,7 @@ pub fn quads_with(
         // roam, and walking it cost the gauges about 4 ms a frame (runs 0071
         // to 0078's `pass_cost`).
         let mut invisible = object.flags & FLAG_INVISIBLE != 0
-            || (walk.hide_prompts
+            || (hide_prompts
                 && object.flags & FLAG_PROMPT != 0
                 && !PROMPTS_KEPT.contains(&object.hash));
         for change in mine() {
@@ -2073,20 +2257,18 @@ pub fn quads_with(
                 invisible = hide;
             }
         }
+        let at = self.visits.len();
+        let closed = Visit {
+            object: index,
+            parent,
+            end: self.base + at + 1,
+            here: Above { picked, ..*above },
+            closed: true,
+            depth: None,
+            words: (0, 0),
+        };
         if invisible {
-            return;
-        }
-        let picked = picked
-            || walk
-                .only
-                .is_some_and(|only| only.binary_search(&object.hash).is_ok());
-        // Drawing only some objects, a subtree holding none of them is not
-        // walked either.
-        if !picked
-            && walk
-                .wanted
-                .is_some_and(|wanted| !wanted.get(index).copied().unwrap_or(true))
-        {
+            self.visits.push(closed);
             return;
         }
         let mut scripted = None;
@@ -2101,16 +2283,16 @@ pub fn quads_with(
             || mine().any(|change| {
                 change.position.is_some() || change.size.is_some() || change.rotation.is_some()
             });
-        let start = walk.words.len();
+        let start = self.words.len();
         match &scripted {
-            Some(words) => walk.words.extend_from_slice(words),
-            None => walk.words.extend_from_slice(&object.rest_words),
+            Some(words) => self.words.extend_from_slice(words),
+            None => self.words.extend_from_slice(&object.rest_words),
         }
-        if walk.words.len() - start < 17 {
-            walk.words.resize(start + 17, 0);
+        if self.words.len() - start < 17 {
+            self.words.resize(start + 17, 0);
         }
         for change in mine() {
-            let words = &mut walk.words[start..];
+            let words = &mut self.words[start..];
             if let Some([x, y]) = change.position {
                 words[7] = x.to_bits();
                 words[8] = y.to_bits();
@@ -2136,17 +2318,16 @@ pub fn quads_with(
                 words[13] = half.cos().to_bits();
             }
             if let Some(uv) = change.uv {
-                if walk.words.len() - start < 21 {
-                    walk.words.resize(start + 21, 0);
+                if self.words.len() - start < 21 {
+                    self.words.resize(start + 21, 0);
                 }
                 for (k, value) in uv.into_iter().enumerate() {
-                    walk.words[start + 17 + k] = value.to_bits();
+                    self.words[start + 17 + k] = value.to_bits();
                 }
             }
         }
-        let words = &walk.words[start..];
-        let colour: [u32; 4] =
-            std::array::from_fn(|k| (words[k].min(255) * parent_colour[k] + 128) >> 8);
+        let words = &self.words[start..];
+        let colour: [u32; 4] = std::array::from_fn(|k| tint(k, words[k], above.colour[k]));
         // At alpha 0 an object and everything under it draws nothing, as its
         // colour multiplies down the tree (`0x51B0B0`), so the subtree is not
         // walked: the masters, the rows' templates and everything else the
@@ -2154,7 +2335,8 @@ pub fn quads_with(
         // colours whatever its parents' alpha, so a package holding one walks
         // on (the loading screens').
         if colour[3] == 0 && !package.coloured_images {
-            walk.words.truncate(start);
+            self.words.truncate(start);
+            self.visits.push(closed);
             return;
         }
         // The words a matrix reads (4 to 16) are the rest's unless a script,
@@ -2164,259 +2346,496 @@ pub fn quads_with(
         } else {
             object.rest_matrix
         };
-        let matrix = multiply(&local, parent);
-        let z = float(words, 9) + parent_z;
-        if picked || changes.only.is_none() {
-            let length = walk.words.len() - start;
-            let order = walk.items.len();
-            walk.items.push(Item {
-                level: (z as i32).clamp(0, 255),
-                order,
-                object: index,
-                words: (start, length),
-                matrix,
-                colour,
-            });
-        } else {
-            walk.words.truncate(start);
+        let z = float(words, 9) + above.z;
+        let here = Above {
+            matrix: multiply(&local, &above.matrix),
+            colour,
+            z,
+            picked,
+        };
+        let length = words.len();
+        let drawn = z > 0.0 && (picked || self.only.is_none());
+        if !drawn {
+            self.words.truncate(start);
         }
+        self.visits.push(Visit {
+            here,
+            closed: false,
+            depth: drawn.then_some(z),
+            words: (start, length),
+            ..closed
+        });
         for &child in &object.children {
-            visit(walk, child, &matrix, colour, z, picked);
+            self.visit(child, self.base + at, &here);
+        }
+        self.visits[at].end = self.base + self.visits.len();
+    }
+}
+
+/// A drawn object's place in a screen's quads.
+#[derive(Clone, Copy)]
+struct Piece {
+    visit: usize,
+    /// Past its last quad; it starts where the one before it ends.
+    end: usize,
+}
+
+/// The share of a screen's visits past which [`Walked::again`] leaves it to
+/// be built whole: with a half of them moved a walk in part took 0.85 of the
+/// whole one's time, with all of them 1.07 (ours, on the build's host).
+const WHOLE_OVER: (usize, usize) = (3, 4);
+
+/// A screen as walked, kept to walk a part of it again ([`Walked::again`]).
+#[derive(Default)]
+struct Walked {
+    only: Option<Vec<u32>>,
+    wanted: Option<Vec<bool>>,
+    /// In the package's order.
+    visits: Vec<Visit>,
+    /// In the order they are drawn.
+    pieces: Vec<Piece>,
+}
+
+impl Walked {
+    /// The whole screen walked, and its quads.
+    fn build(&mut self, asked: &Asked, words: &mut Vec<u32>, out: &mut Vec<Quad>) {
+        let package = asked.package;
+        // The picked objects' hashes as a sorted list (ours, item 62): a few
+        // hashes, looked up for every object of a package that holds the
+        // whole race HUD, cost more through the set's hasher than the walk
+        // itself.
+        self.only = asked.changes.only.as_ref().map(|only| {
+            let mut list: Vec<u32> = only.iter().copied().collect();
+            list.sort_unstable();
+            list
+        });
+        // With `only`, which objects hold a picked one at or under them.
+        self.wanted = self.only.as_deref().map(|only| {
+            fn mark(package: &Package, only: &[u32], index: usize, wanted: &mut [bool]) -> bool {
+                let object = &package.objects[index];
+                let mut any = only.binary_search(&object.hash).is_ok();
+                for &child in &object.children {
+                    any |= mark(package, only, child, wanted);
+                }
+                wanted[index] = any;
+                any
+            }
+            let mut wanted = vec![false; package.objects.len()];
+            for &root in &package.roots {
+                mark(package, only, root, &mut wanted);
+            }
+            wanted
+        });
+        self.visits.clear();
+        words.clear();
+        let mut walk = Walk {
+            asked,
+            only: self.only.as_deref(),
+            wanted: self.wanted.as_deref(),
+            base: 0,
+            visits: &mut self.visits,
+            words,
+        };
+        for &root in &package.roots {
+            walk.visit(root, NO_VISIT, &TOP);
+        }
+        let visits = &self.visits;
+        let depth = |piece: &Piece| (visits[piece.visit].depth.unwrap_or(0.0), piece.visit);
+        self.pieces.clear();
+        self.pieces.extend(
+            visits
+                .iter()
+                .enumerate()
+                .filter(|(_, visit)| visit.depth.is_some())
+                .map(|(visit, _)| Piece { visit, end: 0 }),
+        );
+        self.pieces
+            .sort_unstable_by(|a, b| drawn_before(depth(a), depth(b)));
+        out.clear();
+        out.reserve(self.pieces.len());
+        for piece in &mut self.pieces {
+            draw(asked, &visits[piece.visit], words, out);
+            piece.end = out.len();
         }
     }
-    // The picked objects' hashes as a sorted list (ours, item 62): a few
-    // hashes, looked up for every object of a package that holds the whole
-    // race HUD, cost more through the set's hasher than the walk itself.
-    let only: Option<Vec<u32>> = changes.only.as_ref().map(|only| {
-        let mut list: Vec<u32> = only.iter().copied().collect();
-        list.sort_unstable();
-        list
-    });
-    // With `only`, which objects hold a picked one at or under them.
-    let wanted = only.as_deref().map(|only| {
-        fn mark(package: &Package, only: &[u32], index: usize, wanted: &mut [bool]) -> bool {
-            let object = &package.objects[index];
-            let mut any = only.binary_search(&object.hash).is_ok();
-            for &child in &object.children {
-                any |= mark(package, only, child, wanted);
+
+    /// The objects `moved` names walked again, with what hangs from them,
+    /// and their quads put in `quads` in the place of the old ones: the
+    /// screen [`Walked::build`] would draw, for an object's quads read
+    /// nothing but its own changes and what it hangs from. False, with the
+    /// screen to be built whole, when what is drawn or its order changed:
+    /// an object shown, hidden, gone to alpha 0 or moved in depth; and when
+    /// so much is to be walked that the whole costs no more.
+    fn again(
+        &mut self,
+        asked: &Asked,
+        moved: &mut Moved,
+        scratch: &mut Scratch,
+        quads: &mut std::rc::Rc<Vec<Quad>>,
+    ) -> bool {
+        scratch.words.clear();
+        moved.sort();
+        // The visits walked again: each moved object's, down to its last.
+        scratch.again.clear();
+        scratch.again.resize(self.visits.len(), false);
+        let (mut at, mut count) = (0, 0);
+        while let Some(visit) = self.visits.get(at) {
+            if moved.holds(visit.object, asked.package.objects[visit.object].hash) {
+                scratch.again[at..visit.end].fill(true);
+                count += visit.end - at;
+                at = visit.end;
+            } else {
+                at += 1;
             }
-            wanted[index] = any;
-            any
         }
-        let mut wanted = vec![false; package.objects.len()];
-        for &root in &package.roots {
-            mark(package, only, root, &mut wanted);
+        if count == 0 {
+            return true;
         }
-        wanted
-    });
-    let mut walk = Walk {
+        if count * WHOLE_OVER.1 > self.visits.len() * WHOLE_OVER.0 {
+            return false;
+        }
+        let mut at = 0;
+        while let Some(visit) = self.visits.get(at) {
+            if !scratch.again[at] {
+                at += 1;
+                continue;
+            }
+            let (object, parent, end) = (visit.object, visit.parent, visit.end);
+            let above = match parent {
+                NO_VISIT => TOP,
+                parent => self.visits[parent].here,
+            };
+            scratch.visits.clear();
+            Walk {
+                asked,
+                only: self.only.as_deref(),
+                wanted: self.wanted.as_deref(),
+                base: at,
+                visits: &mut scratch.visits,
+                words: &mut scratch.words,
+            }
+            .visit(object, parent, &above);
+            let old = &mut self.visits[at..end];
+            let alike = scratch.visits.len() == old.len()
+                && scratch.visits.iter().zip(old.iter()).all(|(new, old)| {
+                    (new.object, new.closed, new.depth) == (old.object, old.closed, old.depth)
+                });
+            if !alike {
+                return false;
+            }
+            old.copy_from_slice(&scratch.visits);
+            at = end;
+        }
+        let quads = std::rc::Rc::make_mut(quads);
+        // Where the piece starts, and where it started.
+        let (mut start, mut was) = (0, 0);
+        for piece in &mut self.pieces {
+            let mut length = piece.end - was;
+            was = piece.end;
+            if scratch.again[piece.visit] {
+                scratch.quads.clear();
+                draw(
+                    asked,
+                    &self.visits[piece.visit],
+                    &scratch.words,
+                    &mut scratch.quads,
+                );
+                let old = start..start + length;
+                length = scratch.quads.len();
+                if length == old.len() {
+                    quads[old].copy_from_slice(&scratch.quads);
+                } else {
+                    quads.splice(old, scratch.quads.iter().copied());
+                }
+            }
+            start += length;
+            piece.end = start;
+        }
+        true
+    }
+}
+
+/// One drawn object's quads, from its words in the walk's buffer.
+fn draw(asked: &Asked, visit: &Visit, words: &[u32], out: &mut Vec<Quad>) {
+    let Asked {
         package,
         changes,
-        hide_prompts,
-        only: only.as_deref(),
-        wanted: wanted.as_deref(),
-        items: Vec::new(),
-        words: Vec::new(),
-    };
-    for &root in &package.roots {
-        visit(&mut walk, root, &IDENTITY, [255; 4], 0.0, false);
-    }
-    let Walk {
-        mut items, words, ..
-    } = walk;
-    items.sort_by_key(|item| (-item.level, item.order));
+        fonts,
+        strings,
+        ..
+    } = *asked;
     let canvas = translation(320.0, 240.0, 0.0);
-    let mut out = Vec::with_capacity(items.len());
-    for item in &items {
-        let object = &package.objects[item.object];
-        let item_words = &words[item.words.0..item.words.0 + item.words.1];
-        let m = multiply(&item.matrix, &canvas);
-        let rgba = [
-            item.colour[2] as u8,
-            item.colour[1] as u8,
-            item.colour[0] as u8,
-            item.colour[3] as u8,
-        ];
-        let corners = |m: &Matrix| {
-            [
-                transform(m, -0.5, -0.5),
-                transform(m, 0.5, -0.5),
-                transform(m, 0.5, 0.5),
-                transform(m, -0.5, 0.5),
-            ]
-        };
-        let mine = changes.mine(item.object, object.hash);
-        let mine = || mine.iter().flatten().copied();
-        match object.kind {
-            kind::IMAGE | kind::COLOURED_IMAGE | kind::MOVIE | kind::MULTI_IMAGE => {
-                let mut texture = object
-                    .resource
-                    .and_then(|r| package.resources.get(r))
-                    .and_then(Resource::texture_hash);
-                for change in mine() {
-                    if let Some(hash) = change.texture {
-                        texture = Some(hash);
-                    }
+    let object = &package.objects[visit.object];
+    let item_words = &words[visit.words.0..visit.words.0 + visit.words.1];
+    let m = multiply(&visit.here.matrix, &canvas);
+    let rgba = [
+        visit.here.colour[2] as u8,
+        visit.here.colour[1] as u8,
+        visit.here.colour[0] as u8,
+        visit.here.colour[3] as u8,
+    ];
+    let corners = |m: &Matrix| {
+        [
+            transform(m, -0.5, -0.5),
+            transform(m, 0.5, -0.5),
+            transform(m, 0.5, 0.5),
+            transform(m, -0.5, 0.5),
+        ]
+    };
+    let mine = changes.mine(visit.object, object.hash);
+    let mine = || mine.iter().flatten().copied();
+    match object.kind {
+        kind::IMAGE | kind::COLOURED_IMAGE | kind::MOVIE | kind::MULTI_IMAGE => {
+            let mut texture = object
+                .resource
+                .and_then(|r| package.resources.get(r))
+                .and_then(Resource::texture_hash);
+            for change in mine() {
+                if let Some(hash) = change.texture {
+                    texture = Some(hash);
                 }
-                let uv = if item_words.len() >= 21 {
-                    [17, 18, 19, 20].map(|k| float(item_words, k))
-                } else {
-                    [0.0, 0.0, 1.0, 1.0]
-                };
-                let colours = if object.kind == kind::COLOURED_IMAGE && item_words.len() >= 37 {
-                    std::array::from_fn(|corner| {
-                        let at = 21 + 4 * corner;
-                        let c = |k: usize| item_words[at + k].min(255) as u8;
-                        [c(2), c(1), c(0), c(3)]
-                    })
-                } else {
-                    [rgba; 4]
-                };
-                out.push(Quad {
-                    corners: corners(&m),
-                    uv,
-                    colours,
-                    texture,
-                    object: item.object,
-                    glyph: false,
-                });
             }
-            kind::STRING => {
-                let Some((resource_index, resource)) = object
-                    .resource
-                    .and_then(|r| package.resources.get(r).map(|resource| (r, resource)))
-                else {
-                    continue;
-                };
-                let font_hash = package
-                    .font_hashes
-                    .get(resource_index)
-                    .copied()
-                    .unwrap_or_else(|| feng_hash(font_stem(&resource.name)));
-                let font = fonts.get(&font_hash).or_else(|| {
-                    // The 38-point font's glyphs are not in the install; the
-                    // 21-point one stands in (`fengrender.py`).
-                    let (missing, stand_in) = font_stand_in();
-                    (font_hash == missing)
-                        .then(|| fonts.get(&stand_in))
-                        .flatten()
-                });
-                let Some(font) = font else {
-                    continue;
-                };
-                // Korean's and Chinese's 1.6 on the 38-point font
-                // (`0x536F60`, [`string_scale`]).
-                let k = string_scale(font_hash, crate::language::current());
-                let m = if k == 1.0 {
-                    m
-                } else {
-                    multiply(&scale(k, k, k), &m)
-                };
-                let mut text: &str = if object.flags & FLAG_CODE_TEXT == 0 {
-                    object
-                        .label_hash
-                        .and_then(|hash| strings.get(hash))
-                        .unwrap_or(&object.text)
-                } else {
-                    &object.text
-                };
-                for change in mine() {
-                    if let Some(given) = &change.text {
-                        text = given;
-                    }
-                }
-                let [tw, th] = font.texture_size.map(|v| v.max(1) as f32);
-                let texture = Some(font.texture_hash);
-                let rgba = if LEGIBLE_RED.load(std::sync::atomic::Ordering::Relaxed) {
-                    legible_text(rgba)
-                } else {
-                    rgba
-                };
-                font.with_layout(
-                    text,
-                    object.justification,
-                    object.leading,
-                    object.max_width,
-                    |glyphs| {
-                        for &(glyph, x, y) in glyphs {
-                            let (gw, gh) = (f32::from(glyph.width.max(4)), f32::from(glyph.height));
-                            // `S(gw, gh) T(x + gw/2, y + gh/2) m`, only the
-                            // six entries a corner reads, each as `multiply`
-                            // sums it (a zero's sign aside).
-                            let (tx, ty) = (x + gw * 0.5, y + gh * 0.5);
-                            let mut gm = IDENTITY;
-                            gm[0] = gw * m[0];
-                            gm[1] = gw * m[1];
-                            gm[4] = gh * m[4];
-                            gm[5] = gh * m[5];
-                            gm[12] = tx * m[0] + ty * m[4] + m[12];
-                            gm[13] = tx * m[1] + ty * m[5] + m[13];
-                            let (gx, gy) = (f32::from(glyph.x), f32::from(glyph.y));
-                            out.push(Quad {
-                                corners: corners(&gm),
-                                uv: [
-                                    (gx - 1.0) / tw,
-                                    (gy - 1.0) / th,
-                                    (f32::from(glyph.width) + 1.0 + gx) / tw,
-                                    (f32::from(glyph.height) + 1.0 + gy) / th,
-                                ],
-                                colours: [rgba; 4],
-                                texture,
-                                object: item.object,
-                                glyph: true,
-                            });
-                        }
-                    },
-                );
-            }
-            _ => {}
+            let uv = if item_words.len() >= 21 {
+                [17, 18, 19, 20].map(|k| float(item_words, k))
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            let colours = if object.kind == kind::COLOURED_IMAGE && item_words.len() >= 37 {
+                std::array::from_fn(|corner| {
+                    let at = 21 + 4 * corner;
+                    let c = |k: usize| item_words[at + k].min(255) as u8;
+                    [c(2), c(1), c(0), c(3)]
+                })
+            } else {
+                [rgba; 4]
+            };
+            out.push(Quad {
+                corners: corners(&m),
+                uv,
+                colours,
+                texture,
+                object: visit.object,
+                glyph: false,
+            });
         }
+        kind::STRING => {
+            let Some((resource_index, resource)) = object
+                .resource
+                .and_then(|r| package.resources.get(r).map(|resource| (r, resource)))
+            else {
+                return;
+            };
+            let font_hash = package
+                .font_hashes
+                .get(resource_index)
+                .copied()
+                .unwrap_or_else(|| feng_hash(font_stem(&resource.name)));
+            let font = fonts.get(&font_hash).or_else(|| {
+                // The 38-point font's glyphs are not in the install; the
+                // 21-point one stands in (`fengrender.py`).
+                let (missing, stand_in) = font_stand_in();
+                (font_hash == missing)
+                    .then(|| fonts.get(&stand_in))
+                    .flatten()
+            });
+            let Some(font) = font else {
+                return;
+            };
+            // Korean's and Chinese's 1.6 on the 38-point font
+            // (`0x536F60`, [`string_scale`]).
+            let k = string_scale(font_hash, asked.language);
+            let m = if k == 1.0 {
+                m
+            } else {
+                multiply(&scale(k, k, k), &m)
+            };
+            let mut text: &str = if object.flags & FLAG_CODE_TEXT == 0 {
+                object
+                    .label_hash
+                    .and_then(|hash| strings.get(hash))
+                    .unwrap_or(&object.text)
+            } else {
+                &object.text
+            };
+            for change in mine() {
+                if let Some(given) = &change.text {
+                    text = given;
+                }
+            }
+            let [tw, th] = font.texture_size.map(|v| v.max(1) as f32);
+            let texture = Some(font.texture_hash);
+            let rgba = if LEGIBLE_RED.load(std::sync::atomic::Ordering::Relaxed) {
+                legible_text(rgba)
+            } else {
+                rgba
+            };
+            font.with_layout(
+                text,
+                object.justification,
+                object.leading,
+                object.max_width,
+                |glyphs| {
+                    for &(glyph, x, y) in glyphs {
+                        let (gw, gh) = (f32::from(glyph.width.max(4)), f32::from(glyph.height));
+                        // `S(gw, gh) T(x + gw/2, y + gh/2) m`, only the
+                        // six entries a corner reads, each as `multiply`
+                        // sums it (a zero's sign aside).
+                        let (tx, ty) = (x + gw * 0.5, y + gh * 0.5);
+                        let mut gm = IDENTITY;
+                        gm[0] = gw * m[0];
+                        gm[1] = gw * m[1];
+                        gm[4] = gh * m[4];
+                        gm[5] = gh * m[5];
+                        gm[12] = tx * m[0] + ty * m[4] + m[12];
+                        gm[13] = tx * m[1] + ty * m[5] + m[13];
+                        let (gx, gy) = (f32::from(glyph.x), f32::from(glyph.y));
+                        out.push(Quad {
+                            corners: corners(&gm),
+                            uv: [
+                                (gx - 1.0) / tw,
+                                (gy - 1.0) / th,
+                                (f32::from(glyph.width) + 1.0 + gx) / tw,
+                                (f32::from(glyph.height) + 1.0 + gy) / th,
+                            ],
+                            colours: [rgba; 4],
+                            texture,
+                            object: visit.object,
+                            glyph: true,
+                        });
+                    }
+                },
+            );
+        }
+        _ => {}
     }
-    out
 }
 
 /// The screens built lately, kept so a screen asked for again with the
-/// same inputs is not walked again (ours, item 62: building the screens
-/// cost 1 to 4 ms a frame in runs 0310 to 0316's `pass_cost`). What
-/// [`quads_with`] reads is its inputs, [`LEGIBLE_RED`] and the strings'
-/// layouts it keeps (the same glyphs for the same text): so a screen is
-/// kept by its package (where it is, its name and size), the strings and
-/// fonts it was built with (where they are, and how many), the prompts' hide, [`LEGIBLE_RED`] and a
-/// fingerprint of its changes. Packages are not changed once parsed; the
-/// strings and fonts a caller swaps in place it says so with
-/// [`QuadsCache::clear`].
+/// same inputs is not walked again, and one with a few changes moved is
+/// walked at those alone (ours, item 62: building the screens cost 1 to
+/// 4 ms a frame in runs 0310 to 0316's `pass_cost`, and 1.6 racing in runs
+/// 0411 to 0431, where the needle, the speed and the clock move every
+/// frame). What [`quads_with`] reads is its inputs, [`LEGIBLE_RED`], the
+/// language shown and the strings' layouts it keeps (the same glyphs for the
+/// same text): so a screen is kept by its package ([`Serial`]), the strings
+/// and fonts it was built with (where they are, and how many), the prompts'
+/// hide, [`LEGIBLE_RED`], the language, the objects picked and its changes,
+/// each compared in whole. Packages are not changed once parsed; the strings
+/// and fonts a caller swaps in place it says so with [`QuadsCache::clear`].
 #[derive(Default)]
 pub struct QuadsCache {
     kept: Vec<KeptScreen>,
     clock: u64,
-    /// Screens given back kept since [`QuadsCache::take_kept`].
+    frame: u64,
+    /// Screens given back kept, and those walked again in part, since
+    /// [`QuadsCache::take_kept`].
     given: u64,
+    parts: u64,
+    moved: Moved,
+    scratch: Scratch,
 }
 
 struct KeptScreen {
     key: ScreenKey,
-    quads: Vec<Quad>,
+    changes: Changes,
+    walked: Walked,
+    quads: std::rc::Rc<Vec<Quad>>,
+    /// When it was last given, by the cache's clock and its frame.
     used: u64,
+    frame: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ScreenKey {
-    /// Where the package is, its name's hash and its objects: a package a
-    /// map moved, and another moved where it was, is not taken for it.
-    package: (usize, u64, usize),
+    package: u64,
     strings: (usize, usize),
     fonts: (usize, usize),
     hide_prompts: bool,
     legible: bool,
-    changes: u64,
+    language: crate::language::Language,
+}
+
+/// The objects whose changes moved, as [`Changes`] names them.
+#[derive(Default)]
+struct Moved {
+    hashes: Vec<u32>,
+    indices: Vec<usize>,
+}
+
+impl Moved {
+    fn is_empty(&self) -> bool {
+        self.hashes.is_empty() && self.indices.is_empty()
+    }
+
+    /// For [`Moved::holds`].
+    fn sort(&mut self) {
+        self.hashes.sort_unstable();
+        self.indices.sort_unstable();
+    }
+
+    fn holds(&self, index: usize, hash: u32) -> bool {
+        self.hashes.binary_search(&hash).is_ok() || self.indices.binary_search(&index).is_ok()
+    }
+
+    /// What moved from `was` to `now`; false when they do not name the same
+    /// objects.
+    fn between(&mut self, was: &Changes, now: &Changes) -> bool {
+        fn entries<K: Copy + Eq + std::hash::Hash>(
+            was: &KeyMap<K, Change>,
+            now: &KeyMap<K, Change>,
+            moved: &mut Vec<K>,
+        ) -> bool {
+            moved.clear();
+            if was.len() != now.len() {
+                return false;
+            }
+            // Two maps filled alike are walked alike.
+            let mut beside = was.iter();
+            for (key, change) in now {
+                let old = match beside.next() {
+                    Some((beside, old)) if beside == key => old,
+                    _ => match was.get(key) {
+                        Some(old) => old,
+                        None => return false,
+                    },
+                };
+                if !old.is(change) {
+                    moved.push(*key);
+                }
+            }
+            true
+        }
+        entries(&was.by_hash, &now.by_hash, &mut self.hashes)
+            && entries(&was.by_index, &now.by_index, &mut self.indices)
+    }
+}
+
+/// [`Walked::again`]'s buffers, kept between screens.
+#[derive(Default)]
+struct Scratch {
+    /// The visits to be walked again.
+    again: Vec<bool>,
+    visits: Vec<Visit>,
+    words: Vec<u32>,
+    quads: Vec<Quad>,
 }
 
 impl QuadsCache {
-    /// Screens kept: the HUD's, a menu's and its rows' packages at once.
-    const MOST: usize = 12;
+    /// Screens kept: the HUD's, a menu's and its rows' packages at once. A
+    /// frame that asks for more finds none of them kept, each let go for the
+    /// next.
+    const MOST: usize = 16;
+
+    /// A frame begins. A screen given in this one stays as it is until the
+    /// next, so two screens of one package drawn in a frame are both kept.
+    pub fn next_frame(&mut self) {
+        self.frame += 1;
+    }
 
     /// [`quads_with`]'s quads: the kept ones when every input is as it was
-    /// for them, else built and kept.
+    /// for them; those with the moved objects walked again when an earlier
+    /// frame's screen differs from this one in some objects' changes; else
+    /// built and kept.
     pub fn quads_with(
         &mut self,
         package: &Package,
@@ -2424,42 +2843,117 @@ impl QuadsCache {
         fonts: &HashMap<u32, Font>,
         strings: &crate::language::Strings,
         hide_prompts: bool,
-    ) -> Vec<Quad> {
+    ) -> std::rc::Rc<Vec<Quad>> {
+        self.asked(&Asked {
+            package,
+            changes,
+            fonts,
+            strings,
+            hide_prompts,
+            language: crate::language::current(),
+        })
+    }
+
+    fn asked(&mut self, asked: &Asked) -> std::rc::Rc<Vec<Quad>> {
+        let Asked {
+            package,
+            changes,
+            fonts,
+            strings,
+            hide_prompts,
+            language,
+        } = *asked;
         let key = ScreenKey {
-            package: (
-                package as *const Package as usize,
-                {
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    package.name.hash(&mut hasher);
-                    hasher.finish()
-                },
-                package.objects.len(),
-            ),
+            package: package.serial.0,
             strings: (strings as *const _ as usize, strings.len()),
             fonts: (fonts as *const _ as usize, fonts.len()),
             hide_prompts,
             legible: LEGIBLE_RED.load(std::sync::atomic::Ordering::Relaxed),
-            changes: changes.fingerprint(),
+            language,
         };
         self.clock += 1;
-        if let Some(kept) = self.kept.iter_mut().find(|kept| kept.key == key) {
-            kept.used = self.clock;
-            self.given += 1;
+        let (clock, frame) = (self.clock, self.frame);
+        // The screen as it stood in an earlier frame, the one longest ago of
+        // several: a frame draws its screens in one order.
+        let mut earlier: Option<usize> = None;
+        for at in 0..self.kept.len() {
+            let kept = &mut self.kept[at];
+            if kept.key != key
+                || !kept.walked.picks(changes)
+                || !self.moved.between(&kept.changes, changes)
+            {
+                continue;
+            }
+            if self.moved.is_empty() {
+                (kept.used, kept.frame) = (clock, frame);
+                self.given += 1;
+                return kept.quads.clone();
+            }
+            let used = kept.used;
+            if kept.frame != frame && earlier.is_none_or(|earlier| self.kept[earlier].used > used) {
+                earlier = Some(at);
+            }
+        }
+        if let Some(at) = earlier {
+            let kept = &mut self.kept[at];
+            (kept.used, kept.frame) = (clock, frame);
+            self.moved.between(&kept.changes, changes);
+            for hash in &self.moved.hashes {
+                if let (Some(old), Some(new)) = (
+                    kept.changes.by_hash.get_mut(hash),
+                    changes.by_hash.get(hash),
+                ) {
+                    old.set(new);
+                }
+            }
+            for index in &self.moved.indices {
+                if let (Some(old), Some(new)) = (
+                    kept.changes.by_index.get_mut(index),
+                    changes.by_index.get(index),
+                ) {
+                    old.set(new);
+                }
+            }
+            if kept
+                .walked
+                .again(asked, &mut self.moved, &mut self.scratch, &mut kept.quads)
+            {
+                self.parts += 1;
+            } else {
+                kept.walked.build(
+                    asked,
+                    &mut self.scratch.words,
+                    std::rc::Rc::make_mut(&mut kept.quads),
+                );
+            }
             return kept.quads.clone();
         }
-        let quads = quads_with(package, changes, fonts, strings, hide_prompts);
-        let screen = KeptScreen {
-            key,
-            quads: quads.clone(),
-            used: self.clock,
+        let oldest = || {
+            (0..self.kept.len())
+                .min_by_key(|&at| self.kept[at].used)
+                .filter(|_| self.kept.len() >= Self::MOST)
         };
-        if self.kept.len() < Self::MOST {
-            self.kept.push(screen);
-        } else if let Some(oldest) = self.kept.iter_mut().min_by_key(|kept| kept.used) {
-            *oldest = screen;
-        }
-        quads
+        let at = oldest().unwrap_or_else(|| {
+            self.kept.push(KeptScreen {
+                key,
+                changes: Changes::default(),
+                walked: Walked::default(),
+                quads: Default::default(),
+                used: clock,
+                frame,
+            });
+            self.kept.len() - 1
+        });
+        let kept = &mut self.kept[at];
+        kept.key = key;
+        kept.changes = changes.clone();
+        (kept.used, kept.frame) = (clock, frame);
+        kept.walked.build(
+            asked,
+            &mut self.scratch.words,
+            std::rc::Rc::make_mut(&mut kept.quads),
+        );
+        kept.quads.clone()
     }
 
     /// Every kept screen let go: the strings or fonts changed in place.
@@ -2467,66 +2961,67 @@ impl QuadsCache {
         self.kept.clear();
     }
 
-    /// The screens given back kept since the last call, for the run log.
-    pub fn take_kept(&mut self) -> u64 {
-        std::mem::take(&mut self.given)
+    /// The screens given back kept and those walked again in part since the
+    /// last call, for the run log.
+    pub fn take_kept(&mut self) -> (u64, u64) {
+        (
+            std::mem::take(&mut self.given),
+            std::mem::take(&mut self.parts),
+        )
     }
 }
 
-impl Changes {
-    /// A 64-bit fingerprint of every change, the same whatever order the
-    /// maps hold them in: each entry's SipHash, summed.
-    fn fingerprint(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        fn change(hasher: &mut impl Hasher, change: &Change) {
-            change.text.hash(hasher);
-            change.texture.hash(hasher);
-            change.hidden.hash(hasher);
-            let bits = |values: &[f32], hasher: &mut dyn Hasher| {
-                for value in values {
-                    hasher.write_u32(value.to_bits());
-                }
-            };
-            change
-                .script
-                .map(|(id, at)| (id, at.to_bits()))
-                .hash(hasher);
-            hasher.write_u8(u8::from(change.position.is_some()));
-            bits(&change.position.unwrap_or_default(), hasher);
-            hasher.write_u8(u8::from(change.size.is_some()));
-            bits(&change.size.unwrap_or_default(), hasher);
-            change.colour.hash(hasher);
-            change.alpha.hash(hasher);
-            change.rotation.map(f32::to_bits).hash(hasher);
-            hasher.write_u8(u8::from(change.uv.is_some()));
-            bits(&change.uv.unwrap_or_default(), hasher);
-        }
-        let entry = |tag: u8, key: u64, value: Option<&Change>| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            hasher.write_u8(tag);
-            hasher.write_u64(key);
-            if let Some(value) = value {
-                change(&mut hasher, value);
+impl Walked {
+    /// Whether the screen was walked for the objects `changes` picks.
+    fn picks(&self, changes: &Changes) -> bool {
+        match (&self.only, &changes.only) {
+            (None, None) => true,
+            (Some(kept), Some(only)) => {
+                kept.len() == only.len() && only.iter().all(|hash| kept.binary_search(hash).is_ok())
             }
-            hasher.finish()
+            _ => false,
+        }
+    }
+}
+
+impl Change {
+    /// Whether it is `other` to the bit, a zero's sign included.
+    fn is(&self, other: &Self) -> bool {
+        fn bits<const N: usize>(value: Option<[f32; N]>) -> Option<[u32; N]> {
+            value.map(|value| value.map(f32::to_bits))
+        }
+        self.text == other.text
+            && self.texture == other.texture
+            && self.hidden == other.hidden
+            && self.script.map(|(id, t)| (id, t.to_bits()))
+                == other.script.map(|(id, t)| (id, t.to_bits()))
+            && bits(self.position) == bits(other.position)
+            && bits(self.size) == bits(other.size)
+            && self.colour == other.colour
+            && self.alpha == other.alpha
+            && self.rotation.map(f32::to_bits) == other.rotation.map(f32::to_bits)
+            && bits(self.uv) == bits(other.uv)
+    }
+
+    /// Made `other`, its text's buffer used again.
+    fn set(&mut self, other: &Self) {
+        let mut text = self.text.take();
+        match (&mut text, &other.text) {
+            (Some(kept), Some(new)) => kept.clone_from(new),
+            (_, new) => text = new.clone(),
+        }
+        *self = Self {
+            text,
+            texture: other.texture,
+            hidden: other.hidden,
+            script: other.script,
+            position: other.position,
+            size: other.size,
+            colour: other.colour,
+            alpha: other.alpha,
+            rotation: other.rotation,
+            uv: other.uv,
         };
-        let mut sum = self.by_hash.len() as u64;
-        sum = sum
-            .wrapping_mul(31)
-            .wrapping_add(self.by_index.len() as u64);
-        for (&hash, value) in &self.by_hash {
-            sum = sum.wrapping_add(entry(1, u64::from(hash), Some(value)));
-        }
-        for (&index, value) in &self.by_index {
-            sum = sum.wrapping_add(entry(2, index as u64, Some(value)));
-        }
-        if let Some(only) = &self.only {
-            sum = sum.wrapping_add(entry(3, only.len() as u64, None));
-            for &hash in only {
-                sum = sum.wrapping_add(entry(4, u64::from(hash), None));
-            }
-        }
-        sum
     }
 }
 
@@ -2565,7 +3060,7 @@ fn quads_standing(
     stand: Stand,
 ) -> Vec<Quad> {
     struct Item {
-        level: i32,
+        z: f32,
         order: usize,
         object: usize,
         words: Vec<u32>,
@@ -2620,7 +3115,7 @@ fn quads_standing(
                     words = match stand {
                         Stand::Rest => {
                             let mut words = object.rest_words.clone();
-                            apply(&mut words, script, t);
+                            apply(&mut words, script, script.looped(t));
                             words
                         }
                         Stand::Init => object.state_at(script, t),
@@ -2666,8 +3161,7 @@ fn quads_standing(
             }
         }
         let matrix = multiply(&local_matrix(&words), parent);
-        let colour: [u32; 4] =
-            std::array::from_fn(|k| (words[k].min(255) * parent_colour[k] + 128) >> 8);
+        let colour: [u32; 4] = std::array::from_fn(|k| tint(k, words[k], parent_colour[k]));
         if stand == Stand::Rest
             && colour[3] == 0
             && !package
@@ -2678,9 +3172,9 @@ fn quads_standing(
             return;
         }
         let z = float(&words, 9) + parent_z;
-        if picked || changes.only.is_none() {
+        if z > 0.0 && (picked || changes.only.is_none()) {
             items.push(Item {
-                level: (z as i32).clamp(0, 255),
+                z,
                 order: items.len(),
                 object: index,
                 words,
@@ -2732,7 +3226,7 @@ fn quads_standing(
             &mut items,
         );
     }
-    items.sort_by_key(|item| (-item.level, item.order));
+    items.sort_by(|a, b| drawn_before((a.z, a.order), (b.z, b.order)));
     let canvas = translation(320.0, 240.0, 0.0);
     let mut out = Vec::new();
     for item in &items {
@@ -2925,7 +3419,8 @@ pub(crate) mod rest_check {
     ///   would be a show the code meant, relying on `Init` to draw it;
     /// - it is drawn and was not: its rest is above alpha 0 where `Init`
     ///   was at 0 (the loading dots, a dialog's "No", the stats page's
-    ///   arrow);
+    ///   arrow), or its depth above 0 where `Init`'s was not (the post-race
+    ///   menu's highlight);
     /// - it is drawn otherwise: its rest words differ from `Init`'s (a
     ///   place, a level or a colour the PC's rest holds).
     pub(crate) fn unexplained(
@@ -2971,6 +3466,9 @@ pub(crate) mod rest_check {
             let hidden_at_rest = objects().any(|(_, object)| object.rest_words[3] == 0);
             let shown_at_rest =
                 objects().any(|(_, object)| object.init_words[3] == 0 && object.rest_words[3] != 0);
+            let depth = |words: fn(&Object) -> f32| objects().map(|(_, o)| words(o)).sum::<f32>();
+            let raised_at_rest = depth(|o| float(&o.init_words, 9)) <= 0.0
+                && depth(|o| float(&o.rest_words, 9)) > 0.0;
             let moved_at_rest = objects().any(|(_, object)| object.rest_words != object.init_words);
             // Quads at alpha 0 drew nothing before either.
             let unseen = was
@@ -2979,7 +3477,7 @@ pub(crate) mod rest_check {
             let explained = if is.is_empty() {
                 unseen || (hidden_at_rest && !shown && !filled)
             } else if was.is_empty() {
-                shown_at_rest
+                shown_at_rest || raised_at_rest
             } else {
                 moved_at_rest
             };
@@ -3753,6 +4251,25 @@ pub mod package_screen {
     pub const DISCOUNT: u32 = 0xBE86_93E1;
     pub const DISCOUNT_LABEL: u32 = 0x06E0_C9A8;
     pub const TOTAL: u32 = 0x0380_B632;
+    /// "Total Cost:".
+    pub const TOTAL_LABEL: u32 = 0x89CA_4FDB;
+}
+
+/// The prices of a shop's screen hidden: a browser's part's, a paint's
+/// (`0x55D195`), the cart's total (`0x545460`) and the package screen's
+/// total and discount with their labels (`0x5624DD`): what a list that sells
+/// nothing shows.
+pub fn hide_prices(changes: &mut Changes) {
+    for hash in [
+        browser::PART_PRICE,
+        browser::TOTAL_GROUP,
+        paint_screen::PRICE,
+        package_screen::TOTAL_LABEL,
+        package_screen::DISCOUNT,
+        package_screen::DISCOUNT_LABEL,
+    ] {
+        changes.by_hash.entry(hash).or_default().hidden = Some(true);
+    }
 }
 
 pub fn package_screen(package: &Package, view: &PackageScreen, pulse_ms: f32) -> Changes {
@@ -3861,15 +4378,53 @@ pub mod world_map_screen {
     pub const STALE_REGION: u32 = 927_982;
     pub const LTRIGGER: u32 = 927_980;
     pub const RTRIGGER: u32 = 927_981;
-    /// The buttons' line: each glyph and its text, BUTTON1's, SELECT's and
-    /// CANCEL's.
-    pub const GLYPHS: [u32; 3] = [920_029, 927_715, 927_855];
-    pub const TEXTS: [u32; 3] = [920_028, 927_716, 927_854];
-    /// Each text moved to its glyph's place, as the glyphs are not drawn
-    /// (ours): the last line ran off the frame.
-    pub const TEXT_PLACES: [[f32; 2]; 3] = [[-276.0, 200.0], [-20.0, 200.0], [202.0, 200.0]];
+    /// The buttons' words: BUTTON1's, SELECT's (the original's Accept, on
+    /// the legend's row) and CANCEL's texts; then, on a second line of the
+    /// port's own, two of the glyphs' strings, which the port draws no
+    /// glyph on (ours). CANCEL's glyph is not drawn.
+    pub const TEXTS: [u32; 5] = [920_028, 927_716, 927_854, 920_029, 927_715];
+    pub const CANCEL_GLYPH: u32 = 927_855;
+    /// Each text in its glyph's column, the two lines about the package's
+    /// one at 200 (ours): the last text ran off the frame. SELECT's stand
+    /// left of its glyph's -20 and CANCEL's of its 202, for the longer
+    /// languages' words and Korean's wider letters.
+    pub const TEXT_PLACES: [[f32; 2]; 5] = [
+        [-276.0, 191.0],
+        [-110.0, 191.0],
+        [186.0, 191.0],
+        [-276.0, 206.0],
+        [-110.0, 206.0],
+    ];
+    /// The texts' scale and colour, which the glyphs' strings take.
+    pub const TEXT_SCALE: f32 = 0.7;
+    pub const TEXT_COLOUR: [u8; 4] = [192, 192, 192, 255];
+    /// A category left out: the sponsor's cross where its tick is, in the
+    /// colour of the object `0xC11804C2` (the row's `+0x1C`, `0x4B0D50`; the
+    /// tick's of `0xDD9EF5FF`, `+0x18`), and the icon at this alpha
+    /// (`0x496920`).
+    pub const TICK_COLOUR: [u8; 4] = [48, 207, 48, 255];
+    pub const CROSS_COLOUR: [u8; 4] = [114, 16, 29, 255];
+    pub const FADED_ALPHA: u8 = 60;
     /// The legend's rows (`DATA_A_1` to `DATA_D_14`, `ICON_BACKING_n`).
     pub const LEGEND_ROWS: usize = 14;
+}
+
+/// The minimap's filter note in `HUD_SingleRace.fng`: a green light and the
+/// package's own "Filter" on a backing beside the disc. The minimap's
+/// feature holds it (`+0x20`, `0x4F75BE`) and `0x4DA640` shows it whenever
+/// the disc draws with a category crossed out on the World Map
+/// (`0x500400`, a filter byte at 0), in a career outside a race
+/// (`0x500B60`). It has its `Init` alone.
+pub const MAP_FILTER_GROUP: u32 = 0xD80C_97E1;
+
+/// The changes that draw [`MAP_FILTER_GROUP`] alone of its package.
+pub fn map_filter_note() -> Changes {
+    let mut changes = Changes {
+        only: Some([MAP_FILTER_GROUP].into_iter().collect()),
+        ..Changes::default()
+    };
+    changes.by_hash.entry(MAP_FILTER_GROUP).or_default().hidden = Some(false);
+    changes
 }
 
 /// One legend row as the screen shows it (`0x4EE320`, `0x496A40`).
@@ -3881,6 +4436,11 @@ pub struct LegendLine {
     pub label: String,
     /// The cross on `DATA_D`: the last key met in the row a sponsor's race.
     pub sponsor: bool,
+    /// Its category left out of the maps (`+0x24`), and its icon faded for
+    /// it: not on the row just stepped to, whose highlight brings the icon
+    /// back whole (`0x496C50`).
+    pub hidden: bool,
+    pub faded: bool,
 }
 
 /// What the World Map shows.
@@ -3897,19 +4457,23 @@ pub struct WorldMapScreen {
     /// The region's label; none once the window has left the region.
     pub region: Option<String>,
     /// The triggers' and the buttons' words (ours: the runtime draws no
-    /// glyphs): L and R, then BUTTON1's, SELECT's and CANCEL's lines.
+    /// glyphs): L and R, then as [`world_map_screen::TEXTS`].
     pub triggers: [String; 2],
-    pub buttons: [String; 3],
+    pub buttons: [String; 5],
     /// The menu bits each button's words press by touch
     /// (`pad_bindings::MenuAction::button`), 0 for none: the words name the
     /// buttons bound now, the key stays the action's.
-    pub keys: [u32; 3],
+    pub keys: [u32; 5],
+    /// What a tap on a legend row presses on it, as the PC's click takes
+    /// the row and flips it at once (`0x4CBE70`).
+    pub row_key: u32,
 }
 
 /// The World Map's screen: the legend's rows filled in the order met, the
-/// rest hidden (`0x4EE320`), each its tick in the original's green, its
-/// category's icon and label and a sponsor's cross (`0x496920`,
-/// `0x496A40`), the row picked highlighted; the map through the window;
+/// rest hidden (`0x4EE320`), each its tick in the original's green or, its
+/// category left out, the cross, its category's icon and label and a
+/// sponsor's cross (`0x496920`, `0x496A40`), the row picked highlighted and
+/// a row left out disabled (`0x496B20`); the map through the window;
 /// the cursor's rings pulsing, the second half a period behind the first
 /// (ours); the region's label.
 pub fn world_map_screen(package: &Package, view: &WorldMapScreen, pulse_ms: f32) -> Changes {
@@ -3925,7 +4489,7 @@ pub fn world_map_screen(package: &Package, view: &WorldMapScreen, pulse_ms: f32)
             first: 0,
             count: view.legend.len(),
             selected: view.selected_row.unwrap_or(view.legend.len()),
-            accept: false,
+            key: view.row_key,
         },
     );
     touch_layout::set(
@@ -3946,7 +4510,11 @@ pub fn world_map_screen(package: &Package, view: &WorldMapScreen, pulse_ms: f32)
         image.texture = Some(view.map_texture);
         image.uv = Some(view.uv);
     }
+    // `Button_Highlight` and `Button_Disable`, as the row's label answers
+    // them, the first passed on to its icon and its backing (`MsgR`).
     let highlight = feng_hash("HIGHLIGHT");
+    let disabled = feng_hash("DISABLED");
+    const ICON_PULSE_MS: f32 = 1_200.0;
     for k in 0..ids::LEGEND_ROWS {
         let n = k + 1;
         let names = [
@@ -3963,23 +4531,34 @@ pub fn world_map_screen(package: &Package, view: &WorldMapScreen, pulse_ms: f32)
             continue;
         };
         let [r, g, b] = line.tint;
+        let alpha = if line.faded { ids::FADED_ALPHA } else { 255 };
         let tick = changes.object(&names[0]);
-        tick.texture = Some(feng_hash("MINIMAP_ICON_TICK"));
-        tick.colour = Some([48, 207, 48, 255]);
+        if line.hidden {
+            tick.texture = Some(feng_hash("MINIMAP_ICON_CROSS"));
+            tick.colour = Some(ids::CROSS_COLOUR);
+        } else {
+            tick.texture = Some(feng_hash("MINIMAP_ICON_TICK"));
+            tick.colour = Some(ids::TICK_COLOUR);
+        }
         let icon = changes.object(&names[1]);
         icon.texture = Some(line.icon);
-        icon.colour = Some([r, g, b, 255]);
+        icon.colour = Some([r, g, b, alpha]);
+        if view.selected_row == Some(k) {
+            icon.script = Some((highlight, pulse_ms.rem_euclid(ICON_PULSE_MS)));
+        }
         changes.object(&names[2]).text = Some(line.label.clone());
         let cross = changes.object(&names[3]);
         if line.sponsor {
             cross.texture = Some(feng_hash("MINIMAP_ICON_CROSS"));
-            cross.colour = Some([r, g, b, 255]);
+            cross.colour = Some([r, g, b, alpha]);
         } else {
             cross.hidden = Some(true);
         }
         if view.selected_row == Some(k) {
             changes.object(&names[2]).script = Some((highlight, 1_000.0));
             changes.object(&names[4]).script = Some((highlight, 1_000.0));
+        } else if line.hidden {
+            changes.object(&names[2]).script = Some((disabled, 0.0));
         }
     }
     let pulse = |offset: f32| (pulse_ms + offset).rem_euclid(ids::PULSE_MS);
@@ -4019,7 +4598,7 @@ pub fn world_map_screen(package: &Package, view: &WorldMapScreen, pulse_ms: f32)
                 text: Some(view.triggers[1].clone()),
                 ..Default::default()
             },
-            guid if ids::GLYPHS.contains(&guid) => Change {
+            ids::CANCEL_GLYPH => Change {
                 hidden: Some(true),
                 ..Default::default()
             },
@@ -4028,6 +4607,8 @@ pub fn world_map_screen(package: &Package, view: &WorldMapScreen, pulse_ms: f32)
                     text: Some(view.buttons[slot].clone()),
                     hidden: Some(view.buttons[slot].is_empty()),
                     position: Some(ids::TEXT_PLACES[slot]),
+                    size: Some([ids::TEXT_SCALE; 2]),
+                    colour: Some(ids::TEXT_COLOUR),
                     ..Default::default()
                 },
                 None => continue,
@@ -4123,8 +4704,10 @@ pub fn paint_screen(package: &Package, view: &PaintScreen, pulse_ms: f32) -> Cha
         None,
         pulse_ms,
     );
-    // The swatches have the cursor: the grid is what a tap reaches.
+    // The swatches have the cursor: the grid is what a tap reaches, and it
+    // alone (a type's icon would walk the grid).
     if view.focused {
+        touch_layout::take(package);
         touch_layout::set(
             package,
             touch_layout::Rows::Grid {
@@ -4571,6 +5154,10 @@ pub mod browser {
     pub const PART_NAME: u32 = 0xD28B_9316;
     pub const PART_PRICE: u32 = 0x0380_B632;
     pub const TOTAL: u32 = 0x2F5E_7DA3;
+    /// The group of "Total Cost", its boxes and [`TOTAL`], the graphics
+    /// screens' too: the cart's, shown in the career and on this screen only
+    /// among the vinyls (`0x54FB07`, `0x5453B0` against `0x545460`).
+    pub const TOTAL_GROUP: u32 = 0x9FF8_4A88;
 }
 
 pub fn parts_browser(package: &Package, view: &PartsBrowser, pulse_ms: f32) -> Changes {
@@ -4738,6 +5325,15 @@ pub mod hud {
     /// written each physics update (`0x5A5925..0x5A592B`: `T+0x44 == 3`).
     pub const GEAR_COLOURS: [[u8; 4]; 2] = [[255, 128, 64, 255], [195, 195, 195, 255]];
 
+    /// The clock the HUD's looping scripts run on, ms: the run's own, held
+    /// to the common length of every loop a gauge has (600, 800, 1200 and
+    /// 1600). The original ticks every object from the HUD's load, shown or
+    /// not (`0x54D190`; showing one, `0x50CA50`, starts nothing), so a
+    /// loop's place owes nothing to when it shows.
+    pub fn loop_clock(run: std::time::Duration) -> f32 {
+        (run.as_millis() % 4800) as f32
+    }
+
     /// The drag HUD's gear while the clutch is not in (`0x4C73A3`,
     /// `0xFFFF8000`); in, the colour the package gave it, as the
     /// element read it at its construction (`0x4F6973`, `+0x98`).
@@ -4893,7 +5489,13 @@ pub mod hud {
         /// The drift angle shown, degrees 0 to 90, on the drift HUD
         /// ([`drift_angle`]); `None` elsewhere.
         pub drift_angle: Option<f32>,
+        /// [`loop_clock`].
+        pub clock: f32,
     }
+
+    /// `PULSE`, the loop the shift light's and the drift's points' `Init`
+    /// goes on to.
+    const PULSE: u32 = 0x0382_6A28;
 
     /// The HUD's changes: the stock (or custom) faces, the dial and redline
     /// by the engine, the needles turned, the speed and gear written, the
@@ -4921,10 +5523,14 @@ pub mod hud {
         let gear = changes.object("3RDPERSONGEAR");
         gear.text = Some(gear_label(g.gear).to_string());
         gear.colour = Some(GEAR_COLOURS[usize::from(g.clutch_in)]);
-        changes.object("SHIFT_LIGHT").hidden = Some(
-            !g.shift
-                .is_some_and(|(point, class)| shift_light(g.rpm, point, class, g.gear)),
-        );
+        let lit = g
+            .shift
+            .is_some_and(|(point, class)| shift_light(g.rpm, point, class, g.gear));
+        let light = changes.object("SHIFT_LIGHT");
+        light.hidden = Some(!lit);
+        // Its `Init` goes on to `Pulse`: on and off in the race's package,
+        // 1200 ms round, near steady in the drift's and Street X's (`tint`).
+        light.script = lit.then_some((PULSE, g.clock));
         // The custom gauges' colours (`0x4F5100`, `0x5ED9B0`): the tach and
         // turbo faces, both needles, the rpm numbers and the turbo lines.
         for (tint, names) in g.tints.iter().zip([
@@ -4987,19 +5593,45 @@ pub mod hud {
                 changes.object("NOS_MASK").rotation = Some(nitrous_mask_degrees(fill));
             }
         }
-        // The drift HUD's angle (`0x4DA590`, `0x4AB390`): the number beside
-        // the tachometer, where its `INIT` puts it. Its `TURBO` and
-        // `NOTURBO` scripts are never run: neither name nor hash is in the
-        // executable, and neither object nor the package has a message
-        // response (N87 f).
+        // The drift HUD's angle (`0x4DA590`, `0x4AB390`), placed as its
+        // feature starts (`0x4F6C00`): on a car with a turbo (`0x457B00`)
+        // `Turbo` moves the number and its degree sign left of the turbo's
+        // dial, over `Drift_Angle_Backing1`; without one `NoTurbo` stands
+        // them where the dial would be, over `Drift_Angle_Backing3`, and
+        // the other backing is never shown.
         if let Some(degrees) = g.drift_angle {
+            let turbo = g.turbo.is_some();
+            let place = feng_hash(if turbo { "TURBO" } else { "NOTURBO" });
             let angle = changes.object("ANGLE_INDICATOR_DATA");
             angle.text = Some(format!("{}", degrees as i32));
-            if let Some(only) = changes.only.as_mut() {
-                only.insert(feng_hash("DRIFT_ANGLE_BACKING3"));
+            angle.script = Some((place, 0.0));
+            changes.object("ANGLE_DEGREES").script = Some((place, 0.0));
+            if turbo {
+                changes.object("DRIFT_ANGLE_BACKING3").hidden = Some(true);
+            } else {
+                changes.object("DRIFT_ANGLE_BACKING1").hidden = Some(true);
+                if let Some(only) = changes.only.as_mut() {
+                    only.insert(feng_hash("DRIFT_ANGLE_BACKING3"));
+                }
             }
         }
         changes
+    }
+
+    /// A drift's angle hidden while the mask lacks its feature
+    /// (`hud_mask::DRIFT`, `0x4F6C00`; a race's countdown): the number, its
+    /// degree sign and `Drift_Angle_Backing1`, which stand in the
+    /// tachometer's group. `Drift_Angle_Backing2` is the gauges' (`0x4F5100`)
+    /// and stays with a turbo; `Drift_Angle_Backing3` is drawn only with the
+    /// angle, on a car without one.
+    pub fn hide_drift_angle(changes: &mut Changes) {
+        for name in [
+            "ANGLE_INDICATOR_DATA",
+            "ANGLE_DEGREES",
+            "DRIFT_ANGLE_BACKING1",
+        ] {
+            changes.object(name).hidden = Some(true);
+        }
     }
 
     /// `0x594F20` with its flag clear: how well a change up now would land,
@@ -5110,6 +5742,15 @@ pub mod hud {
         )
     }
 
+    /// Every texture [`drag_dial_textures`] can name, all of them
+    /// `InGameDrag.bun`'s; the package's own list names one of each.
+    pub fn drag_textures() -> impl Iterator<Item = String> {
+        (0..8).flat_map(|case| {
+            let (lines, red) = drag_dial_textures(case);
+            [lines, red]
+        })
+    }
+
     /// `0x4C66F0`: an image shown from the bottom of its texture, `height`
     /// pixels tall, `top` of it at none and all but `bottom` at full (`t`
     /// held to 0..1 by `0x4A9D60`): the texture's top coordinate and the
@@ -5168,20 +5809,32 @@ pub mod hud {
         /// (`0x50C900`, a file lacking it leaves the package's own), and
         /// ms into `ZoomIn`.
         pub message: Option<(u32, f32)>,
+        /// The red line's `Blink`, ms since it began (`0x4C72E0`): the last
+        /// change's quality under 0, no "OverRev" up and the revs past the
+        /// red line; `None` leaves it still.
+        pub redline_blink: Option<f32>,
+        /// [`loop_clock`].
+        pub clock: f32,
     }
+
+    /// `HUD_Drag`'s turbo dial, its lines and its two red marks. Hidden in
+    /// the package, as `RPM_Redline` is; the drag's HUD alone is built
+    /// without the hiding of everything (`0x52CFC0`), and its features show
+    /// their own objects (`0x4F6500`, `0x4F5A70`, by `0x4C6690`), these with
+    /// a turbo (`0x4C6B80`).
+    const DRAG_TURBO: [&str; 4] = [
+        "3RDPERSON_TURBOLINES",
+        "3RDPERSON_TURBORED_1",
+        "3RDPERSON_TURBORED_2",
+        "3RDPERSON_TURBODIAL",
+    ];
 
     /// The drag HUD's objects by side: the tachometer to the screen's left,
     /// the speed, turbo, nitrous and place to its right, the light at the
     /// centre.
     pub fn drag_groups(g: &DragGauges) -> [(Vec<u32>, super::canvas::Anchor); 3] {
         let mut right = vec![0x7863_4AAE, feng_hash("DRAG_POSITION_BACKING_03")];
-        if g.position.is_some() {
-            right.extend([
-                feng_hash("GROUP"),
-                feng_hash("POSITIONBACKING"),
-                feng_hash("RACETIME"),
-            ]);
-        }
+        right.extend(drag_place(g));
         if g.turbo.is_some() {
             right.push(0x84CC_A1C0);
         }
@@ -5199,6 +5852,16 @@ pub mod hud {
                 super::canvas::Anchor::Centre,
             ),
         ]
+    }
+
+    /// The place and the race's time, which Options > Gauges leaves.
+    pub fn drag_place(g: &DragGauges) -> Vec<u32> {
+        match g.position {
+            Some(_) => ["GROUP", "POSITIONBACKING", "RACETIME"]
+                .map(feng_hash)
+                .to_vec(),
+            None => Vec::new(),
+        }
     }
 
     /// The drag HUD's changes (`0x4C7090`, `0x4C6B80`, `0x4C7B20`,
@@ -5229,7 +5892,10 @@ pub mod hud {
         let case = dial_case(g.limiter, g.redline);
         let (lines, red) = drag_dial_textures(case);
         changes.object("3RDPERSONTACHRPMNUMBERS").texture = Some(feng_hash(&lines));
-        changes.object("RPM_REDLINE").texture = Some(feng_hash(&red));
+        let redline = changes.object("RPM_REDLINE");
+        redline.texture = Some(feng_hash(&red));
+        redline.hidden = Some(false);
+        redline.script = g.redline_blink.map(|ms| (feng_hash("BLINK"), ms));
         let needle_colour = init("3RDPERSONNEEDLE").map_or([255; 4], |words| colour_of(&words));
         let needle = changes.object("3RDPERSONNEEDLE");
         needle.rotation = Some(drag_needle_degrees(g.rpm, g.limiter, g.needle));
@@ -5261,6 +5927,9 @@ pub mod hud {
             gear.colour = Some(DRAG_GEAR_OPEN);
         }
         if let Some(boost) = g.turbo {
+            for name in DRAG_TURBO {
+                changes.object(name).hidden = Some(false);
+            }
             changes.object("3RDPERSON_TURBODIAL").rotation =
                 Some(sweep_degrees(boost, DRAG_TURBO_SWEEP.0, DRAG_TURBO_SWEEP.1));
         }
@@ -5300,6 +5969,8 @@ pub mod hud {
                     height,
                     DRAG_NITROUS_CROP,
                 );
+                // Its `Init` is a loop, pulsing past a full bottle.
+                changes.object("NOS_GAMEBREAKER").script = Some((super::SCRIPT_INIT, g.clock));
             }
         }
         crop(
@@ -5352,11 +6023,17 @@ pub mod hud {
         /// lost to a hit, the style feature's `+0x68` (`drift_score::LOST`,
         /// `0x4AB780`).
         pub points_colour: Option<[u8; 4]>,
+        /// [`loop_clock`].
+        pub clock: f32,
     }
 
     /// `HUD_Drift`'s points by side: the multiplier, the total and the best
-    /// to the left, the warning to the right, the comment and the running
-    /// points at the centre.
+    /// to the left (`hud_mask::SCORES`, `0x4F7AD0`), the warning to the
+    /// right, the comment and the running points at the centre
+    /// (`hud_mask::DRIFT`, `0x4F6C00`). The black piece behind the top of
+    /// the "Best:" box (`0xBF26517F`, no name in the executable) is in no
+    /// feature's list, so the build's hiding (`0x52CFC0`) stands and it is
+    /// never drawn.
     pub fn drift_score_groups() -> [(Vec<u32>, super::canvas::Anchor); 3] {
         [
             (
@@ -5460,7 +6137,10 @@ pub mod hud {
         }
         match d.points {
             Some(points) => {
-                changes.object("SP_DRIFT_POINT").text = Some(super::money(points.max(0) as u32));
+                let number = changes.object("SP_DRIFT_POINT");
+                number.text = Some(super::money(points.max(0) as u32));
+                // Its `Init` goes on to `Pulse`, the number swelling.
+                number.script = Some((PULSE, d.clock));
                 if let Some(colour) = d.points_colour {
                     for name in ["SP_DRIFT_POINT", "SP_DRIFT_TITLE"] {
                         changes.object(name).colour = Some(colour);
@@ -5535,13 +6215,23 @@ pub mod touch_layout {
         },
         /// A list of slots named `stems` with `n` after, top to bottom from
         /// row `first`, `count` rows, down; a slot a row where its first
-        /// stem's object drew; `accept` whether a tap presses it too.
+        /// stem's object drew; `key` the menu bits a tap presses on the row
+        /// it walks to.
         Slots {
             stems: Vec<String>,
             first: usize,
             count: usize,
             selected: usize,
-            accept: bool,
+            key: u32,
+        },
+        /// A row of slots named `stem` with `n` after, slot `n` row
+        /// `n - 1`, across: a tap on the selected row presses it, on
+        /// another walks to it; `arrows` the objects, by hash, that step it
+        /// (`crate::custom_hud`'s colours).
+        Strip {
+            stem: &'static str,
+            selected: usize,
+            arrows: [u32; 2],
         },
         /// Text objects by GUID naming a key ("X GPS or Teleport"), each
         /// pressing it: `(guid, the menus' bits)`.
@@ -5590,6 +6280,13 @@ pub mod touch_layout {
             }
             last.push((package.name.clone(), rows));
         });
+    }
+
+    /// `package`'s rows under a list another screen draws over them: no tap
+    /// is theirs. The list has the buttons, and a tap on an icon behind it
+    /// walked nothing and accepted the list's own row.
+    pub fn cover(package: &super::Package) {
+        take(package);
     }
 
     /// The rows laid out for `package`, taken; none when nothing was laid
@@ -5764,6 +6461,17 @@ pub mod scroller {
     }
 
     impl Slide {
+        /// The row put at `to` with no slide: a row built, or built again
+        /// in place, with a slot selected (`0x538A30`: the target into the
+        /// place, `+0x98` into `+0x90`, and the slide's flag 0).
+        pub fn placed(to: f32) -> Slide {
+            Slide {
+                from: to,
+                to,
+                elapsed: SLIDE_SECONDS,
+            }
+        }
+
         pub fn at(&self) -> f32 {
             let u = (self.elapsed / SLIDE_SECONDS).clamp(0.0, 1.0);
             self.from + (self.to - self.from) * u * u * (3.0 - 2.0 * u)
@@ -5957,7 +6665,7 @@ mod tests {
                         );
                         // Kept, and given back while every input is the same.
                         assert!(
-                            kept.quads_with(&package, changes, &fonts, &strings, false)
+                            *kept.quads_with(&package, changes, &fonts, &strings, false)
                                 == reference,
                             "{name} {package_name} kept"
                         );
@@ -5968,9 +6676,8 @@ mod tests {
                 if let Some((&hash, _)) = changed.by_hash.iter().next() {
                     let mut moved = changed.clone();
                     moved.by_hash.get_mut(&hash).unwrap().position = Some([3.5, -7.25]);
-                    assert_ne!(moved.fingerprint(), changed.fingerprint());
                     assert!(
-                        kept.quads_with(&package, &moved, &fonts, &strings, false)
+                        *kept.quads_with(&package, &moved, &fonts, &strings, false)
                             == quads_reference(&package, &moved, &fonts, &strings),
                         "{name} {package_name} moved"
                     );
@@ -5983,11 +6690,267 @@ mod tests {
                     reordered.by_hash.insert(hash, change.clone());
                 }
                 reordered.by_index = changed.by_index.clone();
-                assert_eq!(reordered.fingerprint(), changed.fingerprint());
+                let given = kept.given;
+                kept.quads_with(&package, &reordered, &fonts, &strings, false);
+                assert_eq!(kept.given, given + 1, "{name} {package_name} reordered");
                 checked.0 += 1;
             }
         }
         assert!(checked.0 > 50, "{checked:?}");
+    }
+
+    /// A name's hash is the string hash of its capitals, whatever its case.
+    #[test]
+    fn a_name_hashes_as_its_capitals_do() {
+        for name in ["", "3rdPersonSpeed", "HUD_SingleRace.fng", "Größe {}~", "A"] {
+            let capitals = crate::car_materials::bstring_hash(&name.to_ascii_uppercase());
+            assert_eq!(feng_hash(name), capitals, "{name}");
+            assert_eq!(feng_hash(&name.to_ascii_lowercase()), capitals, "{name}");
+        }
+    }
+
+    /// The kept screens walked again in part give what a full build gives,
+    /// to the bit: every package of the bundles over forty frames, a few of
+    /// its objects' changes moved in each (ours, item 62). The moves are
+    /// the ones a screen makes and the ones that change what is drawn: a
+    /// text longer and shorter, an object hidden and shown, alpha 0, a
+    /// script's time, a level's depth, a texture.
+    #[test]
+    fn a_screen_walked_again_in_part_is_the_one_built_whole() {
+        let (Some(globala), Ok(english)) = (
+            bundle("GLOBAL/GLOBALA.BUN"),
+            std::fs::read("../nfsu2/LANGUAGES/English.bin"),
+        ) else {
+            return;
+        };
+        let strings = crate::language::Strings::parse(&english);
+        let fonts = fonts(&globala);
+        // A plain generator, the same on every run.
+        let mut state = 0x2545_F491u32;
+        let mut roll = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % below.max(1)
+        };
+        let bits = |quads: &[Quad]| -> Vec<u32> {
+            quads
+                .iter()
+                .flat_map(|quad| {
+                    quad.corners
+                        .iter()
+                        .flatten()
+                        .chain(&quad.uv)
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let mut kept = QuadsCache::default();
+        let (mut parts, mut frames, mut wholes) = (0, 0, 0);
+        for name in [
+            "FRONTEND/FrontB.lzc",
+            "GLOBAL/InGameCommon.bun",
+            "GLOBAL/InGameFreeRoam.bun",
+            "GLOBAL/InGameRace.bun",
+            "GLOBAL/InGameDrift.bun",
+            "GLOBAL/InGameDrag.bun",
+            "GLOBAL/GLOBALB.BUN",
+        ] {
+            let Some(bytes) = bundle(name) else {
+                continue;
+            };
+            for (package_name, body) in packages(&bytes) {
+                let package = Package::parse(&body);
+                let count = package.objects.len();
+                if count == 0 {
+                    continue;
+                }
+                let mut changes = Changes::default();
+                for index in 0..count {
+                    match index % 3 {
+                        0 => {
+                            let hash = package.objects[index].hash;
+                            changes.by_hash.entry(hash).or_default();
+                        }
+                        1 => {
+                            changes.by_index.entry(index).or_default().hidden = Some(roll(4) == 0);
+                        }
+                        _ => {}
+                    }
+                }
+                if roll(2) == 0 {
+                    changes.only = Some(
+                        (0..1 + count / 6)
+                            .map(|_| package.objects[roll(count)].hash)
+                            .collect(),
+                    );
+                }
+                for frame in 0..40 {
+                    // Now and then more than is walked in part.
+                    let moves = if frame % 8 == 7 { count * 4 } else { roll(4) };
+                    for _ in 0..moves {
+                        let index = roll(count);
+                        let object = &package.objects[index];
+                        let change = match index % 3 {
+                            0 => changes.by_hash.get_mut(&object.hash),
+                            _ => changes.by_index.get_mut(&index),
+                        };
+                        let Some(change) = change else {
+                            continue;
+                        };
+                        let value = roll(1000) as f32 * 0.37 - 150.0;
+                        match roll(12) {
+                            0..=2 => change.text = Some(format!("{}", roll(2000))),
+                            3 => change.rotation = Some(value),
+                            4 => change.position = Some([value, -value * 0.5]),
+                            5 => change.size = Some([value, 21.5]),
+                            6 => change.colour = Some([9, roll(256) as u8, 77, 140]),
+                            7 => change.alpha = Some([0, 60, 255][roll(3)]),
+                            8 => change.hidden = Some(roll(3) == 0),
+                            9 => change.uv = Some([0.0, 0.25, value, 1.0]),
+                            10 => change.texture = Some(roll(9) as u32),
+                            _ => {
+                                change.script = object
+                                    .scripts
+                                    .get(roll(object.scripts.len()))
+                                    .map(|script| (script.id, roll(1500) as f32))
+                            }
+                        }
+                    }
+                    kept.next_frame();
+                    let hide_prompts = package_name.len() % 2 == 0;
+                    let given = kept.quads_with(&package, &changes, &fonts, &strings, hide_prompts);
+                    let whole = quads_with(&package, &changes, &fonts, &strings, hide_prompts);
+                    assert!(*given == whole, "{name} {package_name} frame {frame}");
+                    assert_eq!(bits(&given), bits(&whole), "{name} {package_name}");
+                    if !hide_prompts {
+                        assert!(
+                            whole == quads_reference(&package, &changes, &fonts, &strings),
+                            "{name} {package_name} frame {frame} whole"
+                        );
+                    }
+                    frames += 1;
+                }
+                let (given, again) = kept.take_kept();
+                parts += again;
+                // Built whole again, the first aside.
+                wholes += 40 - 1 - given - again;
+            }
+        }
+        // Most frames were neither given back nor built whole.
+        assert!(frames > 2000 && parts * 3 > frames, "{parts} of {frames}");
+        assert!(wholes > 0);
+    }
+
+    /// Two screens of one package in a frame are both kept, whichever of
+    /// their changes move: neither is walked over the other.
+    #[test]
+    fn two_screens_of_a_package_in_a_frame_are_both_kept() {
+        let (Some(globala), Some(bytes)) = (
+            bundle("GLOBAL/GLOBALA.BUN"),
+            bundle("GLOBAL/InGameFreeRoam.bun"),
+        ) else {
+            return;
+        };
+        let strings = crate::language::Strings::default();
+        let fonts = fonts(&globala);
+        let (_, body) = packages(&bytes)
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("HUD_SingleRace.fng"))
+            .unwrap();
+        let package = Package::parse(&body);
+        let screen = |speed: &str| {
+            let mut changes = Changes::default();
+            changes.only = Some([hud::TACH_GROUP].into());
+            changes.object("3RDPERSONSPEED").text = Some(speed.to_string());
+            changes
+        };
+        let mut kept = QuadsCache::default();
+        let mut ask = |kept: &mut QuadsCache, speed: &str| {
+            let changes = screen(speed);
+            let given = kept.quads_with(&package, &changes, &fonts, &strings, false);
+            assert!(
+                *given == quads(&package, &changes, &fonts, &strings),
+                "{speed}"
+            );
+        };
+        for frame in 0..5 {
+            kept.next_frame();
+            ask(&mut kept, "100");
+            ask(&mut kept, &format!("{}", 7 + frame));
+            ask(&mut kept, "  3");
+            let expected = if frame == 0 { (0, 0) } else { (2, 1) };
+            assert_eq!(kept.take_kept(), expected, "frame {frame}");
+        }
+        // The same package read again where it stood is another one.
+        let again = Package::parse(&body);
+        assert!(again == package);
+        let changes = screen("100");
+        kept.next_frame();
+        kept.quads_with(&again, &changes, &fonts, &strings, false);
+        assert_eq!(kept.take_kept(), (0, 0));
+    }
+
+    /// As many screens a frame as are kept all come back kept.
+    #[test]
+    fn a_frame_s_screens_are_all_kept() {
+        let Some(bytes) = bundle("GLOBAL/InGameFreeRoam.bun") else {
+            return;
+        };
+        let (fonts, strings) = (HashMap::new(), crate::language::Strings::default());
+        let (_, body) = &packages(&bytes)[0];
+        let package = Package::parse(body);
+        let mut kept = QuadsCache::default();
+        for frame in 0..4 {
+            kept.next_frame();
+            for screen in 0..QuadsCache::MOST {
+                let mut changes = Changes::default();
+                changes.by_index.entry(screen).or_default();
+                kept.quads_with(&package, &changes, &fonts, &strings, false);
+            }
+            let expected = if frame == 0 {
+                0
+            } else {
+                QuadsCache::MOST as u64
+            };
+            assert_eq!(kept.take_kept(), (expected, 0));
+            assert_eq!(kept.kept.len(), QuadsCache::MOST);
+        }
+    }
+
+    /// A screen kept in one language is not given back in another: the
+    /// 38-point strings are drawn larger in Korean ([`string_scale`]).
+    #[test]
+    fn a_kept_screen_is_its_language_s() {
+        use crate::language::Language;
+        let Some((fonts, strings)) = rest_check::fonts_and_strings() else {
+            return;
+        };
+        let Some(bytes) = bundle("GLOBAL/InGameRace.bun") else {
+            return;
+        };
+        let changes = Changes::default();
+        let mut kept = QuadsCache::default();
+        let mut differ = 0;
+        for (name, body) in packages(&bytes) {
+            let package = Package::parse(&body);
+            let asked = |language| Asked {
+                package: &package,
+                changes: &changes,
+                fonts: &fonts,
+                strings: &strings,
+                hide_prompts: false,
+                language,
+            };
+            let english = kept.asked(&asked(Language::English));
+            let korean = kept.asked(&asked(Language::Korean));
+            let mut whole = Vec::new();
+            Walked::default().build(&asked(Language::Korean), &mut Vec::new(), &mut whole);
+            assert!(*korean == whole, "{name}");
+            differ += usize::from(*english != whole);
+        }
+        assert!(differ > 0);
     }
 
     /// Every package of the in-game bundles and the front end built, then
@@ -6036,7 +6999,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let back = one.quads_with(package, &changes, &fonts, &strings, false);
                 given += started.elapsed();
-                assert!(back == fresh);
+                assert!(*back == fresh);
                 kept.quads_with(package, &changes, &fonts, &strings, false);
             }
         }
@@ -6088,6 +7051,13 @@ mod tests {
         );
         slide.step(1.0);
         assert!((slide.at() - offset).abs() < 1e-6);
+        // A row built in place stands there at once, and slides on from it.
+        let mut placed = scroller::Slide::placed(offset);
+        assert_eq!(placed.at(), offset);
+        placed.retarget(0.0);
+        assert_eq!(placed.at(), offset);
+        placed.step(1.0);
+        assert_eq!(placed.at(), 0.0);
     }
 
     /// The gauges as `0x60FE10` and `0x4C68D0` read them: the stock 240SX
@@ -6162,6 +7132,7 @@ mod tests {
             tints: [None; 3],
             shift: None,
             drift_angle: None,
+            clock: 0.0,
         };
         let full = hud::changes(&gauges(1.0), &strings);
         assert_eq!(full.by_hash[&feng_hash("NOS_LINE")].hidden, Some(true));
@@ -6302,6 +7273,8 @@ mod tests {
             heat: 0.5,
             heat_height: 256.0,
             message: Some((0x0598_B065, 300.0)),
+            redline_blink: None,
+            clock: 0.0,
         };
         let changes = hud::drag_changes(&gauges, &package, &strings);
         let change = |name: &str| changes.by_hash[&feng_hash(name)].clone();
@@ -6393,6 +7366,187 @@ mod tests {
         }
     }
 
+    /// The drag's pieces the package hides and its features show: the red
+    /// line on every car, blinking past it after a poor change, the turbo's
+    /// dial, lines and red marks with a turbo; the excess over a full
+    /// bottle pulses.
+    #[test]
+    fn the_drags_red_line_and_turbo_are_drawn() {
+        let Some(package) = package("GLOBAL/InGameDrag.bun", "HUD_Drag.fng") else {
+            return;
+        };
+        let Some((fonts, strings)) = rest_check::fonts_and_strings() else {
+            return;
+        };
+        let gauges = hud::DragGauges {
+            rpm: 6_800.0,
+            limiter: 7_000.0,
+            redline: 6_500.0,
+            speed: 20.0,
+            kmh: true,
+            gear: 3,
+            clutch_in: false,
+            needle: (-43.0, 43.0),
+            turbo: Some(0.0),
+            nitrous: Some(1.5),
+            pulse: None,
+            nitrous_height: 256.0,
+            position: None,
+            race_time: None,
+            heat: 0.5,
+            heat_height: 256.0,
+            message: None,
+            redline_blink: None,
+            clock: 300.0,
+        };
+        let of = |gauges: &hud::DragGauges, name: &str| {
+            let changes = hud::drag_changes(gauges, &package, &strings);
+            let mut found = Vec::new();
+            for (objects, _) in hud::drag_groups(gauges) {
+                let part = Changes {
+                    only: Some(objects.into_iter().collect()),
+                    ..changes.clone()
+                };
+                let object = package.named(name)[0];
+                found.extend(
+                    quads(&package, &part, &fonts, &strings)
+                        .into_iter()
+                        .filter(|quad| quad.object == object),
+                );
+            }
+            found
+        };
+        let turbo = [
+            "3RDPERSON_TURBOLINES",
+            "3RDPERSON_TURBORED_1",
+            "3RDPERSON_TURBORED_2",
+            "3RDPERSON_TURBODIAL",
+        ];
+        for name in turbo {
+            assert_eq!(
+                package.objects[package.named(name)[0]].flags & FLAG_INVISIBLE,
+                1,
+                "{name}"
+            );
+            assert_eq!(of(&gauges, name).len(), 1, "{name}");
+        }
+        // A unit or two under the script's, through the groups.
+        let near = |quad: &Quad, colour: [u8; 4], what: &str| {
+            let drawn = quad.colours[0];
+            assert!(
+                drawn.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 2),
+                "{what} {drawn:?} {colour:?}"
+            );
+        };
+        let still = of(&gauges, "RPM_REDLINE");
+        assert_eq!(still.len(), 1);
+        assert_eq!(still[0].texture, Some(feng_hash("DRAG_RPM_REDLINES_6500")));
+        near(&still[0], [117, 11, 11, 200], "still");
+        for (ms, colour) in [
+            (0.0, [255, 0, 0, 150]),
+            (200.0, [150, 0, 0, 150]),
+            (610.0, [255, 0, 0, 150]),
+        ] {
+            let blinking = hud::DragGauges {
+                redline_blink: Some(ms),
+                ..gauges
+            };
+            near(&of(&blinking, "RPM_REDLINE")[0], colour, "blinking");
+        }
+        let bottle = |gauges: &hud::DragGauges| of(gauges, "NOS_GAMEBREAKER")[0].colours[0][3];
+        assert!((98..=100).contains(&bottle(&gauges)), "{}", bottle(&gauges));
+        let lit = hud::DragGauges {
+            clock: 600.0,
+            ..gauges
+        };
+        assert!(bottle(&lit) >= 253, "{}", bottle(&lit));
+        let plain = hud::DragGauges {
+            turbo: None,
+            ..gauges
+        };
+        for name in turbo {
+            assert!(of(&plain, name).is_empty(), "{name}");
+        }
+        assert_eq!(of(&plain, "RPM_REDLINE").len(), 1);
+    }
+
+    /// The scripts an `Init` goes on to by itself and loop: the shift light
+    /// on and off every 1200 ms in the race's package, lit but for a blink
+    /// in the drift's (an alpha of -55 drawn as its low byte), the drift's
+    /// points swelling.
+    #[test]
+    fn the_huds_loops_run() {
+        let Some((fonts, strings)) = rest_check::fonts_and_strings() else {
+            return;
+        };
+        let alpha = |bundle: &str, name: &str, clock: f32| {
+            let package = package(bundle, name)?;
+            let gauges = hud::Gauges {
+                rpm: 6_900.0,
+                limiter: 7_000.0,
+                redline: 6_500.0,
+                speed: 20.0,
+                kmh: true,
+                gear: 3,
+                clutch_in: false,
+                turbo: None,
+                nitrous: None,
+                hud_index: 0,
+                tints: [None; 3],
+                shift: Some((6_800.0, 0)),
+                drift_angle: None,
+                clock,
+            };
+            let changes = hud::changes(&gauges, &strings);
+            let light = package.named("SHIFT_LIGHT")[0];
+            Some(
+                quads(&package, &changes, &fonts, &strings)
+                    .iter()
+                    .find(|quad| quad.object == light)
+                    .map_or(0, |quad| quad.colours[0][3]),
+            )
+        };
+        let race = ("GLOBAL/InGameFreeRoam.bun", "HUD_SingleRace.fng");
+        if alpha(race.0, race.1, 0.0).is_none() {
+            return;
+        }
+        for (clock, lit) in [(0.0, true), (500.0, true), (700.0, false), (1_300.0, true)] {
+            assert_eq!(alpha(race.0, race.1, clock).unwrap() > 0, lit, "{clock}");
+        }
+        for (bundle, name) in [
+            ("GLOBAL/InGameDrift.bun", "HUD_Drift.fng"),
+            ("GLOBAL/InGameRace.bun", "HUD_Short_Track.fng"),
+        ] {
+            let a = |clock| alpha(bundle, name, clock).unwrap();
+            // A unit or two under, through the groups.
+            assert!((197..=199).contains(&a(100.0)), "{name} {}", a(100.0));
+            assert!((199..=201).contains(&a(400.0)), "{name} {}", a(400.0));
+            assert!(a(335.0) < 30, "{name}");
+            assert!(a(700.0) > 190, "{name}");
+        }
+        assert_eq!(
+            hud::loop_clock(std::time::Duration::from_millis(4_800 * 1_000 + 650)),
+            650.0
+        );
+        let drift = package("GLOBAL/InGameDrift.bun", "HUD_Drift.fng").unwrap();
+        let point = drift.named("SP_DRIFT_POINT")[0];
+        let height = |clock: f32| {
+            let score = hud::DriftScore {
+                multiplier: 1,
+                points: Some(1_200),
+                clock,
+                ..Default::default()
+            };
+            let changes = hud::drift_score_changes(&score, &drift, &strings);
+            let quads = quads(&drift, &changes, &fonts, &strings);
+            let quad = quads.iter().find(|quad| quad.object == point).unwrap();
+            quad.corners[2][1] - quad.corners[0][1]
+        };
+        let (rest, swollen) = (height(0.0), height(300.0));
+        assert!((swollen / rest - 0.8).abs() < 0.01, "{swollen} of {rest}");
+        assert!((height(900.0) / rest - 0.8).abs() < 0.01);
+    }
+
     /// The drift HUD's points on its own package: the numbers grouped,
     /// the need's text, MAX at the most, the warning's script looped, and
     /// every group it draws in the package.
@@ -6417,6 +7571,7 @@ mod tests {
             comment: None,
             points: Some(321),
             points_colour: None,
+            clock: 0.0,
         };
         let changes = hud::drift_score_changes(&score, &package, &strings);
         let change = |name: &str| changes.by_hash[&feng_hash(name)].clone();
@@ -6497,8 +7652,10 @@ mod tests {
             tint: [165, 60, 233],
             label: label.to_string(),
             sponsor,
+            hidden: false,
+            faded: false,
         };
-        let view = WorldMapScreen {
+        let mut view = WorldMapScreen {
             map_texture: map,
             uv,
             legend: vec![line("Circuit", true), line("Drag", false)],
@@ -6506,8 +7663,9 @@ mod tests {
             rings: [40.0, -20.0],
             region: Some("City Core".to_string()),
             triggers: ["L".to_string(), "R".to_string()],
-            buttons: ["a".to_string(), String::new(), "c".to_string()],
-            keys: [0; 3],
+            buttons: ["a", "", "c", "d", ""].map(str::to_string),
+            keys: [0; 5],
+            row_key: 0,
         };
         let changes = world_map_screen(&package, &view, 400.0);
         let drawn = quads(
@@ -6539,6 +7697,188 @@ mod tests {
         assert_eq!(changes.by_index[&rings].position, Some([40.0, -20.0]));
         let select = index_of(world_map_screen::TEXTS[1]).expect("the select line");
         assert_eq!(changes.by_index[&select].hidden, Some(true));
+        // Row 1 left out: the cross where its tick was, its icon and the
+        // sponsor's cross faded, its label disabled (`0x496920`,
+        // `0x496B20`); row 2, picked and left out by it, keeps its
+        // highlight.
+        let quad_of = |changes: &Changes, name: &str| {
+            let drawn = quads(
+                &package,
+                changes,
+                &HashMap::new(),
+                &crate::language::Strings::default(),
+            );
+            drawn
+                .iter()
+                .find(|quad| package.objects[quad.object].hash == feng_hash(name))
+                .map(|quad| (quad.texture, quad.colours[0]))
+                .expect("drawn")
+        };
+        // A colour goes through the screen's own, a step or two under.
+        let near = |a: [u8; 4], b: [u8; 4]| (0..4).all(|k| a[k].abs_diff(b[k]) <= 2);
+        let (texture, colour) = quad_of(&changes, "DATA_A_1");
+        assert_eq!(texture, Some(0x62BC_0DFC));
+        assert!(near(colour, world_map_screen::TICK_COLOUR), "{colour:?}");
+        for line in &mut view.legend {
+            (line.hidden, line.faded) = (true, true);
+        }
+        let changes = world_map_screen(&package, &view, 0.0);
+        for name in ["DATA_A_1", "DATA_A_2"] {
+            let (texture, colour) = quad_of(&changes, name);
+            assert_eq!(texture, Some(0xB90F_50BB), "{name}");
+            assert!(
+                near(colour, world_map_screen::CROSS_COLOUR),
+                "{name} {colour:?}"
+            );
+        }
+        for name in ["DATA_B_1", "DATA_B_2", "DATA_D_1"] {
+            let colour = quad_of(&changes, name).1;
+            assert!(near(colour, [165, 60, 233, 60]), "{name} {colour:?}");
+        }
+        assert_eq!(
+            changes.by_hash[&feng_hash("DATA_C_1")].script,
+            Some((0x06B5_5037, 0.0))
+        );
+        assert_eq!(
+            changes.by_hash[&feng_hash("DATA_C_2")].script,
+            Some((0x249D_B7B7, 1_000.0))
+        );
+        // The scripts the label's responses run on the two messages, and
+        // the colours' objects.
+        let label = &package.objects[package.named("DATA_C_1")[0]];
+        let runs = |message: &str| {
+            label
+                .responses
+                .iter()
+                .find(|response| response.message == feng_hash(message))
+                .and_then(|response| response.commands.first())
+                .map(|command| (command.id, command.param))
+        };
+        assert_eq!(
+            runs("Button_Highlight"),
+            Some((COMMAND_SET_SCRIPT, 0x249D_B7B7))
+        );
+        assert_eq!(
+            runs("Button_Disable"),
+            Some((COMMAND_SET_SCRIPT, 0x06B5_5037))
+        );
+        for (hash, colour) in [
+            (0xDD9E_F5FF, world_map_screen::TICK_COLOUR),
+            (0xC118_04C2, world_map_screen::CROSS_COLOUR),
+        ] {
+            let object = package
+                .objects
+                .iter()
+                .find(|object| object.hash == hash)
+                .expect("the colour's object");
+            let words = object.init_state();
+            // Blue, green, red and alpha, a word each.
+            let [b, g, r, a] = [words[0], words[1], words[2], words[3]].map(|word| word as u8);
+            assert_eq!([r, g, b, a], colour, "{hash:08X}");
+        }
+    }
+
+    /// The minimap's filter note draws its backing, its green light and the
+    /// language's word, nothing else of the package.
+    #[test]
+    fn the_maps_filter_note_draws_its_group_alone() {
+        let Some(package) = package("GLOBAL/InGameFreeRoam.bun", "HUD_SingleRace.fng") else {
+            return;
+        };
+        let file = std::fs::read("../nfsu2/LANGUAGES/German.bin").unwrap();
+        let mut fonts = fonts(&bundle("GLOBAL/GLOBALA.BUN").unwrap());
+        fonts.extend(language_fonts(&file));
+        let strings = crate::language::Strings::parse_wide(&file);
+        let drawn = quads(&package, &map_filter_note(), &fonts, &strings);
+        let mut hashes: Vec<u32> = drawn
+            .iter()
+            .map(|quad| package.objects[quad.object].hash)
+            .collect();
+        hashes.dedup();
+        assert_eq!(hashes, [0x053A_5193, 0xBF9C_C87C, 0x0D94_B769]);
+        assert_eq!(drawn[0].texture, Some(feng_hash("FILTER_BACKING")));
+        assert_eq!(drawn[1].texture, Some(feng_hash("FILTER_LIGHT")));
+        let common = bundle("GLOBAL/InGameCommon.bun").unwrap();
+        let mut packs = texture_packs(&bundle("GLOBAL/InGameFreeRoam.bun").unwrap());
+        packs.extend(texture_packs(&common));
+        for quad in &drawn[..2] {
+            assert!(pack_texture(&packs, quad.texture.unwrap()).is_some());
+        }
+        // Beside the disc, whose centre is at (-223, 142) of the canvas.
+        let [x, y, ..] = drawn[1].corners[0];
+        let at = [320.0 - 143.0 - 10.667 - 8.0, 240.0 + 196.0 + 3.0 - 8.0];
+        assert!(
+            (x - at[0]).abs() < 0.01 && (y - at[1]).abs() < 0.01,
+            "{x} {y}"
+        );
+        let word = &package.objects[drawn[2].object];
+        assert_eq!(strings.get(word.label_hash.unwrap()), Some("Filter"));
+    }
+
+    /// The World Map's two lines of words in every language offered: no
+    /// text on another, all inside the frame, the legend's row's words in
+    /// the language.
+    #[test]
+    fn the_world_maps_words_fit_every_language() {
+        let Some(package) = package("GLOBAL/GLOBALB.BUN", "UI_InGame_WorldMap.fng") else {
+            return;
+        };
+        let globala = bundle("GLOBAL/GLOBALA.BUN").unwrap();
+        for language in crate::language::OFFERED {
+            let file = std::fs::read(format!("../nfsu2/{}", language.file())).unwrap();
+            let mut fonts = fonts(&globala);
+            fonts.extend(language_fonts(&file));
+            let strings = crate::language::Strings::parse_wide(&file);
+            for row in [0x9DB5_4A80, 0xC6B7_EB02] {
+                let words = strings.get(row).expect("the row's words");
+                let view = WorldMapScreen {
+                    map_texture: 1,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    legend: Vec::new(),
+                    selected_row: None,
+                    rings: [0.0; 2],
+                    region: None,
+                    triggers: ["L".to_string(), "R".to_string()],
+                    buttons: [
+                        "X GPS or Teleport".to_string(),
+                        format!("SELECT {words}"),
+                        "CIRCLE Back".to_string(),
+                        "Sticks: cursor, zoom".to_string(),
+                        format!("SQUARE {}", strings.label("DEACTIVATE_GPS").unwrap()),
+                    ],
+                    keys: [0; 5],
+                    row_key: 0,
+                };
+                let changes = world_map_screen(&package, &view, 0.0);
+                let drawn = quads(&package, &changes, &fonts, &strings);
+                let rects = world_map_screen::TEXTS.map(|guid| {
+                    let object = package.objects.iter().position(|o| o.guid == guid);
+                    drawn
+                        .iter()
+                        .filter(|quad| Some(quad.object) == object)
+                        .flat_map(|quad| quad.corners)
+                        .fold(None, |rect: Option<[f32; 4]>, [x, y, ..]| {
+                            let [l, t, r, b] = rect.unwrap_or([x, y, x, y]);
+                            Some([l.min(x), t.min(y), r.max(x), b.max(y)])
+                        })
+                        .expect("drawn")
+                });
+                for (a, [l, t, r, b]) in rects.iter().enumerate() {
+                    assert!(
+                        *l > 22.0 && *r < 617.0 && *b < 457.0,
+                        "{language:?} {a} {rects:?}"
+                    );
+                    // The two lines' glyph cells overlap by less than their
+                    // padding.
+                    for [l2, t2, r2, b2] in &rects[a + 1..] {
+                        assert!(
+                            r < l2 || r2 < l || b - 3.0 <= *t2 || b2 - 3.0 <= *t,
+                            "{language:?} {a} {rects:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn bundle(name: &str) -> Option<Vec<u8>> {
@@ -6699,6 +8039,75 @@ mod tests {
         };
         assert_eq!(colour("PartPrice_1"), [48, 128, 207], "BGR");
         assert_eq!(colour("PartName_1"), [0, 0, 100], "BGR");
+    }
+
+    /// Where a list sells nothing no price is drawn, nor its words: the
+    /// parts', the paints', the packages' and the cart's "Total Cost".
+    #[test]
+    fn a_list_that_sells_nothing_draws_no_price() {
+        use crate::fe_touch::object_rect;
+        let Some((fonts, strings)) = rest_check::fonts_and_strings() else {
+            return;
+        };
+        for (name, priced) in [
+            (
+                "UI_GenericParts_Browser.fng",
+                &[browser::PART_PRICE, browser::TOTAL][..],
+            ),
+            ("UI_IcePartsOverlay.fng", &[browser::PART_PRICE]),
+            ("UI_NeonPartsOverlay.fng", &[browser::PART_PRICE]),
+            ("UI_DecalsOverlay.fng", &[browser::PART_PRICE]),
+            ("UI_ChoosePaintCategory.fng", &[browser::TOTAL]),
+            ("UI_ChooseVinylLayer.fng", &[browser::TOTAL]),
+            ("UI_DecalMain.fng", &[browser::TOTAL]),
+            ("UI_Paint.fng", &[browser::TOTAL, paint_screen::PRICE]),
+            (
+                "UI_ChoosePerformancePackage.fng",
+                &[
+                    package_screen::TOTAL,
+                    package_screen::TOTAL_LABEL,
+                    package_screen::DISCOUNT,
+                    package_screen::DISCOUNT_LABEL,
+                ],
+            ),
+        ] {
+            let Some(package) = package("FRONTEND/FrontB.lzc", name) else {
+                return;
+            };
+            let words = package
+                .objects
+                .iter()
+                .enumerate()
+                .filter(|(_, object)| priced.contains(&object.hash) || object.hash == 0x1C66_3AA6)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            assert!(words.len() >= priced.len(), "{name}");
+            let mut changes = Changes::default();
+            if name == "UI_Paint.fng" {
+                // Its price stands with the swatches, up once they are in.
+                let view = PaintScreen {
+                    swatches: vec![[1, 2, 3]; 60],
+                    focused: true,
+                    ..Default::default()
+                };
+                changes = paint_screen(&package, &view, 0.0);
+            }
+            // The browser's name line stands clear until its list opens.
+            changes.by_hash.entry(0x4A13_16E9).or_default().alpha = Some(255);
+            for &hash in priced {
+                changes.by_hash.entry(hash).or_default().text = Some(money(400));
+            }
+            let drawn = |changes: &Changes| {
+                let quads = quads(&package, changes, &fonts, &strings);
+                words
+                    .iter()
+                    .filter(|&&index| object_rect(&quads, index).is_some())
+                    .count()
+            };
+            assert_eq!(drawn(&changes), words.len(), "{name}");
+            hide_prices(&mut changes);
+            assert_eq!(drawn(&changes), 0, "{name}");
+        }
     }
 
     #[test]
@@ -6890,6 +8299,7 @@ mod tests {
             tints: [None; 3],
             shift: None,
             drift_angle: None,
+            clock: 0.0,
         };
         let changes = hud::changes(&gauges, &strings);
         let only = changes.only.clone().expect("the HUD picks its groups");
@@ -6949,6 +8359,7 @@ mod tests {
                         tints: [None; 3],
                         shift: None,
                         drift_angle: None,
+                        clock: 0.0,
                     },
                     &strings,
                 )
@@ -7836,6 +9247,17 @@ mod tests {
             (true, true, false),
         ] {
             let changes = paint_screen(&paint, &view(focused, dimmed), 0.0);
+            // A tap reaches the grid alone once it has the cursor, the
+            // types' icons alone before.
+            let rows = touch_layout::take(&paint);
+            assert!(
+                matches!(
+                    (focused, rows.as_slice()),
+                    (true, [touch_layout::Rows::Grid { .. }])
+                        | (false, [touch_layout::Rows::Icons { .. }])
+                ),
+                "focused {focused}: {rows:?}"
+            );
             let drawn = quads(&paint, &changes, &fonts, &strings);
             let swatch = paint.named("PAINT_SWATCH_1")[0];
             let quad = drawn.iter().find(|quad| quad.object == swatch);
@@ -8237,6 +9659,8 @@ mod tests {
                                 tint: [200, 200, 200],
                                 label: "Circuit".to_string(),
                                 sponsor: true,
+                                hidden: false,
+                                faded: false,
                             };
                             3
                         ],
@@ -8244,8 +9668,9 @@ mod tests {
                         rings: [10.0, 10.0],
                         region: Some("City Core".to_string()),
                         triggers: ["L".to_string(), "R".to_string()],
-                        buttons: ["GPS".to_string(), String::new(), "Back".to_string()],
-                        keys: [0; 3],
+                        buttons: ["GPS", "", "Back", "Sticks", ""].map(str::to_string),
+                        keys: [0; 5],
+                        row_key: 0,
                     },
                     0.0,
                 )
@@ -8557,6 +9982,7 @@ mod tests {
             tints: [None; 3],
             shift: Some((6_500.0, 1)),
             drift_angle: None,
+            clock: 0.0,
         };
         for (bundle_name, name, drift_angle) in [
             ("GLOBAL/InGameFreeRoam.bun", "HUD_SingleRace.fng", None),
@@ -8608,6 +10034,8 @@ mod tests {
                 heat: 0.5,
                 heat_height: 256.0,
                 message: Some((0x0598_B065, 300.0)),
+                redline_blink: None,
+                clock: 0.0,
             };
             let changes = hud::drag_changes(&gauges, &drag, &strings);
             failures.extend(rest_check::unexplained(
@@ -8644,6 +10072,7 @@ mod tests {
                 comment,
                 points: Some(321),
                 points_colour: None,
+                clock: 0.0,
             };
             let changes = hud::drift_score_changes(&score, &drift, &strings);
             failures.extend(rest_check::unexplained(
@@ -8655,6 +10084,161 @@ mod tests {
             ));
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The black piece behind the top of a drift's "Best:" box, which no
+    /// feature of the original's holds: in the package, not drawn with the
+    /// totals.
+    #[test]
+    fn a_drifts_best_box_is_its_backing_alone() {
+        let Some((fonts, strings)) = rest_check::fonts_and_strings() else {
+            return;
+        };
+        let Some(drift) = package("GLOBAL/InGameDrift.bun", "HUD_Drift.fng") else {
+            return;
+        };
+        let [(left, _), ..] = hud::drift_score_groups();
+        let changes = Changes {
+            only: Some(left.into_iter().collect()),
+            ..hud::drift_score_changes(&hud::DriftScore::default(), &drift, &strings)
+        };
+        let drawn = quads(&drift, &changes, &fonts, &strings);
+        let of = |hash: u32| {
+            let object = drift.objects.iter().position(|o| o.hash == hash).unwrap();
+            drawn.iter().filter(|quad| quad.object == object).count()
+        };
+        assert_eq!(of(0xBF26_517F), 0);
+        assert!(of(feng_hash("BestDriftBacking")) > 0);
+    }
+
+    /// A drift's countdown: the tachometer without the angle, whose sample
+    /// "90" stands in its group.
+    #[test]
+    fn a_drifts_countdown_hides_the_angle() {
+        let Some((_, strings)) = rest_check::fonts_and_strings() else {
+            return;
+        };
+        // The degree sign's font is the language file's.
+        let Ok(english) = std::fs::read("../nfsu2/LANGUAGES/English.bin") else {
+            return;
+        };
+        let fonts = language_fonts(&english);
+        let Some(drift) = package("GLOBAL/InGameDrift.bun", "HUD_Drift.fng") else {
+            return;
+        };
+        let gauges = hud::Gauges {
+            rpm: 3_000.0,
+            limiter: 7_000.0,
+            redline: 6_500.0,
+            speed: 0.0,
+            kmh: true,
+            gear: 2,
+            clutch_in: true,
+            turbo: Some(0.0),
+            nitrous: None,
+            hud_index: 0,
+            tints: [None; 3],
+            shift: None,
+            drift_angle: Some(0.0),
+            clock: 0.0,
+        };
+        let drawn = |changes: &Changes, name: &str| {
+            let object = drift.named(name)[0];
+            quads(&drift, changes, &fonts, &strings)
+                .iter()
+                .any(|quad| quad.object == object)
+        };
+        let feature = [
+            "ANGLE_INDICATOR_DATA",
+            "ANGLE_DEGREES",
+            "DRIFT_ANGLE_BACKING1",
+        ];
+        let racing = hud::changes(&gauges, &strings);
+        for name in feature {
+            assert!(drawn(&racing, name), "{name}");
+        }
+        assert!(!drawn(&racing, "DRIFT_ANGLE_BACKING3"));
+        let mut count = hud::changes(
+            &hud::Gauges {
+                drift_angle: None,
+                ..gauges
+            },
+            &strings,
+        );
+        hud::hide_drift_angle(&mut count);
+        for name in feature {
+            assert!(!drawn(&count, name), "{name}");
+        }
+        for name in ["3RDPERSONSPEED", "TACH_FILL", "DRIFT_ANGLE_BACKING2"] {
+            assert!(drawn(&count, name), "{name}");
+        }
+    }
+
+    /// `0x4F6C00`: the angle left of the turbo's dial on a car with one,
+    /// in the dial's place without, over the backing of each.
+    #[test]
+    fn a_drifts_angle_stands_by_the_turbo() {
+        let Some((_, strings)) = rest_check::fonts_and_strings() else {
+            return;
+        };
+        let Ok(english) = std::fs::read("../nfsu2/LANGUAGES/English.bin") else {
+            return;
+        };
+        let fonts = language_fonts(&english);
+        let Some(drift) = package("GLOBAL/InGameDrift.bun", "HUD_Drift.fng") else {
+            return;
+        };
+        let drift = &drift;
+        // The names of the drawn objects, and the left edge of each.
+        let lefts = |turbo: Option<f32>| {
+            let changes = hud::changes(
+                &hud::Gauges {
+                    rpm: 3_000.0,
+                    limiter: 7_000.0,
+                    redline: 6_500.0,
+                    speed: 20.0,
+                    kmh: true,
+                    gear: 2,
+                    clutch_in: false,
+                    turbo,
+                    nitrous: None,
+                    hud_index: 0,
+                    tints: [None; 3],
+                    shift: None,
+                    drift_angle: Some(30.0),
+                    clock: 0.0,
+                },
+                &strings,
+            );
+            let drawn = quads(drift, &changes, &fonts, &strings);
+            move |name: &str| {
+                let object = drift.named(name)[0];
+                drawn
+                    .iter()
+                    .filter(|quad| quad.object == object)
+                    .flat_map(|quad| quad.corners.iter().map(|corner| corner[0]))
+                    .reduce(f32::min)
+            }
+        };
+        let (with, without) = (lefts(Some(0.0)), lefts(None));
+        assert!(with("DRIFT_ANGLE_BACKING1").is_some());
+        assert!(with("DRIFT_ANGLE_BACKING2").is_some());
+        assert!(with("DRIFT_ANGLE_BACKING3").is_none());
+        assert!(without("DRIFT_ANGLE_BACKING1").is_none());
+        assert!(without("DRIFT_ANGLE_BACKING2").is_none());
+        assert!(without("DRIFT_ANGLE_BACKING3").is_some());
+        // 73 to the right on the package's canvas, the two alike.
+        for name in ["ANGLE_INDICATOR_DATA", "ANGLE_DEGREES"] {
+            let moved = without(name).unwrap() - with(name).unwrap();
+            assert!((moved - 73.0).abs() < 0.01, "{name} {moved}");
+        }
+        // Each number on its own backing.
+        for (at, backing) in [
+            (&with, "DRIFT_ANGLE_BACKING1"),
+            (&without, "DRIFT_ANGLE_BACKING3"),
+        ] {
+            assert!(at("ANGLE_INDICATOR_DATA").unwrap() > at(backing).unwrap());
+        }
     }
 
     /// `0x536F60`'s 1.6 (`0x799360`) on the 38-point font for Korean and
@@ -8771,10 +10355,77 @@ mod tests {
         }
         // Korean's, Chinese's and Japanese's two fonts each.
         assert!(without_table >= 6, "{without_table}");
+        // 0.4 s on its own. The room is for a machine running other builds
+        // beside the tests, which took it past 2 s (2026-12-26).
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < std::time::Duration::from_secs(10),
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// Farthest first, past 255 too, and the package's last first among
+    /// equals.
+    #[test]
+    fn a_frame_is_drawn_farthest_first() {
+        let mut items = [(300.0, 0), (420.0, 1), (20.5, 2), (800.0, 3), (20.5, 4)];
+        items.sort_by(|a, b| super::drawn_before(*a, *b));
+        assert_eq!(
+            items,
+            [(800.0, 3), (420.0, 1), (300.0, 0), (20.5, 4), (20.5, 2)]
+        );
+    }
+
+    /// The order on the packages: the filter page's dimmer, last in its
+    /// package at the greatest depth, is under its panel; the sponsor's
+    /// logo and third heading are over the plates they share a depth with;
+    /// the track page's block shelved at -500 is not drawn, and the paint's
+    /// name, its depths summing to just over 0, is.
+    #[test]
+    fn the_packages_are_drawn_by_depth() {
+        use super::rest_check::{fonts_and_strings, package};
+        let Some((fonts, strings)) = fonts_and_strings() else {
+            return;
+        };
+        let drawn = |name: &str, changes: &Changes| {
+            let package = package("FRONTEND/FrontB.lzc", name).expect(name);
+            let quads = quads(&package, changes, &fonts, &strings);
+            let hashes: Vec<u32> = quads
+                .iter()
+                .map(|quad| package.objects[quad.object].hash)
+                .collect();
+            (package, quads, hashes)
+        };
+        let (_, _, filters) = drawn("UI_OLFilters.fng", &Changes::default());
+        assert_eq!(filters[0], 0x0142_45E2, "the dimmer");
+        assert_eq!(filters.iter().filter(|&&h| h == 0x0142_45E2).count(), 1);
+
+        let (track, quads, _) = drawn("UI_QRTrackSelect.fng", &Changes::default());
+        let shelved = track
+            .objects
+            .iter()
+            .position(|object| object.guid == 0x000E_4EE6)
+            .expect("the shelved block");
+        assert!(quads.iter().all(|quad| quad.object != shelved));
+
+        let (sponsor, quads, hashes) = drawn("UI_RewardsSponsor.fng", &Changes::default());
+        let logo = hashes.iter().position(|&h| h == 0xDF42_2345).expect("logo");
+        let middle: [f32; 2] =
+            std::array::from_fn(|k| (quads[logo].corners[0][k] + quads[logo].corners[2][k]) * 0.5);
+        for quad in &quads[logo + 1..] {
+            let [a, _, b, _] = quad.corners;
+            let over = (0..2).all(|k| a[k].min(b[k]) < middle[k] && middle[k] < a[k].max(b[k]));
+            let hash = sponsor.objects[quad.object].hash;
+            assert!(!over || hash == 0xDF42_2345, "{hash:08X} over the logo");
+        }
+
+        let mut changes = Changes::default();
+        changes
+            .by_hash
+            .entry(paint_screen::GRID)
+            .or_default()
+            .script = Some((feng_hash("FADEIN"), paint_screen::GRID_FADE_IN_MS));
+        let (_, _, paint) = drawn("UI_Paint.fng", &changes);
+        assert!(paint.contains(&feng_hash("PAINT_TEXT")), "the paint's name");
     }
 }

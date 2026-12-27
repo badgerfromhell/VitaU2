@@ -337,8 +337,9 @@ impl Inputs {
         // cooked records, noted for the excerpt that stands in for it: the
         // two indices (`build` reads what the device's `build_past` does
         // and the primaries' chunks besides), Y0, the auxiliary banks, the
-        // records the texture animations read beside Y0 and the dyno's
-        // roller on the test tracks.
+        // records the texture animations read beside Y0, the dyno's roller on
+        // the test tracks and the ends of the records the scenery's wooshes
+        // are read from while driving.
         let (read, excerpt) = crate::vita_stream::note_reads(&stream, || {
             let residency_index =
                 VitaResidencyIndex::build_range(&directory, &stream, region.primary.clone())?;
@@ -352,6 +353,11 @@ impl Inputs {
             }
             if region.name == "L4RG" {
                 crate::dyno_rollers::read(&stream)?;
+            }
+            // The scenery's wooshes, each section's list as the car comes
+            // into it (`scenery_woosh::Loader`).
+            for row in crate::scenery_woosh::rows(&directory) {
+                crate::scenery_woosh::read(&stream, row)?;
             }
             Ok::<_, String>((residency_index, supplemental_index, y0, auxiliary))
         });
@@ -489,6 +495,129 @@ impl Inputs {
         }
         targets
     }
+
+    /// Runs `run` with what a record's cook takes, borrowed from here.
+    fn with_prepare<T>(&self, run: impl FnOnce(&region_cook::PrepareInputs<'_>) -> T) -> T {
+        let auxiliary = self.auxiliary.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let global = self.global.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        run(&region_cook::PrepareInputs {
+            directory: &self.directory,
+            residency_index: &self.residency_index,
+            supplemental_index: &self.supplemental_index,
+            stream_path: &self.stream,
+            y0_bytes: &self.y0,
+            auxiliary_tpk_bytes: &auxiliary,
+            global_tpk_bytes: &global,
+            routes: Some(&self.routes),
+            scenery: Some(&self.scenery),
+            animation: Some(&self.animation),
+            barriers: Some(&self.barriers),
+            visible: self.visible.as_ref(),
+        })
+    }
+
+    /// Cooks `targets` in memory, `jobs` at once, and gives back each
+    /// record's file as it would be written; nothing is. For the probes and
+    /// the sweeps that ask what a cook would hold before it is made.
+    pub fn cook_in_memory(&self, targets: &[usize], jobs: usize) -> Result<Memory, String> {
+        let next = AtomicUsize::new(0);
+        let cooked = self.with_prepare(|prepare| {
+            std::thread::scope(|scope| {
+                let workers = (0..jobs.max(1))
+                    .map(|_| {
+                        let next = &next;
+                        scope.spawn(move || {
+                            let mut out = Vec::new();
+                            while let Some(&record) =
+                                targets.get(next.fetch_add(1, Ordering::SeqCst))
+                            {
+                                let file = record_cook::cook_any(prepare, record, CookedBy::Pc)
+                                    .and_then(|cooked| {
+                                        record_cook::encode_record(&cooked, self.fingerprint)
+                                    })
+                                    .map_err(|error| format!("{record}: {error}"))?;
+                                out.push((record, file));
+                            }
+                            Ok::<_, String>(out)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().map_err(|_| "a cook panicked".to_string())?)
+                    .collect::<Result<Vec<_>, String>>()
+            })
+        })?;
+        Ok(Memory {
+            fingerprint: self.fingerprint,
+            files: cooked.into_iter().flatten().collect(),
+        })
+    }
+}
+
+/// A cook held in memory ([`Inputs::cook_in_memory`]).
+pub struct Memory {
+    /// What its files' names would carry.
+    pub fingerprint: u64,
+    /// Each record's file.
+    pub files: BTreeMap<usize, Vec<u8>>,
+}
+
+/// A region's cooked records for a probe or a sweep: a folder's, or this
+/// tree's own cooked in memory, so a change to the cook is measured before
+/// any cook is made of it.
+pub enum CookedFiles {
+    Folder { directory: String, fingerprint: u64 },
+    Memory(Memory),
+}
+
+impl CookedFiles {
+    /// A probe's `<cooked-dir>` argument that cooks in memory instead.
+    pub const MEMORY: &'static str = "memory";
+
+    /// `directory`'s files under `fingerprint` (hexadecimal), or with
+    /// [`Self::MEMORY`] the region whose `bundle` is given, in the game's
+    /// tree that bundle stands in; `fingerprint` is then not read.
+    pub fn open(directory: &str, fingerprint: &str, bundle: &str) -> Result<Self, String> {
+        if directory != Self::MEMORY {
+            return Ok(Self::Folder {
+                directory: directory.to_string(),
+                fingerprint: u64::from_str_radix(fingerprint, 16)
+                    .map_err(|error| format!("{fingerprint}: {error}"))?,
+            });
+        }
+        let region = Region::for_bundle(bundle).ok_or_else(|| format!("{bundle}: no region"))?;
+        let whole = fs::canonicalize(bundle).map_err(|error| format!("{bundle}: {error}"))?;
+        let game = whole
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| format!("{bundle}: not in a game's TRACKS"))?;
+        let jobs = std::thread::available_parallelism().map_or(4, |jobs| jobs.get());
+        cook_region_in_memory(game, region, jobs).map(Self::Memory)
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        match self {
+            Self::Folder { fingerprint, .. } => *fingerprint,
+            Self::Memory(memory) => memory.fingerprint,
+        }
+    }
+
+    /// `record`'s file, if it was cooked.
+    pub fn record(&self, record: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Self::Folder {
+                directory,
+                fingerprint,
+            } => fs::read(record_cook::record_path(directory, record, *fingerprint))
+                .ok()
+                .map(std::borrow::Cow::Owned),
+            Self::Memory(memory) => memory
+                .files
+                .get(&record)
+                .map(|file| std::borrow::Cow::Borrowed(file.as_slice())),
+        }
+    }
 }
 
 /// The file a record is cooked under, without its folder:
@@ -500,7 +629,7 @@ pub fn file_name(record: usize, fingerprint: u64) -> String {
 
 /// What a texture takes once uploaded: the block formats as they are, a
 /// paletted one as its indices and its palette, mipmaps not counted.
-fn uploaded_bytes(format: world_tpk::WorldTexFormat, width: u16, height: u16) -> usize {
+pub fn uploaded_bytes(format: world_tpk::WorldTexFormat, width: u16, height: u16) -> usize {
     let texels = usize::from(width) * usize::from(height);
     match format {
         world_tpk::WorldTexFormat::Dxt1 => texels / 2,
@@ -524,58 +653,40 @@ pub fn cook_records(
     cancel: &AtomicBool,
     each: &mut dyn FnMut(usize, &Result<RecordReport, String>),
 ) -> (Vec<RecordReport>, Vec<String>, bool) {
-    let auxiliary = inputs
-        .auxiliary
-        .iter()
-        .map(Vec::as_slice)
-        .collect::<Vec<_>>();
-    let global = inputs.global.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let prepare = region_cook::PrepareInputs {
-        directory: &inputs.directory,
-        residency_index: &inputs.residency_index,
-        supplemental_index: &inputs.supplemental_index,
-        stream_path: &inputs.stream,
-        y0_bytes: &inputs.y0,
-        auxiliary_tpk_bytes: &auxiliary,
-        global_tpk_bytes: &global,
-        routes: Some(&inputs.routes),
-        scenery: Some(&inputs.scenery),
-        animation: Some(&inputs.animation),
-        barriers: Some(&inputs.barriers),
-        visible: inputs.visible.as_ref(),
-    };
     let next = AtomicUsize::new(0);
     let mut reports = Vec::new();
     let mut failures = Vec::new();
     let mut finished = 0usize;
-    std::thread::scope(|scope| {
-        let (sender, receiver) = mpsc::channel::<(usize, Result<RecordReport, String>)>();
-        for _ in 0..options.jobs.max(1) {
-            let sender = sender.clone();
-            let (prepare, next) = (&prepare, &next);
-            scope.spawn(move || loop {
-                if cancel.load(Ordering::SeqCst) {
-                    break;
-                }
-                let index = next.fetch_add(1, Ordering::SeqCst);
-                let Some(&record) = targets.get(index) else {
-                    break;
-                };
-                let result = cook_one(prepare, record, inputs.fingerprint, options, out);
-                if sender.send((index, result)).is_err() {
-                    break;
-                }
-            });
-        }
-        drop(sender);
-        for (index, result) in receiver {
-            finished += 1;
-            each(index, &result);
-            match result {
-                Ok(report) => reports.push(report),
-                Err(error) => failures.push(format!("{}: {error}", targets[index])),
+    inputs.with_prepare(|prepare| {
+        std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel::<(usize, Result<RecordReport, String>)>();
+            for _ in 0..options.jobs.max(1) {
+                let sender = sender.clone();
+                let (prepare, next) = (prepare, &next);
+                scope.spawn(move || loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(&record) = targets.get(index) else {
+                        break;
+                    };
+                    let result = cook_one(prepare, record, inputs.fingerprint, options, out);
+                    if sender.send((index, result)).is_err() {
+                        break;
+                    }
+                });
             }
-        }
+            drop(sender);
+            for (index, result) in receiver {
+                finished += 1;
+                each(index, &result);
+                match result {
+                    Ok(report) => reports.push(report),
+                    Err(error) => failures.push(format!("{}: {error}", targets[index])),
+                }
+            }
+        });
     });
     reports.sort_by_key(|report: &RecordReport| report.record);
     (reports, failures, finished < targets.len())
@@ -844,6 +955,20 @@ pub fn cook_region_with(
     })
 }
 
+/// A whole region cooked in memory, held records too
+/// ([`Inputs::cook_in_memory`]); nothing is written.
+pub fn cook_region_in_memory(game: &Path, region: Region, jobs: usize) -> Result<Memory, String> {
+    let inputs = Inputs::load(
+        region.track(),
+        &game.join(region.bundle()),
+        &game.join(region.stream()),
+        game,
+        &mut |_| {},
+    )?;
+    let targets = inputs.targets(None, &[], &mut |_| {});
+    inputs.cook_in_memory(&targets, jobs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,6 +1003,70 @@ mod tests {
         std::path::PathBuf::from(
             std::env::var("NFSU2_DATA").unwrap_or_else(|_| "../nfsu2".to_string()),
         )
+    }
+
+    /// What a start with every record cooked holds of the auxiliary banks
+    /// (`region_cook::AuxiliaryBanks`), in every region: the fingerprint is
+    /// the whole banks', the banks left out hold no texture pack, those kept
+    /// are the whole ones in their order, and the records whose files it
+    /// asks for are the cook's.
+    #[test]
+    fn a_cooked_start_needs_the_texture_banks_alone() {
+        let game = game();
+        for region in REGIONS {
+            let stream = game.join(region.stream());
+            if !stream.exists() {
+                continue;
+            }
+            let inputs = Inputs::load(
+                region.track(),
+                &game.join(region.bundle()),
+                &stream,
+                &game,
+                &mut |_| {},
+            )
+            .expect("the region's inputs");
+            let banks = region_cook::AuxiliaryBanks::read(&inputs.directory, &inputs.stream)
+                .expect("the banks");
+            let global = inputs.global.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            assert_eq!(
+                region_cook::cooked_fingerprint_marked(
+                    &inputs.directory,
+                    &inputs.y0,
+                    &banks.marks(),
+                    &global
+                ),
+                inputs.fingerprint,
+                "{region:?}"
+            );
+            let packs = inputs
+                .auxiliary
+                .iter()
+                .filter(|bank| world_tpk::parse_world_tpk(bank).is_ok())
+                .collect::<Vec<_>>();
+            let kept = banks.textures();
+            let kept_packs = kept
+                .iter()
+                .filter(|bank| world_tpk::parse_world_tpk(bank).is_ok())
+                .collect::<Vec<_>>();
+            assert_eq!(kept_packs, packs, "{region:?}");
+            let mut targets = inputs.targets(None, &[], &mut |_| {});
+            let mut loaded = region_cook::records_loaded(
+                inputs.region.primary.clone(),
+                &inputs.residency_index,
+                &inputs.supplemental_index,
+                inputs.visible.as_ref(),
+            );
+            targets.sort();
+            loaded.sort();
+            assert_eq!(loaded, targets, "{region:?}");
+            println!(
+                "{region:?}: {} KiB of banks, {} KiB of them held, {} records",
+                inputs.auxiliary.iter().map(Vec::len).sum::<usize>() / 1024,
+                kept.iter().map(Vec::len).sum::<usize>() / 1024,
+                loaded.len()
+            );
+        }
     }
 
     /// Region G through [`cook_region`], when the data is there: a progress
@@ -918,6 +1107,9 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
+        // The stream's excerpt beside the records (`vita_stream`).
+        let excerpt = names.iter().position(|name| name == "STREAML4RG.vsx");
+        names.remove(excerpt.expect("the excerpt"));
         let mut wanted: Vec<String> = report
             .records
             .iter()

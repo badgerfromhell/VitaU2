@@ -396,12 +396,13 @@ mod tests {
         assert_eq!(draw_for(&cutout, true, true, Programs::default()), None);
     }
 
-    /// A cutout batch's draw reads each of its vertices' own light, not its
-    /// band's: the cook still bands the cutouts (up to six by luma), and a
-    /// band's faces differ inside it while its one colour is their mean.
+    /// A cutout batch's draw reads each of its vertices' own light, not the
+    /// batch's: a cell's cutouts are one batch however their light differs
+    /// (the cook banded them, up to six by luma, until schema 23), and its
+    /// one colour is their mean.
     #[test]
-    fn a_cutout_batch_is_lit_per_vertex_not_by_its_band() {
-        // One cell's worth of cutout faces, enough to be banded, lit from
+    fn a_cutout_batch_is_lit_per_vertex_not_by_its_mean() {
+        // One cell's worth of cutout faces, enough to fill bands, lit from
         // dark to bright along x.
         let triangles = (0..400)
             .map(|i| {
@@ -424,7 +425,7 @@ mod tests {
             .iter()
             .filter(|b| b.alpha_mode == WorldAlphaMode::Cutout as u8)
             .collect();
-        assert!(cutouts.len() > 1, "the cook bands the cutouts");
+        assert_eq!(cutouts.len(), 1, "one batch a cell and texture");
         for batch in cutouts {
             assert_eq!(draw_for(batch, false, true, ALL), Some(LitProgram::Cutout));
             let lights = batch_lights(&prepared.vertex_lights, batch).unwrap();
@@ -438,18 +439,18 @@ mod tests {
                 .iter()
                 .map(|light| light & 0x00FF_FFFF)
                 .collect::<std::collections::BTreeSet<_>>();
-            assert!(distinct.len() > 1, "a band's vertices differ");
-            // What a vertex draws is its own light doubled, not the band's.
-            let band = unpack(batch.baked_light);
+            assert!(distinct.len() > 1, "its vertices differ");
+            // What a vertex draws is its own light doubled, not the mean.
+            let mean = unpack(batch.baked_light);
             let t = [0.5, 0.5, 0.5, 1.0];
             let by_vertex = lights
                 .iter()
                 .map(|&light| shade(LitProgram::Cutout, t, unpack(light), [1.0; 4]).unwrap())
                 .collect::<Vec<_>>();
-            let by_band = shade(LitProgram::Cutout, t, band, [1.0; 4]).unwrap();
+            let by_mean = shade(LitProgram::Cutout, t, mean, [1.0; 4]).unwrap();
             assert!(by_vertex
                 .iter()
-                .any(|pixel| (pixel[0] - by_band[0]).abs() > 0.01));
+                .any(|pixel| (pixel[0] - by_mean[0]).abs() > 0.01));
             for (pixel, &light) in by_vertex.iter().zip(lights) {
                 assert!((pixel[0] - unpack(light)[0]).abs() < 1e-6);
             }
@@ -576,6 +577,38 @@ mod tests {
             ),
             Some(LitProgram::Translucent)
         );
+    }
+
+    /// What the cooked faces take from the race pack, `InGameCommon.bun`,
+    /// blends as its byte says: the start line's paint and the barriers'
+    /// second panel were tested at 95/255 and wrote depth, not in the table.
+    #[test]
+    fn the_race_pack_s_world_textures_follow_their_byte() {
+        let Ok(pack) = std::fs::read("../nfsu2/GLOBAL/InGameCommon.bun") else {
+            return;
+        };
+        for (hash, name) in [
+            (0x0DE3_9984, "SFX_SMOKE_B_CS"),
+            (0x944F_4C9C, "OBJ_TRACKBARRIERB_B_BC"),
+            (0x96D3_5495, "STARTLINE"),
+        ] {
+            let entry = region_cook::tpk_containers(&pack)
+                .into_iter()
+                .filter_map(|tpk| crate::world_tpk::parse_world_tpk(tpk).ok())
+                .find_map(|tpk| tpk.entry(hash).cloned())
+                .expect(name);
+            assert_eq!((entry.name.as_str(), entry.blend), (name, 1));
+            assert_eq!(
+                draw_for(
+                    &batch(WorldAlphaMode::Cutout),
+                    world_semantics::translucent_texture(hash),
+                    true,
+                    ALL
+                ),
+                Some(LitProgram::Translucent),
+                "{name}"
+            );
+        }
     }
 
     /// An added glow (blend 2) reads its vertices' own colour, as

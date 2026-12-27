@@ -54,8 +54,9 @@ pub struct Post {
     pub hash: u32,
     pub name: String,
     pub place: u32,
-    /// The cash it pays (`0x532E50`): 0 once won before or a round short of
-    /// its tournament's end.
+    /// The cash it pays (`0x532E50`): 0 once won before, from the crib's
+    /// World Map (`career_race::pays`) or a round short of its tournament's
+    /// end.
     pub reward: i64,
     /// A first win: marked won, its messages, the career's arrays and
     /// stage (`0x541420`'s steps after the cash).

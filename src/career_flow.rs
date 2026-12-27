@@ -28,7 +28,7 @@
 
 use crate::career::{Catalogue, Entry, State};
 use crate::career_post::Post;
-use crate::career_progress::Career;
+use crate::career_progress::{Career, BLOCKS, DDAY};
 use crate::savegame::SaveGame;
 
 /// What the list's state is built from (`main.rs`'s `build_career_view`).
@@ -174,8 +174,8 @@ pub struct Posted {
 }
 
 /// The post (`0x54C940` -> `0x541420`), in its order: the cash and the
-/// reputation into the race's authored stage (`0x532E50`, `0x513430`), the
-/// race marked won, the career's arrays and the stage's gate with it
+/// reputation into the race's authored stage (`0x532E50`, `0x513430`; a
+/// first win with none called is kept as uncounted), the race marked won, the career's arrays and the stage's gate with it
 /// (`0x513390`, `0x532C60`). The career's new state is kept in `progress`
 /// and `save` (its stage, `career_stage`, and the bank) and returned for
 /// the messages that follow.
@@ -187,7 +187,7 @@ pub fn post(
     bank: &mut u32,
 ) -> Posted {
     *bank = bank.saturating_add(post.reward as u32);
-    if let Some((stage, amount)) = post.reputation {
+    if let Some((stage, amount)) = post.reputation.filter(|&(_, amount)| amount != 0.0) {
         if save.reputation.len() <= stage {
             save.reputation.resize(stage + 1, 0.0);
         }
@@ -205,9 +205,23 @@ pub fn post(
         save.won.push(post.hash);
         save.registered.retain(|&hash| hash != post.hash);
         if let Some(catalogue) = catalogue {
+            // A first win with no reputation called (the crib's World Map's,
+            // `+0xD27`) leaves `+0xE4` as it was.
+            let uncounted = catalogue
+                .event_by_hash(post.hash)
+                .filter(|_| post.reputation.is_none() && !DDAY.contains(&post.hash))
+                .and_then(|event| usize::try_from(event.stage).ok())
+                .filter(|&stage| stage < BLOCKS);
+            if let Some(stage) = uncounted {
+                if save.reputation_uncounted.len() <= stage {
+                    save.reputation_uncounted.resize(stage + 1, 0);
+                }
+                save.reputation_uncounted[stage] += 1;
+            }
             let career = Career::replay(catalogue, &save.won)
                 .0
                 .with_reputation(&save.reputation)
+                .with_uncounted(&save.reputation_uncounted)
                 .with_registered(catalogue, &save.registered);
             save.career_stage = Some(career.stage);
             *progress = Some(career.clone());
@@ -256,6 +270,7 @@ pub fn dday_done(
     let career = Career::replay(catalogue, &save.won)
         .0
         .with_reputation(&save.reputation)
+        .with_uncounted(&save.reputation_uncounted)
         .with_registered(catalogue, &save.registered);
     if career.stage != current {
         if let Some(messages) = messages.as_mut() {
@@ -663,6 +678,47 @@ mod tests {
         save.won.push(9);
         assert!(!register_win(&mut save, None, None, 9));
         assert_eq!(save.registered, vec![7]);
+    }
+
+    /// A race won for the first time from the crib's World Map (`+0xD27`):
+    /// `0x541420` calls no `0x513430` for it, so neither `+0xE0` nor
+    /// `+0xE4` moves and the stage's average stays; a win paid counts at
+    /// any reputation, 0 too.
+    #[test]
+    fn a_first_win_from_the_cribs_map_counts_no_reputation_race() {
+        let Some(cat) = catalogue() else {
+            return;
+        };
+        let races: Vec<u32> = cat
+            .events
+            .iter()
+            .filter(|e| e.stage == 1 && e.suv != 1)
+            .map(|e| e.hash)
+            .take(3)
+            .collect();
+        let mut save = SaveGame::default();
+        let mut progress = Some(Career::default());
+        let mut bank = 0;
+        for (&hash, reputation) in races.iter().zip([Some((1, 200.0)), Some((1, 0.0)), None]) {
+            let post_it = Post {
+                reputation,
+                ..post_of(hash, 0, true)
+            };
+            post(&mut save, &mut progress, Some(&cat), &post_it, &mut bank);
+        }
+        let block = |career: &Option<Career>| {
+            let block = career.as_ref().unwrap().blocks[1];
+            (block.progress().wins, block.total, block.races)
+        };
+        assert_eq!(block(&progress), (3, 200.0, 2));
+        // The same after the save.
+        let (back, refused) = crate::savegame::parse(&crate::savegame::write(&save));
+        assert_eq!(refused, 0);
+        let career = Career::replay(&cat, &back.won)
+            .0
+            .with_reputation(&back.reputation)
+            .with_uncounted(&back.reputation_uncounted);
+        assert_eq!(block(&Some(career)), (3, 200.0, 2));
     }
 
     /// The post pays, adds the reputation to its stage, marks the race won

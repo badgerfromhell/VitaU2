@@ -8,6 +8,9 @@
 #include <psp2/kernel/threadmgr.h>
 #include <vita2d.h>
 
+/* vita_heap_lock.c */
+int nfsu2_own_priority(void);
+
 /* Item 8: where a texture upload's time goes, in microseconds, accumulated
  * across every texture this file makes until nfsu2_take_upload_timing reads
  * and clears it. [0] the GPU allocation, [1] the swizzle into GPU memory,
@@ -48,7 +51,7 @@ static void count_upload(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3)
  * memory entering a shop, its free part in 8,688 pieces. The memory outside
  * it never fell below 80 MiB free in runs 0215 to 0228 (`user_kib`), so
  * 64 MiB or more stays outside, and the merge's two buffers (16.3 MB each
- * since then, `MERGE_CAPACITY`) take 5.4 MB of the 16.
+ * since then, and gone with the merge on 2026-12-26) take 5.4 MB of the 16.
  *
  * Raised by 16 MiB on 2026-11-11: v77.2's races held the heap at its end
  * (arena 212,252 KiB) with 34 to 37 MiB free in up to 2,312 pieces, and 113
@@ -59,8 +62,14 @@ static void count_upload(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3)
  * line now carries the lowest between lines. The vertex heap (40 MiB), the
  * parameter buffer (32 MiB) and the GPU's targets are reserved at boot, the
  * movies' decoder is in phycont or CDRAM, so what stays outside, 56 MiB or
- * more, is for the kernel's fallbacks and the system. */
-unsigned int _newlib_heap_size_user = 224u * 1024u * 1024u;
+ * more, is for the kernel's fallbacks and the system.
+ *
+ * Raised by 16 MiB on 2026-12-26: v92 ran out of it twice (runs 0438 and
+ * 0449, the arena at 226,932 of its 229,376 KiB), 223 MiB of it taken in run
+ * 0436 while the city and a racer loaded together. The memory outside never
+ * fell below 43 MiB free in v91's and v92's runs 0400 to 0449 (`user_kib`
+ * 44,032), so 27 MiB or more stays there. */
+unsigned int _newlib_heap_size_user = 240u * 1024u * 1024u;
 
 /* The main thread's stack, which `vita-elf-create` reads into the process
  * parameters by this name (build.rs keeps it through --gc-sections). The
@@ -1538,9 +1547,12 @@ void nfsu2_set_pool_add(int enable)
  * DESTALPHA/INVDESTALPHA (a pack byte of 5) or DESTALPHA/ONE (6, the pool's
  * add). vita2d's texture-tint program under each; made once after
  * vita2d_init. nfsu2_set_fe_blend picks one for the textured draws: 7 the
- * mask, 5, 6, 2 added (the added-alpha program), 9 the rain's tint, 0
- * vita2d's own. */
+ * mask, 5, 6, 2 added (the added-alpha program), 9 the rain's tint, 8 the
+ * rearview mirror's mask, 0 vita2d's own. */
 static SceGxmFragmentProgram *fe_mask_program = NULL;
+/* The mirror's mask (item 108, 0x5CAFAA): the texture's alpha in place of the
+ * target's, its colour kept. Mode 8. */
+static SceGxmFragmentProgram *fe_shape_program = NULL;
 static SceGxmFragmentProgram *fe_dest_over_program = NULL;
 /* The rain's tint (N7, 0x5C7140): DESTCOLOR/SRCCOLOR, `2 src dst`, drawn over
  * the frame's colour with its alpha kept (the original's colour write flag 15
@@ -1568,6 +1580,15 @@ int nfsu2_create_fe_programs(void)
         .alphaSrc = SCE_GXM_BLEND_FACTOR_ZERO,
         .alphaDst = SCE_GXM_BLEND_FACTOR_ONE,
     };
+    static const SceGxmBlendInfo shape = {
+        .colorMask = SCE_GXM_COLOR_MASK_A,
+        .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .colorSrc = SCE_GXM_BLEND_FACTOR_ZERO,
+        .colorDst = SCE_GXM_BLEND_FACTOR_ONE,
+        .alphaSrc = SCE_GXM_BLEND_FACTOR_ONE,
+        .alphaDst = SCE_GXM_BLEND_FACTOR_ZERO,
+    };
     static const SceGxmBlendInfo tint = {
         .colorMask = SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B,
         .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
@@ -1592,8 +1613,10 @@ int nfsu2_create_fe_programs(void)
     if (result < 0) {
         return result;
     }
-    /* A refusal here leaves only the tint undrawn (a NULL program draws
-     * with vita2d's own blend, so main.rs checks it first). */
+    /* A refusal of the shape or the tint leaves only it undrawn (a NULL
+     * program draws with vita2d's own blend, so main.rs checks it first). */
+    make_fragment_program(&texture_tint_f_gxp_start, &texture_v_gxp_start, &shape,
+        &fe_shape_program);
     return make_fragment_program(&texture_tint_f_gxp_start, &texture_v_gxp_start, &tint,
         &fe_tint_program);
 }
@@ -1601,6 +1624,11 @@ int nfsu2_create_fe_programs(void)
 int nfsu2_fe_tint_ready(void)
 {
     return fe_tint_program != NULL;
+}
+
+int nfsu2_fe_shape_ready(void)
+{
+    return fe_shape_program != NULL;
 }
 
 void nfsu2_set_fe_blend(int mode)
@@ -1619,6 +1647,8 @@ static const SceGxmFragmentProgram *fe_program(void)
         return pool_add_program;
     case 2:
         return added_alpha_program;
+    case 8:
+        return fe_shape_program;
     case 9:
         return fe_tint_program;
     default:
@@ -2255,6 +2285,292 @@ int nfsu2_reset_depth(unsigned int *failed_call)
         SCE_GXM_INDEX_FORMAT_U16,
         vita2d_get_linear_indices(),
         6);
+    if (result < 0) {
+        return refuse(failed_call, NFSU2_DRAW_SUBMIT, result);
+    }
+    return 0;
+}
+
+/* The coronas of the light trails (item 215, src/light_trails.rs). Staged
+ * once a frame from the world's scene: every corona's code written into the
+ * frame's alpha where it is in view (nfsu2_trails_mask), and then, inside
+ * the target's scene (vita_bloom.c), the coronas themselves
+ * (nfsu2_trails_draw), one draw a texture. `positions` has four corners a
+ * corona and `lights` their colour and code; `indices` twelve a corona, the
+ * nearest first and then the textures' order. All of it stays in the
+ * frame's pool until the GPU is done with it, as every draw's vertices do.
+ * The two programs are made the first time the row is on. */
+static SceGxmVertexProgram *trail_vertex_program = NULL;
+static SceGxmFragmentProgram *trail_fragment_program = NULL;
+static const SceGxmProgramParameter *trail_wvp_param = NULL;
+static const SceGxmProgramParameter *trail_scale_param = NULL;
+
+#define TRAIL_TEXTURES 3
+static struct {
+    const vita2d_texture_vertex *positions;
+    const uint32_t *lights;
+    const uint16_t *indices;
+    const vita2d_texture *textures[TRAIL_TEXTURES];
+    unsigned int counts[TRAIL_TEXTURES];
+    float matrix[16];
+    float scale[4];
+    int staged;
+} trails;
+
+static int make_lit_vertex_program(
+    const SceGxmProgram *vertex,
+    SceGxmShaderPatcherId vertex_id,
+    SceGxmVertexProgram **out);
+
+int nfsu2_trails_ready(void)
+{
+    return trail_vertex_program && trail_fragment_program;
+}
+
+int nfsu2_trails_create(const void *vertex_gxp, const void *fragment_gxp)
+{
+    static const SceGxmBlendInfo add = {
+        .colorMask = SCE_GXM_COLOR_MASK_ALL,
+        .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .colorSrc = SCE_GXM_BLEND_FACTOR_ONE,
+        .colorDst = SCE_GXM_BLEND_FACTOR_ONE,
+        .alphaSrc = SCE_GXM_BLEND_FACTOR_ZERO,
+        .alphaDst = SCE_GXM_BLEND_FACTOR_ONE,
+    };
+    const SceGxmProgram *vertex = (const SceGxmProgram *)vertex_gxp;
+    const SceGxmProgram *fragment = (const SceGxmProgram *)fragment_gxp;
+    SceGxmShaderPatcher *patcher = vita2d_get_shader_patcher();
+    SceGxmShaderPatcherId vertex_id;
+    SceGxmShaderPatcherId fragment_id;
+    int result;
+
+    if (nfsu2_trails_ready()) {
+        return 0;
+    }
+    /* The codes' draw is the pool's (color_v with a light stream, the
+     * alpha alone written). */
+    if (!patcher || !vertex || !fragment || !light_vertex_program || !pool_alpha_program) {
+        return -1;
+    }
+    result = sceGxmProgramCheck(vertex);
+    if (result < 0) {
+        return result;
+    }
+    result = sceGxmProgramCheck(fragment);
+    if (result < 0) {
+        return result;
+    }
+    trail_wvp_param = sceGxmProgramFindParameterByName(vertex, "wvp");
+    trail_scale_param = sceGxmProgramFindParameterByName(fragment, "uScale");
+    if (!trail_wvp_param || !trail_scale_param) {
+        return -2;
+    }
+    result = sceGxmShaderPatcherRegisterProgram(patcher, vertex, &vertex_id);
+    if (result < 0) {
+        return result;
+    }
+    result = sceGxmShaderPatcherRegisterProgram(patcher, fragment, &fragment_id);
+    if (result < 0) {
+        return result;
+    }
+    result = make_lit_vertex_program(vertex, vertex_id, &trail_vertex_program);
+    if (result < 0) {
+        return result;
+    }
+    /* The target has no multisampling. */
+    result = sceGxmShaderPatcherCreateFragmentProgram(
+        patcher,
+        fragment_id,
+        SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+        SCE_GXM_MULTISAMPLE_NONE,
+        &add,
+        vertex,
+        &trail_fragment_program);
+    if (result < 0) {
+        trail_fragment_program = NULL;
+    }
+    return result;
+}
+
+/* The codes of `quads` coronas into the frame's alpha, which the caller has
+ * at 0, under the world's matrix with the depth test at less or equal and
+ * the writes off; and the coronas staged for the target: `textures` and
+ * `counts` the three textures' and how many coronas each has, `scale` the
+ * colour's. */
+int nfsu2_trails_mask(
+    const vita2d_texture_vertex *positions,
+    const uint32_t *lights,
+    const uint16_t *indices,
+    size_t quads,
+    const vita2d_texture *const *textures,
+    const unsigned int *counts,
+    const float *scale,
+    unsigned int *failed_call)
+{
+    void *vertex_uniforms = NULL;
+    int result;
+
+    if (failed_call) {
+        *failed_call = NFSU2_DRAW_DRAWN;
+    }
+    trails.staged = 0;
+    if (!nfsu2_trails_ready() || !positions || !lights || !indices) {
+        return refuse(failed_call, NFSU2_DRAW_SUBMIT, NFSU2_DRAW_EMPTY_RESERVATION);
+    }
+    set_vertex_program(light_vertex_program);
+    set_fragment_program(pool_alpha_program);
+    result = sceGxmReserveVertexDefaultUniformBuffer(_vita2d_context, &vertex_uniforms);
+    if (result < 0 || !vertex_uniforms) {
+        return refuse(failed_call, NFSU2_DRAW_VERTEX_UNIFORMS, result);
+    }
+    sceGxmSetUniformDataF(vertex_uniforms, _vita2d_colorWvpParam, 0, 16, _vita2d_ortho_matrix);
+    set_fill();
+    sceGxmSetVertexStream(_vita2d_context, 0, positions);
+    sceGxmSetVertexStream(_vita2d_context, 1, lights);
+    result = sceGxmDraw(
+        _vita2d_context,
+        SCE_GXM_PRIMITIVE_TRIANGLES,
+        SCE_GXM_INDEX_FORMAT_U16,
+        indices,
+        quads * 6);
+    if (result < 0) {
+        return refuse(failed_call, NFSU2_DRAW_SUBMIT, result);
+    }
+    trails.positions = positions;
+    trails.lights = lights;
+    trails.indices = indices + quads * 6;
+    for (unsigned int index = 0; index < TRAIL_TEXTURES; ++index) {
+        trails.textures[index] = textures[index];
+        trails.counts[index] = counts[index];
+    }
+    memcpy(trails.matrix, _vita2d_ortho_matrix, sizeof(trails.matrix));
+    memcpy(trails.scale, scale, sizeof(trails.scale));
+    trails.staged = 1;
+    return 0;
+}
+
+int nfsu2_trails_staged(void)
+{
+    return trails.staged;
+}
+
+/* After the target's scene, begun or refused: nothing is staged into the
+ * next frame, whose pool the pointers would be stale in. */
+void nfsu2_trails_drop(void)
+{
+    trails.staged = 0;
+}
+
+/* The staged coronas into the target's scene, `frame` the display surface
+ * their codes are in. Outside the lean path: the scene's own state. 0, or
+ * the first refusal; staged for this once. */
+int nfsu2_trails_draw(const SceGxmTexture *frame)
+{
+    const uint16_t *indices = trails.indices;
+    int first = 0;
+
+    if (!trails.staged) {
+        return 0;
+    }
+    trails.staged = 0;
+    for (unsigned int index = 0; index < TRAIL_TEXTURES; ++index) {
+        const unsigned int count = trails.counts[index] * 6u;
+        void *vertex_uniforms = NULL;
+        void *fragment_uniforms = NULL;
+        int result;
+
+        if (!count || !trails.textures[index]) {
+            indices += count;
+            continue;
+        }
+        sceGxmSetVertexProgram(_vita2d_context, trail_vertex_program);
+        sceGxmSetFragmentProgram(_vita2d_context, trail_fragment_program);
+        result = sceGxmReserveVertexDefaultUniformBuffer(_vita2d_context, &vertex_uniforms);
+        if (result < 0 || !vertex_uniforms) {
+            return first ? first : (result < 0 ? result : -1);
+        }
+        sceGxmSetUniformDataF(vertex_uniforms, trail_wvp_param, 0, 16, trails.matrix);
+        result = sceGxmReserveFragmentDefaultUniformBuffer(_vita2d_context, &fragment_uniforms);
+        if (result < 0 || !fragment_uniforms) {
+            return first ? first : (result < 0 ? result : -1);
+        }
+        sceGxmSetUniformDataF(fragment_uniforms, trail_scale_param, 0, 4, trails.scale);
+        sceGxmSetFragmentTexture(_vita2d_context, 0, &trails.textures[index]->gxm_tex);
+        sceGxmSetFragmentTexture(_vita2d_context, 1, frame);
+        sceGxmSetVertexStream(_vita2d_context, 0, trails.positions);
+        sceGxmSetVertexStream(_vita2d_context, 1, trails.lights);
+        result = sceGxmDraw(
+            _vita2d_context,
+            SCE_GXM_PRIMITIVE_TRIANGLES,
+            SCE_GXM_INDEX_FORMAT_U16,
+            indices,
+            count);
+        if (result < 0 && !first) {
+            first = result;
+        }
+        indices += count;
+    }
+    return first;
+}
+
+/* The city's glow in the sky (item 215, src/horizon_fog.rs): `count`
+ * vertices in the clip space, their colour added by their alpha over the
+ * frame's colour alone (IDI_HORIZON_FOG_FX: vertex colour, no texture,
+ * SRCALPHA / ONE, COLORWRITEENABLE RGB). The caller has the depth test at
+ * less or equal and the writes off. Its program is vita2d's colour program
+ * with that blend, made the first time it is drawn, in the display's
+ * multisample mode. */
+static SceGxmFragmentProgram *horizon_fog_program = NULL;
+
+int nfsu2_draw_horizon_fog(
+    const vita2d_color_vertex *vertices,
+    size_t count,
+    unsigned int *failed_call)
+{
+    static const SceGxmBlendInfo add = {
+        .colorMask = SCE_GXM_COLOR_MASK_R | SCE_GXM_COLOR_MASK_G | SCE_GXM_COLOR_MASK_B,
+        .colorFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
+        .colorSrc = SCE_GXM_BLEND_FACTOR_SRC_ALPHA,
+        .colorDst = SCE_GXM_BLEND_FACTOR_ONE,
+        .alphaSrc = SCE_GXM_BLEND_FACTOR_ZERO,
+        .alphaDst = SCE_GXM_BLEND_FACTOR_ONE,
+    };
+    static const float identity[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    void *vertex_uniforms = NULL;
+    int result;
+
+    if (failed_call) {
+        *failed_call = NFSU2_DRAW_DRAWN;
+    }
+    if (!horizon_fog_program) {
+        result = make_fragment_program(&color_f_gxp_start, &color_v_gxp_start, &add,
+            &horizon_fog_program);
+        if (result < 0 || !horizon_fog_program) {
+            return refuse(failed_call, NFSU2_DRAW_SUBMIT, result < 0 ? result : -1);
+        }
+    }
+    set_vertex_program(_vita2d_colorVertexProgram);
+    set_fragment_program(horizon_fog_program);
+    result = sceGxmReserveVertexDefaultUniformBuffer(_vita2d_context, &vertex_uniforms);
+    if (result < 0 || !vertex_uniforms) {
+        return refuse(failed_call, NFSU2_DRAW_VERTEX_UNIFORMS, result);
+    }
+    sceGxmSetUniformDataF(vertex_uniforms, _vita2d_colorWvpParam, 0, 16, identity);
+    set_fill();
+    sceGxmSetVertexStream(_vita2d_context, 0, vertices);
+    result = sceGxmDraw(
+        _vita2d_context,
+        SCE_GXM_PRIMITIVE_TRIANGLES,
+        SCE_GXM_INDEX_FORMAT_U16,
+        vita2d_get_linear_indices(),
+        count);
     if (result < 0) {
         return refuse(failed_call, NFSU2_DRAW_SUBMIT, result);
     }
@@ -3940,7 +4256,7 @@ int nfsu2_draw_envmap(
  * value or a union of them. Returns the first failing result, or 0. */
 int nfsu2_place_current_thread(int priority_delta, unsigned int cpu_mask) {
     SceUID thread = sceKernelGetThreadId();
-    int current = sceKernelGetThreadCurrentPriority();
+    int current = nfsu2_own_priority();
     int result = 0;
     if (current >= 0) {
         result = sceKernelChangeThreadPriority(thread, current + priority_delta);
@@ -3950,6 +4266,11 @@ int nfsu2_place_current_thread(int priority_delta, unsigned int cpu_mask) {
     }
     result = sceKernelChangeThreadCpuAffinityMask(thread, (int)cpu_mask);
     return result < 0 ? result : 0;
+}
+
+/* The calling thread's id, for the run log's `thread` lines. */
+int nfsu2_current_thread(void) {
+    return sceKernelGetThreadId();
 }
 
 /* The main thread's stack: what the process parameters asked
@@ -3966,9 +4287,13 @@ int nfsu2_main_stack(unsigned int *asked) {
     return info.stackSize;
 }
 
-/* The calling thread's priority and CPU affinity mask as the kernel holds
- * them, for the run log's `thread` lines. */
+/* The calling thread's own priority and its CPU affinity mask: for the run
+ * log's `thread` lines, for a helper's record of what it goes back to and for
+ * a placement beside the caller. Not the kernel's plain reading: the main
+ * thread may have this thread lifted for the heap just then
+ * (`vita_heap_lock.c`), and a helper that kept that as its own stood over the
+ * sound for the rest of the run. */
 void nfsu2_current_thread_placement(int *priority, int *cpu_mask) {
-    *priority = sceKernelGetThreadCurrentPriority();
+    *priority = nfsu2_own_priority();
     *cpu_mask = sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId());
 }

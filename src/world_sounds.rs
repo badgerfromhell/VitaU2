@@ -56,36 +56,51 @@
 //!   18 to 45 m/s as 0 to 1, over 0.01). Their level is master 15's (-900,
 //!   the exit's output -350 more) with the speed's control (`0x470B19`,
 //!   shape 7, config 779), shape 0 from 4 to 50 m from the car.
-//! - **The wooshes** (W3, `0x469A10`, `0x474DE0`): a traffic car under 8 m
-//!   from the player's, in three dimensions, passing at 15 m/s or more takes
-//!   one of six receivers, none if one is within 0.5 m of it, and plays list
-//!   1's pattern `9 - 6 trunc(-0.0234375 s) + n` (`s` the passing speed's
-//!   share of 18 to 45 m/s at most 0.99, times 127; `n` a counter to 6), its
-//!   level master 0's of family 6 (-800, output 3 -775 more), the speed's
-//!   control (shape 5, config 600) and the nitrous's +510 while it boosts,
-//!   shape 2 from 4 to 60 m. The receiver is free again when its hits have
-//!   played.
+//! - **The wooshes** (`0x464370`, `0x474DE0`): six receivers for what the
+//!   player's car sweeps past. A racer under 8 m in three dimensions,
+//!   passing at 15 m/s or more (`0x469A10`, which only a racer's sound tick
+//!   `0x479590` calls), is kind 9 and followed (`0x461F00`); a lamp post,
+//!   pillar, traffic light or sign is kind 5 and a tree kind 1, at the car's
+//!   own speed where it stands (`scenery_woosh`), from 30 mph on. None
+//!   starts within 0.5 m of one playing, nor without a receiver free. Each
+//!   plays list 1's pattern `9 - 6 trunc(-0.0234375 s) + n`, a tree's from
+//!   27 on a counter of its own (`s` the speed's share of 18 to 45 m/s at
+//!   most 0.99, times 127; `n` the counter to 6). Its level is master 0's of
+//!   family 6 (-800, output 3 -775 more), the speed's control (shape 5,
+//!   config 600) and the nitrous's +510 while it boosts, shape 2 from 4 to
+//!   60 m. The receiver is free again when its hits have played.
+//! - **Traffic's own woosh** (`CARSFX_TrafficWoosh`, `0x475E10`,
+//!   `0x47E8D0`): a traffic car with a voice, under 5 m from the player's
+//!   and passing at over 15 m/s in the ground plane, at most one in 3 s, by
+//!   the same patterns on a counter of its own at the share of 15 to 60 m/s;
+//!   let go as the two are down to 15 m/s apart. Until 2026-12-25 traffic
+//!   took the racers' rule and the racers and the scenery made none.
+//!
+//! A pattern's hits start at level 0 and take their level and pan every
+//! frame while they play (`0x47BB30`), so a passing source swells, swings
+//! round and falls away.
 //!
 //! Ours: the masters' other inputs (the pause, the speech's ducking, the
 //! effects volume and the camera view's) taken as none, the runtime's own
 //! volume standing for the effects volume; the music's map, `MAPOUTPUT`,
-//! for free roam; one player; a pattern's hits played at their start's
-//! level and pan where the original updates them while they play; a
-//! woosh's level the mix's gain times its strength's; the nitrous's fade
-//! taken as its full step.
+//! for free roam; one player; a woosh's level the mix's gain times its
+//! strength's; the nitrous's fade taken as its full step.
 //!
 //! **With the mix maps wired** (`mix_wiring`, research note N1, [`WorldSounds::mix`])
 //! every gain and pan above is the map's channel instead, its masters'
 //! inputs whole: traffic's engine its receiver's channel 0, a fountain's 0
 //! or 1 by its kind, the train's 0, a woosh's 3 (its strength picks the
-//! pattern and reaches the mix as the woosh's export), the drive-bys'
-//! entry 0 and exit 4. Each voice's slot is its family's receiver. A voice
-//! newly bound starts at gain 0 and takes its channel the next frame, and
-//! a woosh's or a drive-by's pattern starts the frame after its trigger,
-//! once the mix has heard its new place (the port runs the mix before the
-//! sounds' update; the original between its triggers and its writers).
+//! pattern and reaches the mix as the woosh's export), traffic's own
+//! woosh's 2, the drive-bys' entry 0 and exit 4. Each voice's slot is its
+//! family's receiver. A voice or a pattern newly started is at gain 0 and
+//! takes its channel the next frame, once the mix has heard its new place
+//! (the port runs the mix before the sounds' update; the original between
+//! its triggers and its writers).
 
-use crate::car_sounds::{event, slot, Patterns, Stereo};
+use crate::car_sounds::{
+    event, jump_layer_ordinal, landing_ordinal, slot, Landing, Landings, Patterns, Stereo, Stitched,
+};
+use crate::scenery_woosh;
 use crate::shops::Zone;
 use crate::sound_bank::{Command, Payload};
 use crate::sound_mix::{self, Doppler, Quadrant};
@@ -106,12 +121,21 @@ pub struct TrafficSource {
     pub position: [f32; 3],
     /// Metres a second along its way.
     pub speed: f32,
+    /// Its velocity in the ground plane.
+    pub velocity: [f32; 2],
     /// Its horn (`traffic_horn`): the variant sounding and its envelope's
     /// level (`+0xE4`), none while it is silent.
     pub horn: Option<(u32, f32)>,
     /// Its car type, the `CarTypeInfo` record (`[[C+0x10]]`): the stereo
     /// skips the taxis'.
     pub car_type: Option<usize>,
+}
+
+/// One racer as the player's wooshes see it (`+0x60`, `+0x70`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RacerSource {
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
 }
 
 /// The car types whose stereo is never on (`0x47659B`, `0x4765A0`): `TAXI`
@@ -195,6 +219,8 @@ pub const TRAIN_QUADRANTS: [Quadrant; 4] = [Quadrant::new(4, 4, 300); 4];
 
 /// W3: the drive-bys' zone types, in the order they are sought.
 pub const DRIVE_BY_KINDS: [u32; 3] = [5, 6, 7];
+/// The zone types the car itself is sought in, in their order (`0x483250`).
+pub const INSIDE_KINDS: [u32; 4] = [5, 6, 7, 20];
 /// `0x78758C`: how far ahead the drive-by looks, seconds of forward speed.
 pub const DRIVE_BY_AHEAD: f32 = 0.3;
 /// The drive-bys' cooldown, seconds, and the fraction's and cooldown's
@@ -210,9 +236,13 @@ pub const DRIVE_BY_QUADRANTS: [Quadrant; 4] = [Quadrant::new(0, 4, 50); 4];
 
 /// W3: the woosh receivers (`0x476DD0`, six).
 pub const WOOSH_VOICES: usize = 6;
-/// `0x469A10`: a car is a woosh strictly under 8 m and at 15 m/s or more.
+/// `0x469A10`: a racer is a woosh strictly under 8 m and at 15 m/s or more
+/// against the player, its kind 9.
 pub const WOOSH_RANGE: f32 = 8.0;
 pub const WOOSH_SPEED: f32 = 15.0;
+pub const WOOSH_RACER: i32 = 9;
+/// `0x464370`: any other kind's speed, miles an hour.
+pub const WOOSH_MPH: f32 = 30.0;
 /// `0x464370`: no new woosh within this of an active one.
 pub const WOOSH_SPACING: f32 = 0.5;
 /// Family 6's master 0, its output 3's offset, control 7's config, the
@@ -223,6 +253,16 @@ pub const WOOSH_CONTROL: i32 = 600;
 pub const WOOSH_NITROUS: i32 = 510;
 pub const WOOSH_QUADRANTS: [Quadrant; 4] = [Quadrant::new(2, 4, 60); 4];
 
+/// `0x475E10`: traffic's own woosh, strictly under this of the player's car
+/// and strictly over this apart, metres a second in the ground plane; its
+/// strength's top; the least time between two on a voice, seconds; the
+/// channel its pattern plays on (`0x47E8D0`).
+pub const TRAFFIC_WOOSH_RANGE: f32 = 5.0;
+pub const TRAFFIC_WOOSH_SPEED: f32 = 15.0;
+pub const TRAFFIC_WOOSH_TOP: f32 = 60.0;
+pub const TRAFFIC_WOOSH_APART: f32 = 3.0;
+pub const TRAFFIC_WOOSH_CHANNEL: usize = 2;
+
 /// The voices' handles on the effects' bus, apart from the car's and the
 /// streams' (ours).
 const HANDLE_BASE: u32 = 0xFFF0_0000;
@@ -231,8 +271,8 @@ const HANDLE_BASE: u32 = 0xFFF0_0000;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerCar {
     pub position: [f32; 3],
-    /// Its velocity in the ground plane, metres a second.
-    pub velocity: [f32; 2],
+    /// Its velocity, metres a second.
+    pub velocity: [f32; 3],
     /// Its heading in the ground plane, of unit length.
     pub axis: [f32; 2],
     /// Its speed along that heading, signed.
@@ -255,22 +295,64 @@ struct DriveBy {
     /// A pattern accepted (`0x474A20`'s export 5) since the mix last took
     /// it.
     pulse: bool,
-    /// Wired, the accepted pattern waiting for the mix: its ordinal, its
-    /// selector and whether it is the exit's.
-    pending: Option<(usize, i32, bool)>,
+}
+
+/// The drive-by object's patterns (`0x474A20`, `0x47E0D0`): two for the
+/// entries (`+0xB4`) and two for the exits (`+0xE4`), each with the pan it
+/// had while it was the last one started (`+0x114`).
+#[derive(Clone, Debug, Default)]
+struct DriveByPatterns {
+    slots: [Option<(Stitched, i32)>; 4],
+    last: usize,
+}
+
+impl DriveByPatterns {
+    /// `0x474A38`, `0x474B5C`: a free place for an entry's or an exit's.
+    fn free(&self, exit: bool) -> Option<usize> {
+        let first = if exit { 2 } else { 0 };
+        (first..first + 2).find(|&slot| self.slots[slot].is_none())
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Woosh {
+    kind: i32,
     position: [f32; 3],
-    handles: Vec<u32>,
-    /// Wired, the pattern waiting for the mix to hear the receiver's place.
-    pending: Option<usize>,
+    /// The racer it follows (kind 9, `0x461F00`).
+    racer: Option<usize>,
+    pattern: Stitched,
     /// The creation's export: its pulse not yet taken, and the level
     /// (`0x461F00`).
     created: bool,
     level: i32,
 }
+
+/// A traffic receiver's own woosh (`CARSFX_TrafficWoosh`).
+#[derive(Clone, Debug, Default)]
+struct TrafficWoosh {
+    /// The car its voice is on.
+    source: Option<usize>,
+    /// The receiver's time (`+0x34`) and the last start's (`+0xB8`).
+    clock: f32,
+    last: f32,
+    pattern: Option<Stitched>,
+    /// Lane 2's pulse, a start the mix has not taken.
+    pulse: bool,
+}
+
+/// A traffic receiver's landings (`CARSFX_TrafficBottomOut`, vtable
+/// `0x78BC30`: the player's object's rules, `0x47ED80`).
+#[derive(Clone, Debug, Default)]
+struct TrafficLanding {
+    /// The car its voice is on.
+    source: Option<usize>,
+    landings: Landings,
+    /// The landing's pattern and the Jump Camera's layer over it.
+    patterns: [Stitched; 2],
+}
+
+/// The channel of each of a landing's two patterns (`0x47F1D3`, `0x47F251`).
+const LANDING_CHANNELS: [usize; 2] = [0, 2];
 
 /// The mix maps' channels the world's sounds read this frame (research note N1b,
 /// `mix_wiring`): each receiver's object's, by its slot.
@@ -284,6 +366,10 @@ pub struct WorldChannels {
     pub fountains: [sound_mix::Channels; FOUNTAIN_VOICES],
     pub train: [sound_mix::Channels; TRAIN_VOICES],
     pub wooshes: [sound_mix::Channels; WOOSH_VOICES],
+    /// Each traffic receiver's own woosh object's (`0x30010`).
+    pub traffic_wooshes: [sound_mix::Channels; TRAFFIC_VOICES],
+    /// Each traffic receiver's landings' object's (`0x30040`).
+    pub traffic_landings: [sound_mix::Channels; TRAFFIC_VOICES],
     /// The player's drive-by object's.
     pub drive_by: sound_mix::Channels,
 }
@@ -328,9 +414,17 @@ pub struct WorldSounds {
     zones: Vec<Zone>,
     patterns: Option<Arc<Patterns>>,
     drive_by: DriveBy,
+    drive_by_patterns: DriveByPatterns,
     wooshes: [Option<Woosh>; WOOSH_VOICES],
-    /// `0x82CB60`.
-    woosh_counter: i32,
+    /// `0x82CB60`, the cars', posts' and signs', and `0x82CB5C`, the trees'.
+    woosh_counters: [i32; 2],
+    traffic_wooshes: [TrafficWoosh; TRAFFIC_VOICES],
+    /// `0x82CB68`.
+    traffic_woosh_counter: i32,
+    traffic_landings: [TrafficLanding; TRAFFIC_VOICES],
+    /// On the wheels, tipped, and the Jump Camera's layer (the player's
+    /// `0x82CBF4`, `0x82CBF8` and `0x82CBF0`, one count for both there).
+    landing_counters: [u32; 3],
     rng: u32,
     /// The train's voices: the source's index and the handle.
     train: [Option<(usize, u32)>; TRAIN_VOICES],
@@ -396,8 +490,9 @@ impl WorldSounds {
         self.traffic = [None; TRAFFIC_VOICES];
         self.fountains = [None; FOUNTAIN_VOICES];
         self.wooshes = Default::default();
+        self.traffic_wooshes = Default::default();
         self.train = [None; TRAIN_VOICES];
-        self.drive_by.pending = None;
+        self.drive_by_patterns = Default::default();
     }
 
     /// Each traffic voice's source, by its slot (the traffic family's
@@ -425,6 +520,12 @@ impl WorldSounds {
                 level: woosh.level,
             })
         })
+    }
+
+    /// Whether each traffic receiver's own woosh has started since the last
+    /// call (`0x475F7E`, lane 2).
+    pub fn take_traffic_woosh_pulses(&mut self) -> [bool; TRAFFIC_VOICES] {
+        std::array::from_fn(|slot| std::mem::take(&mut self.traffic_wooshes[slot].pulse))
     }
 
     /// The point the drive-by's last trigger looked at.
@@ -531,7 +632,7 @@ impl WorldSounds {
     pub fn set_world(&mut self, zones: &[Zone], patterns: Option<Arc<Patterns>>) {
         self.zones = zones
             .iter()
-            .filter(|zone| DRIVE_BY_KINDS.contains(&zone.kind))
+            .filter(|zone| INSIDE_KINDS.contains(&zone.kind))
             .cloned()
             .collect();
         self.patterns = patterns;
@@ -563,23 +664,24 @@ impl WorldSounds {
         })
     }
 
-    /// A pattern of list 1 with its level and pan from the mix; the handles
-    /// it started.
+    /// A pattern of a list (1 the wooshes', 0 the collisions') at a level
+    /// and a pan, kept for its updates.
     fn play(
         &mut self,
+        list: usize,
         ordinal: usize,
         selector: i32,
         gain: i32,
         pan: u16,
         out: &mut Vec<Command>,
-    ) -> Vec<u32> {
+    ) -> Stitched {
         let Some(patterns) = self.patterns.clone() else {
-            return Vec::new();
+            return Stitched::default();
         };
         let mut rng = self.rng;
-        let started = crate::car_sounds::stitch(
+        let started = crate::car_sounds::stitch_live(
             &patterns,
-            1,
+            list,
             ordinal,
             [selector, gain, 0, i32::from(pan), 0],
             &mut rng,
@@ -590,17 +692,59 @@ impl WorldSounds {
         started
     }
 
-    /// The drive-bys, once a frame (`0x471080`, `0x474A20`).
-    pub fn update_drive_by(&mut self, car: PlayerCar, dt: f32, out: &mut Vec<Command>) {
-        // Wired, last frame's accepted pattern on the drive-by object's
-        // channel the mix gave it: the entry's 0, the exit's 4 (`0x47E12E`,
-        // `0x47E1C0`).
-        if let (Some(mix), Some((ordinal, selector, exit))) = (self.mix, self.drive_by.pending) {
-            self.drive_by.pending = None;
+    /// `0x47E0D0`: the drive-bys' patterns on their object's channels, an
+    /// entry's 0 and an exit's 4, the pan the last one's alone. `unwired`
+    /// the gains without the mix maps, and the pan.
+    fn update_drive_by_patterns(
+        &mut self,
+        unwired: ([i32; 2], u16),
+        dt: f32,
+        alive: &dyn Fn(u32) -> bool,
+        out: &mut Vec<Command>,
+    ) {
+        let mix = self.mix.map(|mix| mix.drive_by);
+        let last = self.drive_by_patterns.last;
+        for (slot, held) in self.drive_by_patterns.slots.iter_mut().enumerate() {
+            let Some((pattern, pan)) = held.as_mut() else {
+                continue;
+            };
+            if !pattern.playing(alive) {
+                *held = None;
+                continue;
+            }
+            let exit = slot >= 2;
             let channel = if exit { 4 } else { 0 };
-            let pan = mix.drive_by.pan(channel).clamp(0, 65_535) as u16;
-            self.play(ordinal, selector, mix.drive_by.gain(channel), pan, out);
+            let (gain, now) = match mix {
+                Some(channels) => (channels.gain(channel), channels.pan(channel)),
+                None => (unwired.0[usize::from(exit)], i32::from(unwired.1)),
+            };
+            if slot == last {
+                *pan = now;
+            }
+            pattern.update(gain, *pan, dt, out);
         }
+    }
+
+    /// `0x474A20`: an accepted trigger's pattern, begun at level 0 in a free
+    /// place of its kind; none free, none.
+    fn start_drive_by(&mut self, ordinal: usize, exit: bool, out: &mut Vec<Command>) {
+        let Some(slot) = self.drive_by_patterns.free(exit) else {
+            return;
+        };
+        let pattern = self.play(1, ordinal, if exit { 4 } else { 0 }, 0, 0, out);
+        self.drive_by_patterns.slots[slot] = Some((pattern, 0));
+        self.drive_by_patterns.last = slot;
+        self.drive_by.pulse = true;
+    }
+
+    /// The drive-bys, once a frame (`0x471080`, `0x474A20`).
+    pub fn update_drive_by(
+        &mut self,
+        car: PlayerCar,
+        dt: f32,
+        alive: &dyn Fn(u32) -> bool,
+        out: &mut Vec<Command>,
+    ) {
         for cooldown in &mut self.drive_by.cooldown {
             *cooldown = (*cooldown - dt).max(0.0);
         }
@@ -620,6 +764,9 @@ impl WorldSounds {
         let distance = sound_mix::xy_distance(ahead, point);
         let angle = sound_mix::angle(ahead, point, car.axis);
         let spatial = sound_mix::spatial_level(&DRIVE_BY_QUADRANTS, distance, angle);
+        let gains =
+            [0, DRIVE_BY_EXIT_OFFSET].map(|offset| sound_mix::output_gain(master, offset, spatial));
+        self.update_drive_by_patterns((gains, angle), dt, alive, out);
         if let Some((zone, kind)) = predicted {
             let state = self.drive_by;
             if !state.inside
@@ -633,13 +780,7 @@ impl WorldSounds {
                 self.drive_by.counters[which] = counter + 1;
                 let ordinal = (3 * (15 - (fraction * -0.023_437_5) as i32) + counter) as usize;
                 self.drive_by.point = [ahead[0], ahead[1], car.position[2]];
-                self.drive_by.pulse = true;
-                if self.mix.is_some() {
-                    self.drive_by.pending = Some((ordinal, 0, false));
-                } else {
-                    let gain = sound_mix::output_gain(master, 0, spatial);
-                    self.play(ordinal, 0, gain, angle, out);
-                }
+                self.start_drive_by(ordinal, false, out);
             }
         } else if let Some((zone, 5)) = self.drive_by.current {
             let state = self.drive_by;
@@ -653,129 +794,284 @@ impl WorldSounds {
                 self.drive_by.counters[2] = counter + 1;
                 let ordinal = (3 * (18 - (fraction * -0.015_625) as i32) + counter) as usize;
                 self.drive_by.point = [ahead[0], ahead[1], car.position[2]];
-                self.drive_by.pulse = true;
-                if self.mix.is_some() {
-                    self.drive_by.pending = Some((ordinal, 4, true));
-                } else {
-                    let gain = sound_mix::output_gain(master, DRIVE_BY_EXIT_OFFSET, spatial);
-                    self.play(ordinal, 4, gain, angle, out);
-                }
+                self.start_drive_by(ordinal, true, out);
             }
         }
         // Then where the car is (`0x483250`).
-        self.drive_by.current = self.zone_at(point, car.position[2], &DRIVE_BY_KINDS);
+        self.drive_by.current = self.zone_at(point, car.position[2], &INSIDE_KINDS);
         self.drive_by.inside = self.drive_by.current.is_some();
     }
 
     /// The tunnel controller's outputs 0 to 2, which the mix maps' fades
     /// watch (`0x45DB40`): while the car is inside a zone, a type 6 or 7 one
-    /// is output 1 and any other kind this tracks (type 5) output 0; output
-    /// 2 is type 20's, which the drive-bys do not seek (it stays 0). The
-    /// rain's sound ducks by them (`weather_sound`).
+    /// is output 1, a type 20 one output 2 and any other this tracks (type
+    /// 5) output 0. The rain's sound ducks by them (`weather_sound`).
     pub fn tunnel_outputs(&self) -> [i32; 3] {
         match self.drive_by.current {
             Some((_, 6 | 7)) => [0, 1, 0],
+            Some((_, 20)) => [0, 0, 1],
             Some(_) => [1, 0, 0],
             None => [0, 0, 0],
         }
     }
 
-    /// The wooshes of the traffic cars passing the player's, once a frame
-    /// (`0x469A10`, `0x464370`, `0x477100`, `0x474DE0`).
+    /// A woosh's gain and pan without the mix maps, for a source at `at`
+    /// with its export `level`.
+    fn unwired_woosh(at: [f32; 3], level: i32, car: PlayerCar) -> (i32, i32) {
+        let control = sound_mix::control_level(
+            sound_mix::shape(5, sound_mix::physics_speed(car.forward_speed)),
+            WOOSH_CONTROL,
+        );
+        let nitrous = if car.boosting { WOOSH_NITROUS } else { 0 };
+        let master = sound_mix::master_level(WOOSH_MASTER, control + nitrous, false);
+        let at = [at[0], at[1]];
+        let point = [car.position[0], car.position[1]];
+        let distance = sound_mix::xy_distance(at, point);
+        let angle = sound_mix::angle(at, point, car.axis);
+        let spatial = sound_mix::spatial_level(&WOOSH_QUADRANTS, distance, angle);
+        let mix = sound_mix::output_gain(master, WOOSH_OFFSET, spatial);
+        let gain = ((i64::from(mix) * i64::from(level)) >> 15) as i32;
+        (gain, i32::from(angle))
+    }
+
+    /// The six receivers' wooshes, once a frame: those playing at their
+    /// sources' places now, then the racers passing (`0x469A10`) and the
+    /// scenery around the car (`scenery`: its section's list, none while the
+    /// race does not drive).
     pub fn update_wooshes(
         &mut self,
-        traffic: &[TrafficSource],
-        velocities: &[[f32; 2]],
+        racers: &[Option<RacerSource>],
+        scenery: Option<&scenery_woosh::Section>,
         car: PlayerCar,
+        dt: f32,
         alive: &dyn Fn(u32) -> bool,
         out: &mut Vec<Command>,
     ) {
-        // Wired, last frame's wooshes on their receivers' channel 3, the
-        // last a relative source's kind (9) reads (`0x47E377`).
-        if let Some(mix) = self.mix {
-            let channel = *sound_mix::select::woosh(9).last().unwrap_or(&3);
-            for slot in 0..WOOSH_VOICES {
-                let Some(ordinal) = self.wooshes[slot].as_mut().and_then(|w| w.pending.take())
-                else {
-                    continue;
-                };
-                let gain = mix.wooshes[slot].gain(channel);
-                let pan = mix.wooshes[slot].pan(channel).clamp(0, 65_535) as u16;
-                let handles = self.play(ordinal, 0, gain, pan, out);
-                if let Some(woosh) = self.wooshes[slot].as_mut() {
-                    woosh.handles = handles;
+        let mix = self.mix;
+        for (slot, held) in self.wooshes.iter_mut().enumerate() {
+            let Some(woosh) = held.as_mut() else {
+                continue;
+            };
+            if !woosh.pattern.playing(alive) {
+                *held = None;
+                continue;
+            }
+            if let Some(racer) = woosh.racer.and_then(|i| racers.get(i).copied().flatten()) {
+                woosh.position = racer.position;
+            }
+            // Wired, the receiver's channel 3, the last its kind reads
+            // (`0x47E377`).
+            let (gain, pan) = match mix {
+                Some(mix) => {
+                    let channel = *sound_mix::select::woosh(woosh.kind).last().unwrap_or(&3);
+                    let channels = &mix.wooshes[slot];
+                    (channels.gain(channel), channels.pan(channel))
+                }
+                None => Self::unwired_woosh(woosh.position, woosh.level, car),
+            };
+            woosh.pattern.update(gain, pan, dt, out);
+        }
+        for (index, racer) in racers.iter().enumerate() {
+            let Some(racer) = racer else {
+                continue;
+            };
+            if distance3(racer.position, car.position) < WOOSH_RANGE {
+                let relative = distance3(racer.velocity, car.velocity);
+                if relative >= WOOSH_SPEED {
+                    self.woosh(WOOSH_RACER, racer.position, Some(index), relative, out);
                 }
             }
         }
-        for slot in &mut self.wooshes {
-            if slot.as_ref().is_some_and(|woosh| {
-                woosh.pending.is_none() && !woosh.handles.iter().any(|&handle| alive(handle))
-            }) {
-                *slot = None;
+        if let Some(list) = scenery {
+            let speed = distance3(car.velocity, [0.0; 3]);
+            let point = scenery_woosh::asked(car.position, car.velocity);
+            for sphere in list.around(point) {
+                if sphere.kind != scenery_woosh::TYPE {
+                    continue;
+                }
+                if let Some(kind) = scenery_woosh::kind_of(sphere.name) {
+                    self.woosh(kind, sphere.at, None, speed, out);
+                }
             }
         }
-        for (source, velocity) in traffic.iter().zip(velocities) {
-            if !source.shown || distance3(source.position, car.position) >= WOOSH_RANGE {
+    }
+
+    /// `0x464370`, `0x474DE0`: a woosh of `kind` at `at` and `speed` takes a
+    /// free receiver, its pattern begun at level 0.
+    fn woosh(
+        &mut self,
+        kind: i32,
+        at: [f32; 3],
+        racer: Option<usize>,
+        speed: f32,
+        out: &mut Vec<Command>,
+    ) {
+        if kind != WOOSH_RACER && !(speed * MPH >= WOOSH_MPH) {
+            return;
+        }
+        if self
+            .wooshes
+            .iter()
+            .flatten()
+            .any(|woosh| distance3(woosh.position, at) < WOOSH_SPACING)
+        {
+            return;
+        }
+        let Some(slot) = self.wooshes.iter().position(Option::is_none) else {
+            return;
+        };
+        let strength = (sound_mix::speed_fraction(speed).min(0.99) * 127.0).clamp(0.0, 127.0);
+        // `0x474E91`: the trees' patterns (and the kinds nothing here asks
+        // for) are the third set, on their own counter.
+        let (set, base) = match kind {
+            2 | 3 | 5 | 6 | 9 => (0, 9),
+            _ => (1, 27),
+        };
+        let counter = self.woosh_counters[set] % 6;
+        self.woosh_counters[set] = counter + 1;
+        let ordinal = (base - 6 * (strength * -0.023_437_5) as i32 + counter) as usize;
+        // `0x461F00`: the woosh's export 7, its strength times 256 at the
+        // options' effects volume (a local external's scale, no input
+        // of the woosh's master 0).
+        let volume = match self.mix {
+            Some(_) => i64::from(self.effects_volume.unwrap_or(32_767)),
+            None => 32_768,
+        };
+        let level = ((i64::from(((strength as i32) << 8).clamp(0, 32_767)) * volume) >> 15) as i32;
+        let pattern = self.play(1, ordinal, 0, 0, 0, out);
+        if pattern.is_empty() {
+            return;
+        }
+        self.wooshes[slot] = Some(Woosh {
+            kind,
+            position: at,
+            racer,
+            pattern,
+            created: true,
+            level,
+        });
+    }
+
+    /// Traffic's own wooshes, one for each car with a voice (`0x475E10`,
+    /// `0x47E8D0`, `0x462650`); after [`Self::update`], which binds them.
+    pub fn update_traffic_wooshes(
+        &mut self,
+        traffic: &[TrafficSource],
+        car: PlayerCar,
+        dt: f32,
+        alive: &dyn Fn(u32) -> bool,
+        out: &mut Vec<Command>,
+    ) {
+        for slot in 0..TRAFFIC_VOICES {
+            let bound = self.traffic[slot]
+                .map(|voice| voice.source)
+                .filter(|&source| source < traffic.len());
+            let woosh = &mut self.traffic_wooshes[slot];
+            woosh.clock += dt;
+            if woosh.source != bound {
+                woosh.source = bound;
+                if let Some(mut pattern) = woosh.pattern.take() {
+                    pattern.stop(out);
+                }
+            }
+            let Some(source) = bound.map(|index| traffic[index]) else {
+                continue;
+            };
+            let relative =
+                (source.velocity[0] - car.velocity[0]).hypot(source.velocity[1] - car.velocity[1]);
+            if let Some(pattern) = woosh.pattern.as_mut() {
+                if relative > TRAFFIC_WOOSH_SPEED && pattern.playing(alive) {
+                    let (gain, pan) = match self.mix {
+                        Some(mix) => {
+                            let channels = &mix.traffic_wooshes[slot];
+                            (
+                                channels.gain(TRAFFIC_WOOSH_CHANNEL),
+                                channels.pan(TRAFFIC_WOOSH_CHANNEL),
+                            )
+                        }
+                        None => Self::unwired_woosh(source.position, 32_767, car),
+                    };
+                    pattern.update(gain, pan, dt, out);
+                } else {
+                    pattern.stop(out);
+                    woosh.pattern = None;
+                }
                 continue;
             }
-            let relative = (velocity[0] - car.velocity[0]).hypot(velocity[1] - car.velocity[1]);
-            if relative < WOOSH_SPEED {
-                continue;
-            }
-            if self
-                .wooshes
-                .iter()
-                .flatten()
-                .any(|woosh| distance3(woosh.position, source.position) < WOOSH_SPACING)
+            if !source.shown
+                || !(distance3(source.position, car.position) < TRAFFIC_WOOSH_RANGE)
+                || !(relative > TRAFFIC_WOOSH_SPEED)
+                || woosh.clock < woosh.last + TRAFFIC_WOOSH_APART
             {
                 continue;
             }
-            let Some(slot) = self.wooshes.iter().position(Option::is_none) else {
+            woosh.last = woosh.clock;
+            woosh.pulse = true;
+            let share =
+                (relative - TRAFFIC_WOOSH_SPEED) / (TRAFFIC_WOOSH_TOP - TRAFFIC_WOOSH_SPEED);
+            let strength = share.clamp(0.0, 0.99) * 127.0;
+            let counter = self.traffic_woosh_counter % 6;
+            self.traffic_woosh_counter = counter + 1;
+            let ordinal = (9 - 6 * (strength * -0.023_437_5) as i32 + counter) as usize;
+            let pattern = self.play(1, ordinal, 0, 0, 0, out);
+            self.traffic_wooshes[slot].pattern = Some(pattern);
+        }
+    }
+
+    /// Traffic's landings, one object for each car with a voice (`0x47ED80`
+    /// on a car off its road, `stance` its wheels down and its up axis's
+    /// height): at the full strength, 127, no car but the player's being on
+    /// full physics here (`0x47EF40`). After [`Self::update`].
+    pub fn update_traffic_landings(
+        &mut self,
+        stance: &dyn Fn(usize) -> ([bool; 4], f32),
+        jump_camera: bool,
+        dt: f32,
+        alive: &dyn Fn(u32) -> bool,
+        out: &mut Vec<Command>,
+    ) {
+        for slot in 0..TRAFFIC_VOICES {
+            let bound = self.traffic[slot].map(|voice| voice.source);
+            let mix = self.mix.map(|mix| mix.traffic_landings[slot]);
+            let object = &mut self.traffic_landings[slot];
+            if object.source != bound {
+                object.source = bound;
+                object.landings = Landings::default();
+                for pattern in &mut object.patterns {
+                    pattern.stop(out);
+                }
+            }
+            for (pattern, channel) in object.patterns.iter_mut().zip(LANDING_CHANNELS) {
+                if pattern.playing(alive) {
+                    // Unwired half up and centred (ours).
+                    let (gain, pan) = mix.map_or((16_384, 0), |channels| {
+                        (channels.gain(channel), channels.pan(channel))
+                    });
+                    pattern.update(gain, pan, dt, out);
+                } else {
+                    *pattern = Stitched::default();
+                }
+            }
+            let Some(source) = bound else {
                 continue;
             };
-            let strength =
-                (sound_mix::speed_fraction(relative).min(0.99) * 127.0).clamp(0.0, 127.0);
-            let counter = self.woosh_counter % 6;
-            self.woosh_counter = counter + 1;
-            let ordinal = (9 - 6 * (strength * -0.023_437_5) as i32 + counter) as usize;
-            // `0x461F00`: the woosh's export 7, its strength times 256 at the
-            // options' effects volume (a local external's scale, no input
-            // of the woosh's master 0).
-            let volume = i64::from(self.effects_volume.unwrap_or(32_767));
-            let level = ((((strength as i32) << 8).clamp(0, 32_767) as i64 * volume) >> 15) as i32;
-            if self.mix.is_some() {
-                self.wooshes[slot] = Some(Woosh {
-                    position: source.position,
-                    handles: Vec::new(),
-                    pending: Some(ordinal),
-                    created: true,
-                    level,
-                });
+            let (wheels, up) = stance(source);
+            let Some(landing) = object.landings.step(wheels, up, dt) else {
                 continue;
-            }
-            let control = sound_mix::control_level(
-                sound_mix::shape(5, sound_mix::physics_speed(car.forward_speed)),
-                WOOSH_CONTROL,
-            );
-            let nitrous = if car.boosting { WOOSH_NITROUS } else { 0 };
-            let master = sound_mix::master_level(WOOSH_MASTER, control + nitrous, false);
-            let at = [source.position[0], source.position[1]];
-            let point = [car.position[0], car.position[1]];
-            let distance = sound_mix::xy_distance(at, point);
-            let angle = sound_mix::angle(at, point, car.axis);
-            let spatial = sound_mix::spatial_level(&WOOSH_QUADRANTS, distance, angle);
-            let mix = sound_mix::output_gain(master, WOOSH_OFFSET, spatial);
-            let level = ((strength as i32) << 8).clamp(0, 32_767);
-            let gain = ((i64::from(mix) * i64::from(level)) >> 15) as i32;
-            let handles = self.play(ordinal, 0, gain, angle, out);
-            if !handles.is_empty() {
-                self.wooshes[slot] = Some(Woosh {
-                    position: source.position,
-                    handles,
-                    pending: None,
-                    created: true,
-                    level,
-                });
+            };
+            let kind = usize::from(landing == Landing::Tipped);
+            let ordinal = landing_ordinal(landing, self.landing_counters[kind], 127.0);
+            self.landing_counters[kind] = self.landing_counters[kind].wrapping_add(1);
+            self.traffic_landings[slot].patterns[0].stop(out);
+            let pattern = self.play(0, ordinal, 0, 0, 0, out);
+            self.traffic_landings[slot].patterns[0] = pattern;
+            if jump_camera {
+                let counter = self.landing_counters[2];
+                self.landing_counters[2] = counter.wrapping_add(1);
+                let ordinal = jump_layer_ordinal(counter, &mut self.rng);
+                self.traffic_landings[slot].patterns[1].stop(out);
+                let pattern = self.play(0, ordinal, 0, 0, 0, out);
+                self.traffic_landings[slot].patterns[1] = pattern;
             }
         }
     }
@@ -1176,6 +1472,7 @@ mod tests {
                 speed: 10.0,
                 horn: None,
                 car_type: None,
+                velocity: [0.0; 2],
             })
             .collect();
         let mut commands = Vec::new();
@@ -1226,6 +1523,7 @@ mod tests {
                 speed: 15.0,
                 horn: None,
                 car_type: None,
+                velocity: [0.0; 2],
             }];
             let mut commands = Vec::new();
             sounds.update(
@@ -1362,6 +1660,7 @@ mod tests {
             speed: 10.0,
             horn: None,
             car_type: None,
+            velocity: [0.0; 2],
         }];
         let frame = |sounds: &mut WorldSounds, car: &[TrafficSource]| {
             let mut commands = Vec::new();
@@ -1497,7 +1796,7 @@ mod passing {
     fn car_at(x: f32, speed: f32) -> PlayerCar {
         PlayerCar {
             position: [x, 0.0, 0.0],
-            velocity: [speed, 0.0],
+            velocity: [speed, 0.0, 0.0],
             axis: [1.0, 0.0],
             forward_speed: speed,
             boosting: false,
@@ -1528,7 +1827,7 @@ mod passing {
         let mut x = 0.0f32;
         while x < 120.0 {
             let mut commands = Vec::new();
-            sounds.update_drive_by(car_at(x, 30.0), dt, &mut commands);
+            sounds.update_drive_by(car_at(x, 30.0), dt, &|_| false, &mut commands);
             if whooshes(&commands) > 0 {
                 fired.push(x);
             }
@@ -1543,61 +1842,317 @@ mod passing {
         let mut commands = Vec::new();
         let mut x = 0.0f32;
         while x < 120.0 {
-            slow.update_drive_by(car_at(x, 15.0), dt, &mut commands);
+            slow.update_drive_by(car_at(x, 15.0), dt, &|_| false, &mut commands);
             x += 15.0 * dt;
         }
         assert_eq!(whooshes(&commands), 0);
     }
 
     /// The tunnel's outputs follow the zone the car is under: type 5 the
-    /// first, 6 and 7 the second, none off them.
+    /// first, 6 and 7 the second, 20 the third (a zone the car is in but
+    /// that no drive-by is heard at, `0x471080`), none off them.
     #[test]
     fn the_tunnel_outputs_follow_the_zone_under_the_car() {
-        for (kind, wanted) in [(5, [1, 0, 0]), (6, [0, 1, 0]), (7, [0, 1, 0])] {
+        let kinds = [
+            (5, [1, 0, 0]),
+            (6, [0, 1, 0]),
+            (7, [0, 1, 0]),
+            (20, [0, 0, 1]),
+        ];
+        for (kind, wanted) in kinds {
             let mut sounds = WorldSounds::default();
             sounds.set_world(&[overpass(kind, 50.0)], None);
             let mut commands = Vec::new();
             assert_eq!(sounds.tunnel_outputs(), [0, 0, 0]);
-            sounds.update_drive_by(car_at(0.0, 5.0), 1.0 / 60.0, &mut commands);
+            sounds.update_drive_by(car_at(0.0, 5.0), 1.0 / 60.0, &|_| false, &mut commands);
             assert_eq!(sounds.tunnel_outputs(), [0, 0, 0], "kind {kind} away");
-            sounds.update_drive_by(car_at(50.0, 5.0), 1.0 / 60.0, &mut commands);
+            sounds.update_drive_by(car_at(50.0, 5.0), 1.0 / 60.0, &|_| false, &mut commands);
             assert_eq!(sounds.tunnel_outputs(), wanted, "kind {kind} under");
-            sounds.update_drive_by(car_at(80.0, 5.0), 1.0 / 60.0, &mut commands);
+            sounds.update_drive_by(car_at(80.0, 5.0), 1.0 / 60.0, &|_| false, &mut commands);
             assert_eq!(sounds.tunnel_outputs(), [0, 0, 0], "kind {kind} past");
         }
     }
 
-    /// A traffic car passing within 8 m at 30 m/s against the player's is a
-    /// woosh; one beside it within 0.5 m, or one passing at 10, is not.
+    /// The hits' starts and updates in `commands`: the handle, the sample,
+    /// the level and the pan.
+    fn hits(commands: &[Command], started: bool) -> Vec<(u32, i32, i32, i32)> {
+        commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Start {
+                    handle, payload, ..
+                } if started => Some((*handle, payload)),
+                Command::Update { handle, payload } if !started => Some((*handle, payload)),
+                _ => None,
+            })
+            .map(|(handle, payload)| {
+                let p = payload.as_slice();
+                (handle, p[1], p[2], p[4])
+            })
+            .collect()
+    }
+
+    fn racer(x: f32, speed: f32) -> Option<RacerSource> {
+        Some(RacerSource {
+            position: [x, 3.0, 0.0],
+            velocity: [speed, 0.0, 0.0],
+        })
+    }
+
+    /// A racer passing within 8 m at 30 m/s against the player's is a
+    /// woosh; one beside it within 0.5 m, or one passing at 10, is not. Its
+    /// receiver follows it, and its hits' pan and level with it.
     #[test]
-    fn a_passing_car_wooshes() {
+    fn a_passing_racer_wooshes() {
         let Some(patterns) = patterns() else {
             return;
         };
         let mut sounds = WorldSounds::default();
         sounds.set_world(&[], Some(patterns));
-        let car = |x: f32| TrafficSource {
-            shown: true,
-            position: [x, 3.0, 0.0],
-            speed: 0.0,
-            horn: None,
-            car_type: None,
+        let racers = [
+            racer(2.0, -10.0),
+            racer(2.3, -10.0),
+            racer(-4.0, 10.0),
+            None,
+        ];
+        let car = car_at(0.0, 20.0);
+        let mut commands = Vec::new();
+        sounds.update_wooshes(&racers, None, car, 0.02, &|_| true, &mut commands);
+        let started = hits(&commands, true);
+        assert!(!started.is_empty());
+        assert!(started.iter().all(|hit| hit.2 == 0), "{started:?}");
+        assert_eq!(sounds.wooshes.iter().flatten().count(), 1);
+        let mut pans = Vec::new();
+        for x in [2.0, 0.0, -2.0, -30.0] {
+            let mut commands = Vec::new();
+            sounds.update_wooshes(
+                &[racer(x, -10.0)],
+                None,
+                car,
+                0.02,
+                &|_| true,
+                &mut commands,
+            );
+            let now = hits(&commands, false);
+            assert_eq!(now.len(), started.len(), "{x}");
+            assert!(now.iter().zip(&started).all(|(a, b)| a.0 == b.0));
+            pans.push((now[0].2, now[0].3));
+        }
+        assert!(pans[0].0 > pans[3].0, "{pans:?}");
+        assert!(pans.windows(2).all(|w| w[0].1 != w[1].1), "{pans:?}");
+        // Its hits done, the receiver is free again.
+        sounds.update_wooshes(&[], None, car, 0.1, &|_| false, &mut commands);
+        assert_eq!(sounds.wooshes.iter().flatten().count(), 0);
+    }
+
+    /// The scenery the car comes within 12 m of: a pillar the first set's
+    /// patterns and a tree the third's, on counters of their own; nothing
+    /// under 30 mph and nothing for a name the sound does not know.
+    #[test]
+    fn a_lamp_post_and_a_tree_woosh() {
+        let Some(patterns) = patterns() else {
+            return;
         };
-        let traffic = [car(2.0), car(2.3), car(-4.0)];
-        let velocities = [[-10.0, 0.0], [-10.0, 0.0], [10.0, 0.0]];
+        let samples = |ordinal: usize| -> Vec<i32> {
+            patterns.lists[1][ordinal]
+                .hits
+                .iter()
+                .map(|hit| i32::from(hit.sample))
+                .collect()
+        };
+        for (name, speed, wanted) in [
+            (0x72F6_6B23, 20.0, Some(9)),
+            (0x72F6_6B23, 45.0, Some(9 + 12)),
+            (0x001D_5D4F, 20.0, Some(27)),
+            (0x001D_5D4F, 45.0, Some(27 + 12)),
+            (0x72F6_6B23, 13.0, None),
+            (0x1234_5678, 40.0, None),
+        ] {
+            let mut sounds = WorldSounds::default();
+            sounds.set_world(&[], Some(patterns.clone()));
+            let list = scenery_woosh::Section::of(&[([15.0, 4.0, 1.0], name)]);
+            let mut commands = Vec::new();
+            // 15 m ahead: outside at rest, inside 0.15 s on at speed.
+            sounds.update_wooshes(
+                &[],
+                Some(&list),
+                car_at(-1.0 + 5.0, speed),
+                0.02,
+                &|_| true,
+                &mut commands,
+            );
+            let started: Vec<i32> = hits(&commands, true).iter().map(|hit| hit.1).collect();
+            assert_eq!(
+                started,
+                wanted.map_or(Vec::new(), samples),
+                "{name:X} at {speed}"
+            );
+            // The same post again while it plays: none.
+            let mut commands = Vec::new();
+            sounds.update_wooshes(
+                &[],
+                Some(&list),
+                car_at(6.0, speed),
+                0.02,
+                &|_| true,
+                &mut commands,
+            );
+            assert_eq!(hits(&commands, true), []);
+        }
+    }
+
+    /// Six receivers and no more, the oldest kept.
+    #[test]
+    fn six_wooshes_at_most() {
+        let Some(patterns) = patterns() else {
+            return;
+        };
+        let mut sounds = WorldSounds::default();
+        sounds.set_world(&[], Some(patterns));
+        let posts: Vec<([f32; 3], u32)> = (0..9)
+            .map(|k| ([k as f32, 5.0, 0.0], 0x72F6_6B23))
+            .collect();
+        let list = scenery_woosh::Section::of(&posts);
         let mut commands = Vec::new();
         sounds.update_wooshes(
-            &traffic,
-            &velocities,
-            car_at(0.0, 20.0),
+            &[],
+            Some(&list),
+            car_at(0.0, 30.0),
+            0.02,
             &|_| true,
             &mut commands,
         );
-        assert!(whooshes(&commands) > 0);
-        assert_eq!(sounds.wooshes.iter().flatten().count(), 1);
-        // Its hits done, the receiver is free again.
-        sounds.update_wooshes(&[], &[], car_at(0.0, 20.0), &|_| false, &mut commands);
-        assert_eq!(sounds.wooshes.iter().flatten().count(), 0);
+        let held: Vec<f32> = sounds
+            .wooshes
+            .iter()
+            .flatten()
+            .map(|woosh| woosh.position[0])
+            .collect();
+        assert_eq!(held, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    }
+
+    /// Traffic's own: with a voice, under 5 m and over 15 m/s apart, once
+    /// in 3 s on a voice, let go at 15 m/s; on its channel 2 wired.
+    #[test]
+    fn a_passing_traffic_car_has_a_woosh_of_its_own() {
+        let Some(patterns) = patterns() else {
+            return;
+        };
+        let mut sounds = WorldSounds {
+            mix: Some(WorldChannels {
+                traffic_wooshes: [sound_mix::Channels([Some(3_000 | 700 << 16); 16]);
+                    TRAFFIC_VOICES],
+                ..WorldChannels::default()
+            }),
+            ..WorldSounds::default()
+        };
+        sounds.set_world(&[], Some(patterns));
+        let car = car_at(0.0, 20.0);
+        let listener = Listener {
+            position: [0.0, 0.0],
+            axis: [1.0, 0.0],
+        };
+        let dt = 0.05;
+        let mut step = |x: f32, along: f32| -> Vec<Command> {
+            let traffic = [TrafficSource {
+                shown: true,
+                position: [x, 3.0, 0.0],
+                speed: along.abs(),
+                velocity: [along, 0.0],
+                horn: None,
+                car_type: None,
+            }];
+            let mut unheard = Vec::new();
+            sounds.update(&traffic, false, [0.0; 3], listener, dt, &mut unheard);
+            let mut commands = Vec::new();
+            sounds.update_traffic_wooshes(&traffic, car, dt, &|_| true, &mut commands);
+            commands
+        };
+        // The receiver's first 3 s, then too far, then too slow.
+        for _ in 0..59 {
+            assert!(step(1.0, -10.0).is_empty());
+        }
+        for (x, along) in [(4.5, -10.0), (1.0, 5.5), (1.0, 5.0)] {
+            assert!(step(x, along).is_empty(), "{x} {along}");
+        }
+        let started = hits(&step(1.0, -10.0), true);
+        assert!(!started.is_empty());
+        let now = hits(&step(-6.0, -10.0), false);
+        assert_eq!(now.len(), started.len());
+        assert!(now[0].2 > 0, "{now:?}");
+        // Slowed to 15 m/s apart: let go, and not again for 3 s.
+        let stopped = step(-1.0, 5.0);
+        assert!(stopped
+            .iter()
+            .all(|command| matches!(command, Command::Stop { .. })));
+        assert_eq!(stopped.len(), started.len());
+        let mut quiet = 0;
+        while hits(&step(1.0, -10.0), true).is_empty() {
+            quiet += 1;
+            assert!(quiet < 100);
+        }
+        assert!((56..=59).contains(&quiet), "{quiet}");
+    }
+
+    /// A traffic car thrown and come down: an axle's landing on its
+    /// voice's channel 0, the Jump Camera's layer on 2; nothing from a car
+    /// on its road, nor from one without a voice.
+    #[test]
+    fn a_thrown_traffic_car_is_heard_coming_down() {
+        let Some(patterns) = patterns() else {
+            return;
+        };
+        let mut channels = sound_mix::Channels::default();
+        channels.0[0] = Some(3_000 | 700 << 16);
+        channels.0[2] = Some(2_000 | 900 << 16);
+        let mut sounds = WorldSounds {
+            mix: Some(WorldChannels {
+                traffic_landings: [channels; TRAFFIC_VOICES],
+                ..WorldChannels::default()
+            }),
+            ..WorldSounds::default()
+        };
+        sounds.set_world(&[], Some(patterns));
+        sounds.traffic[2] = Some(TrafficVoice {
+            source: 7,
+            handle: 1,
+            selector: 0,
+            doppler: Doppler::default(),
+            mean: 0.0,
+            horn: None,
+            stereo: Stereo::default(),
+        });
+        let mut step = |wheels: [bool; 4], up: f32, jump: bool| {
+            let mut commands = Vec::new();
+            sounds.update_traffic_landings(
+                &|index| {
+                    assert_eq!(index, 7);
+                    (wheels, up)
+                },
+                jump,
+                0.02,
+                &|_| true,
+                &mut commands,
+            );
+            commands
+        };
+        for _ in 0..10 {
+            assert!(step([true; 4], 1.0, false).is_empty());
+        }
+        assert!(step([false; 4], 0.95, false).is_empty());
+        let started = hits(&step([true; 4], 1.0, false), true);
+        assert!(!started.is_empty());
+        let now = hits(&step([true; 4], 1.0, false), false);
+        assert_eq!(now.len(), started.len());
+        assert!(now[0].2 > 0, "{now:?}");
+        assert!(step([false; 4], 0.5, true).len() >= now.len());
+        let both = step([false, false, true, true], 0.5, true);
+        assert!(hits(&both, true).len() > 1);
+        let pans: std::collections::BTreeSet<i32> = hits(&step([true; 4], 1.0, false), false)
+            .iter()
+            .map(|hit| hit.3)
+            .collect();
+        assert!(pans.len() > 1, "two channels: {pans:?}");
     }
 }
 
@@ -1714,6 +2269,7 @@ mod wired {
             speed: 10.0,
             horn: None,
             car_type: None,
+            velocity: [0.0; 2],
         }];
         let listener = Listener {
             position: [0.0, 0.0],
@@ -1738,9 +2294,8 @@ mod wired {
         assert_eq!(sounds.traffic_slots()[0], Some(0));
     }
 
-    /// Wired, a passing car's woosh binds its receiver at once (its place
-    /// and its export) and plays its pattern the next frame on the
-    /// receiver's channel 3.
+    /// Wired, a passing racer's woosh binds its receiver and begins at level
+    /// 0 at once, and takes the receiver's channel 3 the next frame.
     #[test]
     fn a_wired_woosh_waits_a_frame_for_its_channel() {
         let Ok(bundle) = std::fs::read("../nfsu2/GLOBAL/InGameCommon.bun") else {
@@ -1754,38 +2309,45 @@ mod wired {
             ..WorldSounds::default()
         };
         sounds.set_world(&[], Some(Arc::new(Patterns::parse(&bundle))));
-        let traffic = [TrafficSource {
-            shown: true,
+        let racers = [Some(RacerSource {
             position: [2.0, 3.0, 0.0],
-            speed: 0.0,
-            horn: None,
-            car_type: None,
-        }];
+            velocity: [-10.0, 0.0, 0.0],
+        })];
         let car = PlayerCar {
             position: [0.0; 3],
-            velocity: [20.0, 0.0],
+            velocity: [20.0, 0.0, 0.0],
             axis: [1.0, 0.0],
             forward_speed: 20.0,
             boosting: false,
         };
+        let payloads = |commands: &[Command]| -> Vec<Vec<i32>> {
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    Command::Start { payload, .. } | Command::Update { payload, .. } => {
+                        Some(payload.as_slice().to_vec())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
         let mut commands = Vec::new();
-        sounds.update_wooshes(&traffic, &[[-10.0, 0.0]], car, &|_| true, &mut commands);
-        assert!(commands.is_empty(), "{:?}", fields(&commands));
+        sounds.update_wooshes(&racers, None, car, 0.02, &|_| true, &mut commands);
+        let first = payloads(&commands);
+        assert!(!first.is_empty() && first.iter().all(|hit| hit[2] == 0));
         let sources = sounds.take_woosh_sources();
         let bound = sources[0].expect("the receiver is bound");
         assert!(bound.created && bound.level > 0, "{bound:?}");
         assert!(!sounds.take_woosh_sources()[0].unwrap().created);
-        sounds.update_wooshes(&[], &[], car, &|_| true, &mut commands);
-        let hits: Vec<Vec<i32>> = commands
-            .iter()
-            .filter_map(|command| match command {
-                Command::Start { payload, .. } => Some(payload.as_slice().to_vec()),
-                _ => None,
-            })
-            .collect();
-        assert!(!hits.is_empty());
+        let mut commands = Vec::new();
+        sounds.update_wooshes(&[], None, car, 0.02, &|_| true, &mut commands);
+        let hits = payloads(&commands);
+        assert_eq!(hits.len(), first.len());
         // Each hit's pan is the channel's plus its own offset (0 here).
-        assert!(hits.iter().all(|hit| hit[4] == 300), "{hits:?}");
+        assert!(
+            hits.iter().all(|hit| hit[2] > 0 && hit[4] == 300),
+            "{hits:?}"
+        );
     }
 
     /// S13 step 5 Task 2: a traffic car's stereo is rolled at its voice's
@@ -1818,6 +2380,7 @@ mod wired {
                 speed: 10.0,
                 horn: None,
                 car_type: Some(0x28),
+                velocity: [0.0; 2],
             })
             .collect();
         let listener = Listener {

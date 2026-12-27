@@ -89,6 +89,10 @@ const CURRENT_CAR: usize = 0xAD5B;
 const PICKUPS: usize = 0xAD76;
 const PICKUP_FLAGS: usize = 0x100;
 const MESSAGES: usize = 0xAE76;
+/// The maps' filter, a byte a key type, 0 for one left out (`+0x8869`,
+/// `0x5146A9`, `0x52939C`).
+const MAP_FILTER: usize = 0xC27F;
+const MAP_FILTER_BYTES: usize = 16;
 const OBJECTIVES: usize = 0xC28F;
 
 // Block 3: the options; the name at `+0xDDE`.
@@ -202,6 +206,7 @@ pub struct Profile {
     pub cars: Vec<Car>,
     pub current: u32,
     pub pickups: Vec<u8>,
+    pub map_filter: Vec<u8>,
     pub messages: Vec<u8>,
     pub objectives: Vec<u8>,
     /// The Career Difficulty option (`0x83AC30`), 0 to 2.
@@ -325,6 +330,7 @@ impl Profile {
             cars,
             current: word(CURRENT_CAR),
             pickups: raw(PICKUPS, PICKUP_FLAGS),
+            map_filter: raw(MAP_FILTER, MAP_FILTER_BYTES),
             messages: raw(MESSAGES, MESSAGE_WIRE_BYTES),
             objectives: raw(OBJECTIVES, OBJECTIVE_BYTES),
             difficulty: word(DIFFICULTY).min(2),
@@ -467,6 +473,17 @@ pub fn import(profile: &Profile, cx: &Context) -> Imported {
         values
     };
     let reputation = trimmed(profile.blocks.iter().map(|b| b.reputation).collect());
+    // The first wins the PC did not count (`+0xE4`), the crib's World Map's.
+    let counted = crate::career_progress::Career::replay(cat, &won).0;
+    let mut reputation_uncounted: Vec<u32> = counted
+        .blocks
+        .iter()
+        .zip(&profile.blocks)
+        .map(|(block, pc)| block.races.saturating_sub(pc.races))
+        .collect();
+    while reputation_uncounted.last() == Some(&0) {
+        reputation_uncounted.pop();
+    }
     let mut sponsors: Vec<u32> = profile
         .blocks
         .iter()
@@ -549,11 +566,13 @@ pub fn import(profile: &Profile, cx: &Context) -> Imported {
         // The PC's last list is not read: the first list is drawn whole.
         listed: Vec::new(),
         reputation,
+        reputation_uncounted,
         sponsors,
         shops_seen,
         shops_found,
         tournament: None,
         pickups,
+        map_hidden: crate::world_map::hidden_of(&profile.map_filter),
         messages: some_bytes(&profile.messages),
         objectives: some_bytes(&profile.objectives),
         garage,
@@ -780,6 +799,8 @@ mod tests {
         let (name, file) = profile_file().unwrap();
         assert_eq!(p.name.as_deref(), Some(name.as_str()));
         assert_eq!((p.bank, p.stage, p.records.len()), (104_949, 5, 215));
+        // Every type shown on its maps.
+        assert_eq!(p.map_filter, vec![1; MAP_FILTER_BYTES]);
         // Its Career Difficulty Medium (the file's 0xC747).
         assert_eq!(p.difficulty, 1);
         assert_eq!(p.cars.len(), 2);
@@ -842,6 +863,10 @@ mod tests {
         let save = &imported.save;
         assert_eq!(save.bank, Some(104_949));
         assert_eq!(save.career_stage, Some(5));
+        assert!(save.map_hidden.is_empty());
+        let mut crossed = p.clone();
+        crossed.map_filter[1] = 0;
+        assert_eq!(import(&crossed, &cx).save.map_hidden, vec![1]);
         let (name, _) = profile_file().unwrap();
         assert_eq!(save.name.as_deref(), Some(name.as_str()));
         assert_eq!(save.garage.len(), 2);
@@ -910,6 +935,13 @@ mod tests {
         let (career, _) = crate::career_progress::Career::replay(&catalogue, &save.won);
         eprintln!("replayed to stage {}", career.stage);
         assert!(career.stage >= 5, "{}", career.stage);
+        // Each stage's races as the PC counted them (`+0xE4`).
+        let career = career.with_uncounted(&save.reputation_uncounted);
+        let races = |blocks: &mut dyn Iterator<Item = u32>| blocks.collect::<Vec<u32>>();
+        assert_eq!(
+            races(&mut career.blocks.iter().map(|b| b.races)),
+            races(&mut p.blocks.iter().map(|b| b.races)),
+        );
         // Written, read back the same, and the game's check names nothing.
         let names = crate::save_names::Names::from_globalb_with_cars(&globalb, &models);
         let text = crate::savegame::write_with(save, Some(&names));

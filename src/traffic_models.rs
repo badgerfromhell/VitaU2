@@ -9,15 +9,11 @@
 //!
 //! A mesh a level of detail (R6, `tools/research-races/RACES.md`): the body
 //! `<CAR>_BODY_A` to `_D` (`0x634800`'s letter by the index; no traffic
-//! model has a `_D`, and the bus and fire truck no `_C`), placed by A's
-//! header matrix and A's `should_place` choice whichever level it is, as the
-//! racers' are (`player_car`, c0dc7a5; inferred: the original's use of the
-//! matrix is not traced, but every A carries one, some that would distort
-//! it if applied, the bus's determinant 25.9, and of the 43 bodies only the
-//! parcel van's B and C and the pickup's C pass `should_place` by their
-//! own, which roll them onto their side, while their vertices already stand
-//! in the car's frame within 0.31 m of their A's box), and the tyre at each
-//! wheel by the stock descriptors' aliases, `TIRE_FRONT_A` at level 0 and
+//! model has a `_D`, and the bus and fire truck no `_C`), where its file has
+//! it: the original's draw reads no matrix out of a solid (`0x5C5930`), and
+//! what the headers carry are the modellers' poses, the bus's of determinant
+//! 25.9, the parcel van's B and C rolled onto their side; and the tyre at
+//! each wheel by the stock descriptors' aliases, `TIRE_FRONT_A` at level 0 and
 //! `TIRE_FRONT_B` past it (descriptors 1551 to 1579: A, B, B, B), seated as
 //! the player's are (`player_car`), and fixed (ours: the original turns and
 //! steers them). A level whose body is absent keeps its tyres (`0x616740`:
@@ -47,6 +43,11 @@ pub struct Mesh {
     /// Levels 1 to 3 (B, C, D), each its body (none at D) and its tyres;
     /// level 0 is [`Mesh::triangles`].
     pub lower: [Vec<SourceTri>; 3],
+    /// The material (`0x134013`) most of A's body in the skin is made of,
+    /// and its faces, corners and texture coordinates, for the car's light
+    /// (`traffic_look::tint`, `traffic_look::brightness`).
+    pub paint: u32,
+    pub painted: Vec<([[f32; 3]; 3], [[f32; 2]; 3])>,
 }
 
 /// The tyre a level draws (descriptors 1551 to 1579, variant 0): the wheel's
@@ -81,6 +82,11 @@ pub fn level(size: i32) -> Option<usize> {
 /// The name a skin's texture has: `4DR_SEDAN_SKIN3`.
 pub fn skin_name(car: &str, skin: u8) -> String {
     format!("{car}_SKIN{skin}")
+}
+
+/// The name of a car's shadow on the ground (`0x638190`), in the same pack.
+pub fn shadow_name(car: &str) -> String {
+    format!("{car}_SHADOWIG")
 }
 
 /// The faces' light: the solid's vertex colour, held to the world pass's
@@ -176,16 +182,6 @@ pub fn build(
             }
         }
     };
-    let placed = |part: &gizmo_nfs::NfsMeshPart| {
-        let centroid = gizmo_nfs::placement::part_centroid(part);
-        let apply = gizmo_nfs::placement::should_place(&part.transform, &centroid);
-        let transform = part.transform;
-        move |point: [f32; 3]| gizmo_nfs::placement::place_point(&transform, point, apply)
-    };
-    // Every level's body by A's matrix and A's choice, never its own (the
-    // module's doc): the parcel van's B and C would roll onto their side by
-    // theirs and the pickup's C onto its side, grown.
-    let frame = placed(body);
     let mut lower: [Vec<SourceTri>; 3] = Default::default();
     for (level, (body, tyre)) in bodies.iter().zip(&tyres).enumerate() {
         let out = if level == 0 {
@@ -194,7 +190,7 @@ pub fn build(
             &mut lower[level - 1]
         };
         if let Some(body) = body {
-            add(body, &frame, out);
+            add(body, &|point| point, out);
         }
         let Some(tyre) = tyre else {
             continue;
@@ -256,6 +252,31 @@ pub fn build(
             Some((marker.hash, marker.position(), direction))
         })
         .collect();
+    let skin = slots[0];
+    let paint = body
+        .materials
+        .iter()
+        .max_by_key(|run| (run.hash.0 == skin, run.index_count))
+        .map_or(0, |run| run.shader.0);
+    let painted = body
+        .materials
+        .iter()
+        .filter(|run| run.hash.0 == skin && run.shader.0 == paint)
+        .filter_map(|run| {
+            body.indices
+                .get(run.index_offset..run.index_offset + run.index_count)
+        })
+        .flat_map(|run| run.chunks_exact(3))
+        .filter_map(|tri| {
+            let at = |k: usize| tri[k] as usize;
+            let corner = |k: usize| body.positions.get(at(k)).copied();
+            let texel = |k: usize| body.uvs.get(at(k)).copied();
+            Some((
+                [corner(0)?, corner(1)?, corner(2)?],
+                [texel(0)?, texel(1)?, texel(2)?],
+            ))
+        })
+        .collect();
     Ok(Mesh {
         triangles,
         slots,
@@ -263,16 +284,18 @@ pub fn build(
         high,
         lamps,
         lower,
+        paint,
+        painted,
     })
 }
 
 /// A texture's pass out of the pack that holds it (`0x5BCC30`'s bytes), or
 /// opaque when none does.
-pub fn pack_mode(packs: &[Vec<u8>], hash: u32) -> WorldAlphaMode {
+pub fn pack_mode(packs: &[impl AsRef<[u8]>], hash: u32) -> WorldAlphaMode {
     packs
         .iter()
         .find_map(|pack| {
-            let tpk = crate::world_tpk::parse_world_tpk(pack).ok()?;
+            let tpk = crate::world_tpk::parse_world_tpk(pack.as_ref()).ok()?;
             let entry = tpk.entry(hash)?;
             Some(
                 crate::world_semantics::PackBlend {
@@ -469,6 +492,53 @@ mod tests {
             "total        A {:4} B {:4} C {:4} D {:4}",
             totals[0], totals[1], totals[2], totals[3]
         );
+    }
+
+    /// Every traffic model's shadow is in `CARS/TEXTURES.BIN`, 128 by 64 and
+    /// black with the silhouette in its alpha, as the player's cars'; and
+    /// the material its body is lit through is in GLOBALB's table.
+    #[test]
+    fn every_model_has_its_shadow_and_its_paint() {
+        let (Ok(pack), Ok(globalb)) = (
+            std::fs::read(format!("{CARS}/TEXTURES.BIN")),
+            std::fs::read("../nfsu2/GLOBAL/GLOBALB.BUN"),
+        ) else {
+            return;
+        };
+        let directory = gizmo_nfs::Tpk::directory(&pack).expect("the car pack");
+        let materials = crate::car_materials::parse_material_table(&globalb);
+        let models = crate::traffic::models(&globalb);
+        assert_eq!(models.len(), 15);
+        for model in &models {
+            let hash = bstring_hash(&shadow_name(&model.name));
+            let entry = directory
+                .iter()
+                .find(|entry| entry.hash.0 == hash)
+                .unwrap_or_else(|| panic!("{}: no shadow", model.name));
+            let texture = gizmo_nfs::Tpk::decode_one(&pack, entry).expect("the shadow");
+            assert_eq!((texture.width, texture.height), (128, 64), "{}", model.name);
+            let texels = || texture.rgba.chunks_exact(4);
+            assert!(
+                texels().all(|t| t[0] < 16 && t[1] < 16 && t[2] < 16),
+                "{}",
+                model.name
+            );
+            let alpha = |x: usize, y: usize| texture.rgba[(y * 128 + x) * 4 + 3];
+            assert!(alpha(64, 32) > 128, "{}: clear in the middle", model.name);
+            assert!(alpha(0, 0) < 64, "{}: dark in the corner", model.name);
+            let geometry = std::fs::read(format!("{CARS}/{}/GEOMETRY.BIN", model.name)).unwrap();
+            let mesh = build(&model.name, &geometry, &model.wheels, &|_| {
+                WorldAlphaMode::OpaqueOrCutout
+            })
+            .unwrap();
+            assert!(
+                materials.iter().any(|material| material.hash == mesh.paint),
+                "{}: {:08X}",
+                model.name,
+                mesh.paint
+            );
+            assert!(mesh.painted.len() > 100, "{}", model.name);
+        }
     }
 
     /// Every skin a traffic record names is in `CARS/TEXTURES.BIN`.

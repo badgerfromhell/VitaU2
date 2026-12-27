@@ -19,11 +19,11 @@
 //! original's polygons alone 2 resets and 711 of 712 finished, against 7
 //! and 706 with the drawn walls. No one is the default since.
 //!
-//! The cook is unchanged (`cooked/v24` keeps the drawn walls, for the
+//! The cook is unchanged (every one still holds the drawn walls, for the
 //! racers): the filter is at the query, the same one the sweeps'
 //! original-only modes use (`keep_original`).
 
-use crate::region_geometry::PhysicsTri;
+use crate::region_geometry::{PhysicsTri, Triangles};
 
 /// Developer > Handling model > Drawn walls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +76,7 @@ pub fn is_drawn_wall(triangle: &PhysicsTri) -> bool {
 
 /// A query's candidates kept to the original's polygons, the drawn walls
 /// (and anything else not the original's) taken out, the order kept.
-pub fn keep_original(candidates: &mut Vec<usize>, triangles: &[PhysicsTri]) {
+pub fn keep_original(candidates: &mut Vec<usize>, triangles: &(impl Triangles + ?Sized)) {
     candidates.retain(|&index| {
         triangles
             .get(index)

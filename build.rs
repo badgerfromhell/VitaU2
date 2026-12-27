@@ -61,6 +61,8 @@ fn main() {
         PathBuf::from("src/vita_envmap.c"),
         // The cooked movies' hardware H.264 decoder (item 170).
         PathBuf::from("src/vita_avc.c"),
+        // The C heap's lock, in newlib's place (item 62).
+        PathBuf::from("src/vita_heap_lock.c"),
     ];
     let bridge_archive = out_dir.join("libnfsu2_vita_texture_bridge.a");
     let compiler = PathBuf::from(&vitasdk).join("bin/arm-vita-eabi-gcc");

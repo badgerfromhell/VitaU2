@@ -1,6 +1,6 @@
 [package]
 name = "nfsu2-vita-setup"
-version = "0.91.4"
+version = "0.92.3"
 edition = "2021"
 build = "build.rs"
 publish = false

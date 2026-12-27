@@ -229,6 +229,9 @@ pub struct Emitter {
     /// is 0). The event markers' icons and rings and the shops' have it;
     /// smoke and the car's effects do not.
     pub always: bool,
+    /// `+0x24`, `+0x28`: seconds a fired one runs (`0x48BC50`), and the
+    /// share it varies by; 0 until it is stopped.
+    pub duration: [f32; 2],
     /// `+0x34`, `+0x38`: particles a second, and the share it varies by.
     pub rate: [f32; 2],
     /// `+0x3C`, `+0x40`: seconds a particle lives, and its share.
@@ -295,6 +298,7 @@ impl Emitter {
             aspect: byte(0x1F).min(2),
             plane: byte(0x20) & 0x0F,
             always: byte(0x21) != 0,
+            duration: [f32_or(raw, 0x24), f32_or(raw, 0x28)],
             rate: [f32_or(raw, 0x34), f32_or(raw, 0x38)],
             life: [f32_or(raw, 0x3C), f32_or(raw, 0x40)],
             speed: [f32_or(raw, 0x44), f32_or(raw, 0x48)],
@@ -920,6 +924,13 @@ impl Effects {
     }
 }
 
+/// The quads at `own` kept in their order and the rest let go: a shop's
+/// view, which is the set and the car, keeps the car's of the frame's.
+pub fn keep<T>(quads: &mut Vec<T>, own: std::ops::Range<usize>) {
+    quads.truncate(own.end);
+    quads.drain(..own.start.min(quads.len()));
+}
+
 /// The atlas frame a particle shows (`0x492FD3..0x492FF0`): its birth's,
 /// on one every `ftol(1024 / fps)` of its ticks (`age x 1024`), wrapping;
 /// still with no frame rate.
@@ -1076,6 +1087,19 @@ fn f32_at(data: &[u8], at: usize) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shop's view (item 74): the world's quads before the car's and the
+    /// racers' after them go, the car's stay; a cover keeps none.
+    #[test]
+    fn a_shop_keeps_the_cars_own_quads() {
+        let mut quads = vec!["icon", "ring", "purge", "tube", "halo", "racer"];
+        keep(&mut quads, 2..5);
+        assert_eq!(quads, ["purge", "tube", "halo"]);
+        keep(&mut quads, 0..0);
+        assert!(quads.is_empty());
+        keep(&mut quads, 3..5);
+        assert!(quads.is_empty());
+    }
 
     /// Item 211's step 5: an atlas's frames at `+0x1B` a second, wrapping
     /// (`0x492FD3..0x492FF0`), not one pass over the life.

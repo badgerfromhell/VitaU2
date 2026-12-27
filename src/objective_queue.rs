@@ -1279,19 +1279,22 @@ mod tests {
         assert_eq!(m.outrun_ended(false, &mut |_| 0).words, [8, 4, 0x200]);
     }
 
+    /// The crib's notice mutes the performance, body and specialties
+    /// screens while no other shop is entered: in the crib, by its door
+    /// (type 0) or with none.
     #[test]
     fn the_crib_mutes_three_screens() {
         use crate::objective_progress::{notice, EnableGate};
         let mut m = Manager::default();
-        let career = EnableGate {
-            mode: 1,
-            ..EnableGate::default()
-        };
-        let (e, _) = notice(&mut m, 17, &career);
-        let latched = EnableGate {
-            special_shop_latch: e.special_shop_latch,
-            ..career
-        };
+        let (e, _) = notice(&mut m, 17, &EnableGate::career(0, None));
+        assert_eq!(e.special_shop_latch, 1);
+        let crib = EnableGate::career(e.special_shop_latch, Some((0, 0xC3B1)));
+        for code in [1, 2, 18] {
+            let (e, n) = notice(&mut m, code, &crib);
+            assert_eq!((e.effective, n.request), (17, None), "code {code}");
+            assert_eq!(e.special_shop_latch, 1);
+        }
+        let latched = EnableGate::career(e.special_shop_latch, None);
         for code in [1, 2, 18] {
             let (e, n) = notice(&mut m, code, &latched);
             assert_eq!((e.effective, n.request), (17, None), "code {code}");
@@ -1305,6 +1308,35 @@ mod tests {
             notice(&mut m, 15, &EnableGate::default()).1,
             Notice::default()
         );
+    }
+
+    /// The next shop's door clears the crib's latch (`0x524410` to
+    /// `0x524421`): its screen says its line again, and Megalow's
+    /// performance screen its own (`0x524428` to `0x524434`).
+    #[test]
+    fn a_shop_after_the_crib_says_its_line() {
+        use crate::objective_progress::{notice, EnableGate, SPECIAL_SHOP};
+        let mut m = Manager::default();
+        m.run_clock(TICKS_PER_SECOND);
+        // Performance is type 3, Body 2, Specialties 5 (`+0x50`).
+        for (code, kind, mask) in [(1, 3, 0x80_0000), (2, 2, 0x8), (18, 5, 0x200_0000)] {
+            let latch = notice(&mut m, 17, &EnableGate::career(0, None)).0;
+            let gate = EnableGate::career(latch.special_shop_latch, Some((kind, 0x1234)));
+            let (e, n) = notice(&mut m, code, &gate);
+            assert_eq!((e.effective, e.special_shop_latch), (code, 0));
+            assert_eq!(n.request.map(|r| r.words), Some(vec![2, 1, mask, 0x20]));
+        }
+        // Megalow's line is its own notice, with an hour of its own: said
+        // though a performance shop's was just now.
+        let megalow = EnableGate::career(1, Some((3, SPECIAL_SHOP)));
+        let (e, n) = notice(&mut m, 1, &megalow);
+        assert_eq!((e.effective, e.special_shop_latch), (0, 0));
+        assert_eq!(
+            n.request.map(|r| r.words),
+            Some(vec![2, 1, 0x40_0000, 0x20])
+        );
+        let (_, again) = notice(&mut m, 1, &megalow);
+        assert!(again.held && again.request.is_none());
     }
 
     #[test]

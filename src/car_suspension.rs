@@ -362,6 +362,17 @@ pub const SPIN_CAP: f32 = 250.0;
 /// gravity to 100 kN m (newton metres here).
 pub const WHEEL_TORQUE_CAP: f32 = 100_000.0;
 
+/// The share of a wheel's moment `turn` (its three parts, newton metres) the
+/// body takes: all of it up to the cap.
+pub fn moment_share(turn: [f32; 3]) -> f32 {
+    let size = turn.iter().map(|part| part * part).sum::<f32>().sqrt();
+    if size > WHEEL_TORQUE_CAP {
+        WHEEL_TORQUE_CAP / size
+    } else {
+        1.0
+    }
+}
+
 /// The car's rigid body and its wheels as its record ships them: the
 /// `CRigid` handed `record + 0x110` (research note O1, `tools/research-open/
 /// OPEN.md`; `o1_compare_spec.json`'s cars).
@@ -379,6 +390,20 @@ pub struct RigidSpec {
     /// `+0x120 + 0x30 i`: each wheel's centre in the model's frame, front
     /// left, front right, rear right, rear left.
     pub wheels: [[f32; 3]; 4],
+}
+
+/// What a landing's sound holds the four wheels' travel against
+/// (`0x47EF67`): the record at `+0x184` and on by an axle block a wheel, so
+/// the front axle's top travel, the rear's, then the next block's (4 cm, 5
+/// on the Supra) and the front tyre's load scale (about 1), the original's
+/// own reading.
+pub fn landing_spans(globalb: &[u8], car_name: &str) -> Option<[f32; 4]> {
+    let record = find_record(globalb, car_name)?;
+    let mut spans = [0.0; 4];
+    for (wheel, span) in spans.iter_mut().enumerate() {
+        *span = le_f32(globalb, record + 0x184 + 0x20 * wheel)?;
+    }
+    spans.iter().all(|&span| span > 0.0).then_some(spans)
 }
 
 /// One car's rigid body out of `GLOBALB.BUN` (the upgraded record when the

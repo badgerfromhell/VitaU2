@@ -9,6 +9,7 @@
 //! average (`0x500670`, `career_sponsor`); the cars open by the unlock
 //! table's column for the region (`0x513C50`, `career_dday::car_unlocked`);
 //! stage 6, the final race won, builds no list and no stage 7 (`0x527D30`);
-//! the final race's outro is `Scene15` won and `Scene16` lost, none on a
-//! replay (`0x513A50`, `movie_queue::race_outro`). This module holds the
+//! the final race's outro is `Scene15` won and `Scene16` lost, none when it
+//! was started from the crib's World Map (`+0xD27`, the table's `replay`;
+//! `0x513A50`, `movie_queue::race_outro`). This module holds the
 //! table's tests; the kernels live where the port already had them.

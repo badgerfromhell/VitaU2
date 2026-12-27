@@ -26,7 +26,12 @@
 //! (`0x5F770B`): in a race's first 5 s the driven wheels' mean slip over 0.5
 //! arms it, and its end under 0.5 triggers node 26 with the distance it
 //! covered. The purge accepted triggers node 15; a hit on traffic node 16
-//! at `min(size / 40, 1)` (a penalty: past 0.6 it banks negative).
+//! at `min(size / 40, 1)` (a penalty: past 0.6 it banks negative). The
+//! hydraulics (`0x56F9B0`, `car_hydraulics`): two corners or more pushed by
+//! the bounce this frame (`+0x408..0x40B`) trigger node 33, "Bounce", at
+//! most 20 times; corners rising or falling (`0x5ED470` 2 or 3) feed node
+//! 38, "Hydros", a quarter each, while no bounce is asked for (`0x5ED290`),
+//! which keeps a hopping car from hang time as well (`0x56F020`).
 //!
 //! **The refill** (`0x6016A0`): the banks' sum taken after the measurements
 //! and before the nodes update; while the refill is on (`0x89E7E7`, on in
@@ -36,9 +41,8 @@
 //!
 //! Ours: a contact's size is the speed into what was struck, as the drift's
 //! (`drift_score`); the car's underside is its origin's height over the
-//! ground less its height at rest; the draft is not measured (0), nor the
-//! hydraulics (nodes 33, 38). A shortcut (20) is the path file's zone of
-//! kind 11, paid the first time it is entered ([`Shortcuts`]); a best lap
+//! ground less its height at rest. A shortcut (20) is the path file's zone
+//! of kind 11, paid the first time it is entered ([`Shortcuts`]); a best lap
 //! (23) when the lap board shows one (`0x4AA497`). The head start
 //! (24) and the places gained (29 to 32) read the race's clock and place
 //! (`0x56F720`).
@@ -65,6 +69,9 @@ pub const HEAD_START: usize = 24;
 pub const J_TURN: usize = 25;
 pub const BURNOUT: usize = 26;
 pub const LEAPFROG: usize = 27;
+/// "Bounce" and "Hydros" (`0x56F9B0`).
+pub const BOUNCE: usize = 33;
+pub const HYDROS: usize = 38;
 pub const POWER_SLIDE: usize = 34;
 pub const HANG_TIME: usize = 35;
 pub const DRAFTING: usize = 36;
@@ -119,6 +126,10 @@ pub const BURNOUT_WINDOW: f32 = 5.0;
 pub const HEAD_START_FROM: f32 = 1.0;
 pub const HEAD_START_TO: f32 = 1.5;
 pub const HEAD_START_SPEED: f32 = 2.235_136_3;
+/// The least corners pushed for a bounce, and a moving corner's share of
+/// the hydraulics' input (`0x784D28`).
+pub const BOUNCE_CORNERS: u8 = 2;
+pub const HYDROS_SHARE: f32 = 0.25;
 /// A place gained to 4th or better: node 33 less the place (32 for the
 /// lead, 29 for 4th; the authored 28, 5th, is never reached).
 pub const PLACE_GAINED: usize = 33;
@@ -335,6 +346,12 @@ pub struct Input<'a> {
     pub purge: bool,
     /// The draft (`+0x4DC`).
     pub draft: f32,
+    /// The corners the hydraulics' bounce pushed this frame
+    /// (`+0x408..0x40B`), and those rising or falling (`0x5ED470` 2 or 3).
+    pub pushed: u8,
+    pub lifting: u8,
+    /// A bounce is asked for (`0x5ED290`).
+    pub bouncing: bool,
     /// The driven wheels' mean longitudinal slip, m/s.
     pub driven_slip: f32,
     /// Metres travelled, for a burnout's distance.
@@ -362,6 +379,11 @@ pub struct Input<'a> {
     /// The player in front at that lap (`+0x0A` 1; `0x56DD90` in a network
     /// or two-player race, which the port has none of).
     pub leading: bool,
+}
+
+/// How many corners are set.
+pub fn corners(set: [bool; 4]) -> u8 {
+    set.iter().map(|&on| u8::from(on)).sum()
 }
 
 /// A moment on the HUD's queue (`0x4C7E20`'s 44 bytes, `0x4C88E0`).
@@ -399,6 +421,12 @@ pub const TRICK_TYPE: u32 = 0x2775_4C7F;
 pub const ANIMATE: u32 = 0x5A8E_4EBE;
 pub const FADEOUT: u32 = 0xBCBF_CC87;
 pub const FADEOUT_CRASH: u32 = 0xA852_3938;
+/// `Tach_NOS_Gamebreaker` (the feature's `+0x48`), the "N2O" over the
+/// nitrous's arc, in `HUD_SingleRace` alone; its two scripts, a gain's and a
+/// loss's.
+pub const GLOW_OBJECT: u32 = 0xFE24_67E3;
+pub const GLOW: u32 = 0x0016_2438;
+pub const GLOW_2: u32 = 0x5E30_1EA9;
 /// The style feature's colours (`0x4F7F19`): `+0x60` (and `+0x64`) the
 /// package's green for a gain, `+0x68` red for a loss (`0x4AB87B`).
 pub const GAIN: [u8; 4] = [0xCA, 0xF4, 0x8A, 0xFF];
@@ -426,6 +454,9 @@ pub struct TrickHud {
     pub colour: [u8; 4],
     pub point_shown: bool,
     pub kind_shown: bool,
+    /// The glow and the moment it began: as the points' fade ends it sends
+    /// the message that runs `GLOW`, a loss's `GLOW_2`.
+    pub glow: Option<Script>,
 }
 
 impl TrickHud {
@@ -445,10 +476,53 @@ impl TrickHud {
     /// once more than 1 s has passed since it was stamped (0.5 s with
     /// others waiting), at once if it never was; an empty queue hides both
     /// texts once neither `animate` nor `fadeout` runs on the type.
+    /// While the glow runs no message is drawn and both texts are hidden.
     /// `length` gives an object's script's length in seconds, from the
-    /// package. Ours: the glow target (`+0x48`, `GLOW`, `GLOW_2`) is not
-    /// run, so it never defers.
-    pub fn step(&mut self, queue: &mut Vec<Message>, now: f32, length: &dyn Fn(u32, u32) -> f32) {
+    /// package. `points` is the feature's `+0x79`, a car whose bottle the
+    /// moments refill: without it the name alone is drawn, with no fade of
+    /// the points and so no glow.
+    pub fn step(
+        &mut self,
+        queue: &mut Vec<Message>,
+        now: f32,
+        length: &dyn Fn(u32, u32) -> f32,
+        points: bool,
+    ) {
+        if let Some(point) = self.point {
+            let script = match point.hash {
+                FADEOUT => GLOW,
+                FADEOUT_CRASH => GLOW_2,
+                _ => 0,
+            };
+            let at = point.at + length(TRICK_POINT, point.hash);
+            if script != 0
+                && now >= at
+                && length(GLOW_OBJECT, script) > 0.0
+                && self.glow.is_none_or(|glow| glow.at != at)
+            {
+                self.glow = Some(Script { hash: script, at });
+            }
+        }
+        self.messages(queue, now, length, points);
+        if self.glows(now, length).is_some() {
+            self.point_shown = false;
+            self.kind_shown = false;
+        }
+    }
+
+    /// The glow while it runs.
+    pub fn glows(&self, now: f32, length: &dyn Fn(u32, u32) -> f32) -> Option<Script> {
+        self.glow
+            .filter(|glow| Self::running(self.glow, GLOW_OBJECT, glow.hash, now, length))
+    }
+
+    fn messages(
+        &mut self,
+        queue: &mut Vec<Message>,
+        now: f32,
+        length: &dyn Fn(u32, u32) -> f32,
+        points: bool,
+    ) {
         if queue.is_empty() {
             if !Self::running(self.kind, TRICK_TYPE, ANIMATE, now, length)
                 && !Self::running(self.kind, TRICK_TYPE, FADEOUT, now, length)
@@ -459,8 +533,10 @@ impl TrickHud {
             return;
         }
         let chosen = queue.iter().position(|m| !m.held).unwrap_or(0);
-        if !Self::running(self.kind, TRICK_TYPE, FADEOUT, now, length) {
-            self.draw(&mut queue[chosen], now, length);
+        if !Self::running(self.kind, TRICK_TYPE, FADEOUT, now, length)
+            && self.glows(now, length).is_none()
+        {
+            self.draw(&mut queue[chosen], now, length, points);
         }
         let limit = if queue.len() > 1 { 0.5 } else { 1.0 };
         if queue[chosen]
@@ -474,7 +550,7 @@ impl TrickHud {
     /// `0x4AB780`: the texts and their colour, then `animate` on the first
     /// drawing and `fadeout` once the moment banked (or, not held, at
     /// once); the stamp.
-    fn draw(&mut self, m: &mut Message, now: f32, length: &dyn Fn(u32, u32) -> f32) {
+    fn draw(&mut self, m: &mut Message, now: f32, length: &dyn Fn(u32, u32) -> f32, points: bool) {
         let gain = !m.crash && m.score >= 0.0;
         self.colour = if gain { GAIN } else { LOSS };
         self.point_text = message_points(m);
@@ -485,7 +561,7 @@ impl TrickHud {
                     hash: ANIMATE,
                     at: now,
                 });
-                self.point_shown = true;
+                self.point_shown = points;
             }
             if !Self::running(self.kind, TRICK_TYPE, FADEOUT, now, length) {
                 self.kind = Some(Script {
@@ -499,15 +575,17 @@ impl TrickHud {
                 hash: FADEOUT,
                 at: now,
             });
-            let fade = if m.score < 0.0 {
-                FADEOUT_CRASH
-            } else {
-                FADEOUT
-            };
-            self.point = Some(Script {
-                hash: fade,
-                at: now,
-            });
+            if points {
+                let fade = if m.score < 0.0 {
+                    FADEOUT_CRASH
+                } else {
+                    FADEOUT
+                };
+                self.point = Some(Script {
+                    hash: fade,
+                    at: now,
+                });
+            }
             m.state = 5;
         }
         if m.stamp.is_none() {
@@ -649,9 +727,16 @@ impl Accumulator {
         &self.messages
     }
 
-    /// The HUD's frame (`0x4DA710`) over the queue.
-    pub fn show(&mut self, hud: &mut TrickHud, now: f32, length: &dyn Fn(u32, u32) -> f32) {
-        hud.step(&mut self.messages, now, length);
+    /// The HUD's frame (`0x4DA710`) over the queue; `points` as
+    /// [`TrickHud::step`]'s.
+    pub fn show(
+        &mut self,
+        hud: &mut TrickHud,
+        now: f32,
+        length: &dyn Fn(u32, u32) -> f32,
+        points: bool,
+    ) {
+        hud.step(&mut self.messages, now, length, points);
     }
 
     /// One frame (`0x6016A0`): the measurements, the sum, the HUD's queue
@@ -701,7 +786,7 @@ impl Accumulator {
             }
         }
         // Hang time (`0x56F020`).
-        if f.wheels_down == 0 && !f.body_contact && f.clearance > HANG_HEIGHT {
+        if f.wheels_down == 0 && !f.body_contact && !f.bouncing && f.clearance > HANG_HEIGHT {
             let running = self
                 .nodes
                 .get(HANG_TIME)
@@ -731,6 +816,13 @@ impl Accumulator {
             if let Some(index) = spin_step(&mut self.spin, f.yaw_rate, f.heading) {
                 self.trigger(index, 1.0, now);
             }
+        }
+        // The hydraulics (`0x56F9B0`).
+        if f.pushed >= BOUNCE_CORNERS {
+            self.act(BOUNCE, 1.0, now);
+        }
+        if f.lifting > 0 && !f.bouncing {
+            self.act(HYDROS, f32::from(f.lifting) * HYDROS_SHARE, now);
         }
         // The J-turn (`0x56FA60`).
         if f.wheels_down == 4 && f.contact.is_none_or(|(age, _)| age > J_CONTACT_AGE) {
@@ -943,6 +1035,57 @@ mod tests {
         crate::drift_score::styles(&globalb)
     }
 
+    /// A hopping car banks 25 points a push, at most twenty, and nothing on
+    /// Street X or a drag strip; two corners rising for a second make 12
+    /// points, and a moment under the record's least of 10 makes none.
+    #[test]
+    fn the_hydraulics_pay_the_bottle() {
+        let Some(styles) = table() else {
+            return;
+        };
+        let dt = 1.0 / 30.0;
+        let run = |mode: Mode, seconds: f32, make: &dyn Fn(usize) -> (u8, u8, bool)| {
+            let mut a = Accumulator::new(&styles, mode);
+            let mut paid = 0.0;
+            let frames = (seconds / dt).round() as usize;
+            for k in 0..frames + 30 {
+                let (pushed, lifting, bouncing) = if k < frames { make(k) } else { (0, 0, false) };
+                let input = Input {
+                    now: 1.0 + k as f32 * dt,
+                    dt,
+                    wheels_down: 4,
+                    pushed,
+                    lifting,
+                    bouncing,
+                    ..Input::default()
+                };
+                paid += a.frame(&input, true);
+            }
+            (a.total(), paid)
+        };
+        // A push every third frame, three of them.
+        let hop = |k: usize| (if k % 3 == 0 { 2 } else { 0 }, 2, true);
+        let (total, paid) = run(Mode::FreeRoam, 0.3, &hop);
+        assert_eq!(total, 75.0);
+        assert!((paid - 75.0 / REFILL_POINTS * REFILL_SCALE).abs() < 1e-5);
+        // Held to 20 moments.
+        assert_eq!(run(Mode::FreeRoam, 10.0, &hop).0, 500.0);
+        // One corner's push is no bounce; a drag keeps Hydros alone; Street
+        // X neither.
+        assert_eq!(run(Mode::FreeRoam, 1.0, &|_| (1, 0, true)).0, 0.0);
+        assert_eq!(run(Mode::Drag, 1.0, &hop).0, 0.0);
+        assert_eq!(run(Mode::StreetX, 1.0, &hop).0, 0.0);
+        let rise = |_: usize| (0, 2, false);
+        for mode in [Mode::FreeRoam, Mode::Sprint, Mode::Drag] {
+            let (total, _) = run(mode, 1.0, &rise);
+            assert!((12.0..=13.0).contains(&total), "{mode:?} {total}");
+        }
+        // The slew's 0.4 s to the top on two corners: under 10 points.
+        assert_eq!(run(Mode::FreeRoam, 0.4, &rise).0, 0.0);
+        // All four over it.
+        assert!(run(Mode::FreeRoam, 0.6, &|_| (0, 4, false)).0 >= 10.0);
+    }
+
     /// A discrete moment banks at once; the banks' growth pays the bottle
     /// a hundredth of a fill each 15 points; a traffic hit past 0.6 takes
     /// it back.
@@ -1030,12 +1173,13 @@ mod tests {
         assert_eq!(message_points(&drift), "+1,500");
     }
 
-    /// The package's scripts: `animate` 600 ms, the fades 900 ms.
+    /// The package's scripts: `animate` 600 ms, the fades 900 ms, the
+    /// glows 800 ms.
     fn lengths(_object: u32, script: u32) -> f32 {
-        if script == ANIMATE {
-            0.6
-        } else {
-            0.9
+        match script {
+            ANIMATE => 0.6,
+            GLOW | GLOW_2 => 0.8,
+            _ => 0.9,
         }
     }
 
@@ -1057,24 +1201,24 @@ mod tests {
     fn a_banked_moment_animates_fades_and_leaves_after_a_second() {
         let mut hud = TrickHud::default();
         let mut queue = vec![moment(15, 100.0, false, 3)];
-        hud.step(&mut queue, 10.0, &lengths);
+        hud.step(&mut queue, 10.0, &lengths, true);
         assert!(hud.kind_shown && hud.point_shown);
         assert_eq!(hud.kind.unwrap().hash, ANIMATE);
         assert_eq!(hud.point_text, "+100");
         assert_eq!(hud.colour, GAIN);
         assert_eq!(queue[0].stamp, Some(10.0));
         // The next frame it banked: the fade on both.
-        hud.step(&mut queue, 10.05, &lengths);
+        hud.step(&mut queue, 10.05, &lengths, true);
         assert_eq!(hud.kind.unwrap().hash, FADEOUT);
         assert_eq!(hud.point.unwrap().hash, FADEOUT);
         assert_eq!(queue[0].state, 5);
         // Kept to 1 s from the stamp, strictly over it gone.
-        hud.step(&mut queue, 11.0, &lengths);
+        hud.step(&mut queue, 11.0, &lengths, true);
         assert_eq!(queue.len(), 1);
-        hud.step(&mut queue, 11.01, &lengths);
+        hud.step(&mut queue, 11.01, &lengths, true);
         assert!(queue.is_empty());
         // The fade has ended: hidden.
-        hud.step(&mut queue, 11.01, &lengths);
+        hud.step(&mut queue, 11.01, &lengths, true);
         assert!(!hud.kind_shown && !hud.point_shown);
     }
 
@@ -1082,10 +1226,10 @@ mod tests {
     fn a_loss_is_red_and_fades_as_a_crash() {
         let mut hud = TrickHud::default();
         let mut queue = vec![moment(16, -50.0, false, 4)];
-        hud.step(&mut queue, 1.0, &lengths);
+        hud.step(&mut queue, 1.0, &lengths, true);
         assert_eq!(hud.colour, LOSS);
         assert_eq!(hud.point_text, "-50");
-        hud.step(&mut queue, 1.05, &lengths);
+        hud.step(&mut queue, 1.05, &lengths, true);
         assert_eq!(hud.point.unwrap().hash, FADEOUT_CRASH);
         assert_eq!(hud.kind.unwrap().hash, FADEOUT);
     }
@@ -1100,13 +1244,13 @@ mod tests {
             let now = frame as f32 / 30.0;
             queue[0].stamp = None;
             queue[0].state = 0;
-            hud.step(&mut queue, now, &lengths);
+            hud.step(&mut queue, now, &lengths, true);
             assert_eq!(queue.len(), 1);
             assert_eq!(hud.kind.unwrap().hash, ANIMATE);
         }
         // A J-turn banks meanwhile: drawn first, the slide waits.
         queue.push(moment(25, 300.0, false, 3));
-        hud.step(&mut queue, 2.0, &lengths);
+        hud.step(&mut queue, 2.0, &lengths, true);
         assert_eq!(hud.kind_hash, 0x1000 + 25);
     }
 
@@ -1114,15 +1258,81 @@ mod tests {
     fn a_moment_that_arrives_during_a_fade_is_dropped() {
         let mut hud = TrickHud::default();
         let mut queue = vec![moment(15, 100.0, false, 3)];
-        hud.step(&mut queue, 0.0, &lengths);
-        hud.step(&mut queue, 0.05, &lengths);
+        hud.step(&mut queue, 0.0, &lengths, true);
+        hud.step(&mut queue, 0.05, &lengths, true);
         assert_eq!(hud.kind.unwrap().hash, FADEOUT);
         queue.clear();
         // Never drawn while the fade runs, so never stamped: it leaves.
         queue.push(moment(25, 300.0, false, 3));
-        hud.step(&mut queue, 0.5, &lengths);
+        hud.step(&mut queue, 0.5, &lengths, true);
         assert!(queue.is_empty());
         assert_eq!(hud.point_text, "+100");
+    }
+
+    /// The points' fade ends in the glow, 0.9 s on, green for a gain and
+    /// the loss's own for a loss; while it runs nothing else is drawn and a
+    /// message that arrives leaves. A car whose bottle nothing refills shows
+    /// the name alone and never glows.
+    #[test]
+    fn the_points_end_in_the_glow() {
+        for (score, glow) in [(100.0, GLOW), (-50.0, GLOW_2)] {
+            let mut hud = TrickHud::default();
+            let mut queue = vec![moment(15, score, false, 3)];
+            for now in [0.0, 0.05, 0.9] {
+                hud.step(&mut queue, now, &lengths, true);
+                assert_eq!(hud.glows(now, &lengths), None, "{now}");
+            }
+            hud.step(&mut queue, 1.0, &lengths, true);
+            let running = hud.glows(1.0, &lengths).unwrap();
+            assert_eq!((running.hash, running.at), (glow, 0.05 + 0.9));
+            queue.clear();
+            queue.push(moment(25, 300.0, false, 3));
+            hud.step(&mut queue, 1.1, &lengths, true);
+            assert!(!hud.kind_shown && !hud.point_shown && queue.is_empty());
+            // Once, whatever comes after.
+            hud.step(&mut queue, 1.8, &lengths, true);
+            assert_eq!(hud.glows(1.8, &lengths), None);
+            hud.step(&mut queue, 5.0, &lengths, true);
+            assert_eq!(hud.glows(5.0, &lengths), None);
+        }
+        let mut hud = TrickHud::default();
+        let mut queue = vec![moment(15, 100.0, false, 3)];
+        hud.step(&mut queue, 0.0, &lengths, false);
+        assert!(hud.kind_shown && !hud.point_shown);
+        for frame in 1..60 {
+            let now = frame as f32 / 20.0;
+            hud.step(&mut queue, now, &lengths, false);
+            assert!(!hud.point_shown && hud.glows(now, &lengths).is_none());
+        }
+    }
+
+    /// The scripts and the glow's in the package.
+    #[test]
+    fn the_glow_is_the_packages() {
+        let Some(package) =
+            crate::feng::rest_check::package("GLOBAL/InGameFreeRoam.bun", "HUD_SingleRace.fng")
+        else {
+            return;
+        };
+        let object = |hash: u32| {
+            package
+                .objects
+                .iter()
+                .find(|object| object.hash == hash)
+                .unwrap()
+        };
+        for script in [GLOW, GLOW_2] {
+            let length = object(GLOW_OBJECT).script(script).unwrap().length;
+            assert_eq!((length, lengths(GLOW_OBJECT, script)), (800, 0.8));
+        }
+        for (script, message) in [(FADEOUT, 0x033B_7534), (FADEOUT_CRASH, 0xBFED_9EA5)] {
+            let script = object(TRICK_POINT).script(script).unwrap();
+            assert_eq!(script.length, 900);
+            assert!(script
+                .events
+                .iter()
+                .any(|event| event.message == message && event.time == 900));
+        }
     }
 
     fn neighbour(gap: f32, relative_speed: f32) -> Neighbour {

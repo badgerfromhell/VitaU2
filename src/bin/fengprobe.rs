@@ -34,10 +34,48 @@
 //! `career_crib_map`), `--cribmap ROW[,PAGE]` on `FRONTEND/FrontB.lzc`'s
 //! `UI_CareerWorldMap.fng`, stages 1 to 3 latched, the row's map zoomed
 
+//!
+//! or the dyno's Chart as a run fills it (item 80, `dyno_screens`), its
+//! curves a made-up engine's, `--dyno PROGRESS` on
+//! `GLOBAL/InGamePerformanceTuning.bun`'s `UI_PerformanceDyno_Chart.fng`,
+//! or its Results, `--dyno 1` on `UI_PerformanceDyno_Results.fng`; or one
+//! of the tuning's four setting screens (`tuning_screens`), `--tuning
+//! CATEGORY[,CURRENT[,PRESSES]]` on the same bundle's package for it, a
+//! 240SX with every Extreme part, the CURRENT row (or curve point) moved
+//! PRESSES steps up (below 0 down); `--metric` for its units
+
 #![allow(dead_code)]
 
+#[allow(dead_code)]
+#[path = "../car_aero.rs"]
+mod car_aero;
+#[allow(dead_code)]
+#[path = "../car_body.rs"]
+mod car_body;
+#[allow(dead_code)]
+#[path = "../car_driveline.rs"]
+mod car_driveline;
+#[path = "../car_dyno.rs"]
+mod car_dyno;
+#[allow(dead_code)]
+#[path = "../car_markers.rs"]
+mod car_markers;
 #[path = "../car_materials.rs"]
 mod car_materials;
+#[allow(dead_code)]
+#[path = "../car_parts_db.rs"]
+mod car_parts_db;
+#[path = "../car_ratings.rs"]
+mod car_ratings;
+#[allow(dead_code)]
+#[path = "../car_suspension.rs"]
+mod car_suspension;
+#[allow(dead_code)]
+#[path = "../car_tuning.rs"]
+mod car_tuning;
+#[allow(dead_code)]
+#[path = "../car_upgrades.rs"]
+mod car_upgrades;
 #[path = "../career.rs"]
 #[allow(dead_code)]
 mod career;
@@ -45,6 +83,8 @@ mod career;
 mod career_crib_map;
 #[path = "../crc32.rs"]
 mod crc32;
+#[path = "../dyno_screens.rs"]
+mod dyno_screens;
 #[allow(dead_code)]
 #[path = "../fe_screen_sounds.rs"]
 mod fe_screen_sounds;
@@ -115,8 +155,20 @@ mod race_stats;
 #[allow(dead_code)]
 mod rear_zones;
 #[allow(dead_code)]
+#[path = "../shop_prices.rs"]
+mod shop_prices;
+#[allow(dead_code)]
 #[path = "../shops.rs"]
 mod shops;
+/// `car_upgrades`' race modes, which would pull the races in: the probe's
+/// car is tuned for none.
+mod test_track {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {}
+    pub fn race_mode(_: &mut [u8], _: Mode, _: &[f32], _: usize) -> Option<usize> {
+        None
+    }
+}
 #[path = "../sms_data.rs"]
 #[allow(dead_code)]
 mod sms_data;
@@ -139,6 +191,10 @@ mod spec_json;
 #[path = "../test_panel.rs"]
 mod test_panel;
 #[allow(dead_code)]
+#[path = "../tuning_menu.rs"]
+mod tuning_menu;
+#[path = "../tuning_screens.rs"]
+mod tuning_screens;
 #[path = "../world_map.rs"]
 mod world_map;
 #[path = "../world_texture_decode.rs"]
@@ -523,6 +579,7 @@ fn main() {
     // Changes as `fengrender.py`'s arguments: --only OBJ, --hide OBJ,
     // --tex OBJ=TEXTURE, --text OBJ=TEXT, --rot OBJ=DEG, --color OBJ=R,G,B,
     // --alpha OBJ=A, --uv OBJ=U0,V0,U1,V1, --script OBJ=SCRIPT@MS,
+    // --pos OBJ=X,Y, --size OBJ=W,H, --tint OBJ=R,G,B,
     // --message HEX@MS, or a file of them after --args.
     let mut specs = args[4..].to_vec();
     if let Some(at) = specs.iter().position(|a| a == "--args") {
@@ -582,6 +639,20 @@ fn main() {
                 let c = floats(rest);
                 if c.len() >= 3 {
                     changes.object(object).colour = Some([c[0] as u8, c[1] as u8, c[2] as u8, 255]);
+                }
+            }
+            // A position, a size or a colour by the object's name or hash.
+            "--pos" | "--size" | "--tint" => {
+                let hash = match u32::from_str_radix(object, 16) {
+                    Ok(hash) if object.len() == 8 => hash,
+                    _ => feng::feng_hash(object),
+                };
+                let change = changes.by_hash.entry(hash).or_default();
+                match (flag, &floats(rest)[..]) {
+                    ("--pos", &[x, y]) => change.position = Some([x, y]),
+                    ("--size", &[w, h]) => change.size = Some([w, h]),
+                    (_, &[r, g, b]) => change.colour = Some([r as u8, g as u8, b as u8, 255]),
+                    _ => {}
                 }
             }
             "--uv" => {
@@ -1014,6 +1085,7 @@ fn main() {
                 tints: [None; 3],
                 shift: None,
                 drift_angle: number(7),
+                clock: 0.0,
             },
             &strings,
         );
@@ -1053,6 +1125,8 @@ fn main() {
             heat: number(9).unwrap_or(0.0),
             heat_height: 256.0,
             message: None,
+            redline_blink: None,
+            clock: 0.0,
         };
         changes = feng::hud::drag_changes(&gauges, &package, &strings);
         changes.only = Some(
@@ -1179,11 +1253,15 @@ fn main() {
             .unwrap_or(0)
             .min(5);
         let view = world_map::View::row(&world_map::ZOOM_ROWS[row]);
+        // The drag and the Body shop crossed out of the maps.
+        let crossed = [0x40C9_1BA7, 0x40C7_F697];
         let line = |icon: &str, tint: [u8; 3], label: u32, sponsor: bool| feng::LegendLine {
             icon: feng::feng_hash(icon),
             tint,
             label: strings.get(label).unwrap_or("?").to_string(),
             sponsor,
+            hidden: crossed.contains(&label),
+            faded: crossed.contains(&label),
         };
         changes = feng::world_map_screen(
             &package,
@@ -1205,11 +1283,17 @@ fn main() {
                 triggers: ["L".to_string(), "R".to_string()],
                 buttons: [
                     "X GPS or Teleport".to_string(),
-                    "Sticks: cursor, zoom".to_string(),
+                    format!(
+                        "SELECT {}",
+                        strings.get(world_map::filter_words(false)).unwrap_or("?")
+                    ),
                     "CIRCLE Back".to_string(),
+                    "Sticks: cursor, zoom".to_string(),
+                    format!("SQUARE {}", strings.label("DEACTIVATE_GPS").unwrap_or("?")),
                 ],
                 // No touch in a still.
-                keys: [0; 3],
+                keys: [0; 5],
+                row_key: 0,
             },
             400.0,
         );
@@ -1466,6 +1550,110 @@ fn main() {
     {
         changes = outrun_hud::prompt_changes(ms);
     }
+    // The tuning's setting screens: `--tuning CATEGORY[,CURRENT[,PRESSES]]`.
+    if let Some(spec) = specs
+        .windows(2)
+        .find(|pair| pair[0] == "--tuning")
+        .map(|pair| pair[1].clone())
+    {
+        let mut parts = spec.split(',');
+        let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+        let mut number = || parts.next().and_then(|n| n.parse::<i32>().ok());
+        let (current, presses) = (number().unwrap_or(0) as usize, number().unwrap_or(0));
+        let category = tuning_menu::Category::ALL
+            .into_iter()
+            .find(|category| {
+                format!("{category:?}")
+                    .to_ascii_lowercase()
+                    .starts_with(&name)
+            })
+            .expect("a tuning category");
+        let metric = specs.iter().any(|arg| arg == "--metric");
+        let globalb = read(root, "GLOBAL/GLOBALB.BUN").expect("GLOBALB");
+        let shop = car_upgrades::Shop::parse(&globalb).expect("the shop");
+        let mut fitted = shop.fit(&car_upgrades::Levels([3; 9])).parts;
+        shop.fit_aero(&mut fitted, [3; 4], false);
+        let mut tuner = car_tuning::Tuner::for_car(
+            &globalb,
+            "240SX",
+            &shop.fit_parts(fitted),
+            car_tuning::Setup::default(),
+        )
+        .expect("the tuner");
+        tuner.metric = metric;
+        let mut widgets = tuning_menu::Widgets::default();
+        let rows = tuning_menu::rows(&tuner, category, &strings);
+        let row = &rows[current.min(rows.len() - 1)];
+        for _ in 0..presses.abs() {
+            widgets.step(&mut tuner, row.setting, row.point, presses.signum());
+        }
+        let rows = tuning_menu::rows(&tuner, category, &strings);
+        for row in &rows {
+            println!("{row:?}");
+        }
+        let focus = tuning_screens::Focus {
+            selected: current,
+            first: tuning_screens::first_row(0, current, tuning_screens::visible(category)),
+            point: current,
+            nitrous: widgets.nitrous(&tuner),
+            // The highlight at its brightest.
+            pulse_ms: 600.0,
+        };
+        let filled =
+            || tuning_screens::changes(&package, category, &rows, &focus, metric, &fonts, &strings);
+        // What a frame of the page costs to lay out.
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            std::hint::black_box(feng::quads(&package, &filled(), &fonts, &strings));
+        }
+        println!("{:.0} us a frame", started.elapsed().as_secs_f64() * 5000.0);
+        changes = filled();
+    }
+    // The dyno's two pages: `--dyno PROGRESS`.
+    let mut dyno_lines = Vec::new();
+    if let Some(progress) = specs
+        .windows(2)
+        .find(|pair| pair[0] == "--dyno")
+        .map(|pair| pair[1].parse::<f32>().unwrap_or(1.0))
+    {
+        let engine = |scale: f64| car_dyno::Engine {
+            idle: 800.0,
+            redline: 7500.0,
+            limiter: 8000.0,
+            curve: [0.20, 0.24, 0.28, 0.31, 0.33, 0.33, 0.31, 0.28, 0.24].map(|t| t * scale),
+        };
+        let run = car_dyno::Results {
+            top_speed: 60.0,
+            zero_to_60: 6.5,
+            zero_to_100: 15.25,
+            peak_torque: 0.33,
+            peak_torque_rpm: 5200.0,
+            peak_power: 210.0,
+            peak_power_rpm: 7100.0,
+            ..Default::default()
+        };
+        if package.name.eq_ignore_ascii_case(dyno_screens::RESULTS) {
+            let bars = [0.6, 0.45, 0.3];
+            changes = dyno_screens::results(
+                &package,
+                false,
+                Some(&run),
+                None,
+                Some(&run),
+                bars,
+                &strings,
+            );
+        } else {
+            changes = dyno_screens::chart(false, progress, Some(&run), &strings);
+            dyno_screens::curves(
+                &car_dyno::chart(&engine(1.0), false),
+                Some(&car_dyno::chart(&engine(0.7), false)),
+                false,
+                progress,
+                |a, b, colour| dyno_lines.push((a, b, colour)),
+            );
+        }
+    }
     if layers.is_empty() || specs.iter().all(|arg| arg != "--shoot" && arg != "--sms") {
         layers.clear();
         layers.push((package.clone(), changes.clone()));
@@ -1515,6 +1703,18 @@ fn main() {
             continue;
         }
         frame.quad(quad, texture);
+    }
+    for (a, b, [red, green, blue, alpha]) in dyno_lines {
+        let steps = (b[0] - a[0]).abs().max((b[1] - a[1]).abs()).ceil().max(1.0);
+        let share = f32::from(alpha) / 255.0;
+        for step in 0..=steps as usize {
+            let t = step as f32 / steps;
+            let at = [0, 1].map(|k| (a[k] + (b[k] - a[k]) * t) as usize);
+            let under = &mut frame.rgb[at[1] * W + at[0]];
+            for (channel, over) in under.iter_mut().zip([red, green, blue]) {
+                *channel += (f32::from(over) - *channel) * share;
+            }
+        }
     }
     write_png(&args[3], &frame.rgb);
     println!(

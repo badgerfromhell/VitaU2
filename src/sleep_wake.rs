@@ -55,6 +55,8 @@ struct Slot {
     mode: i32,
     /// Where the next read or write lands, as the calls moved it.
     pos: i64,
+    /// Whether any byte of it was read or written.
+    used: bool,
     /// [`Table::epoch`] when the handle was opened or last reopened.
     epoch: u32,
     len: u16,
@@ -67,6 +69,7 @@ const FREE: Slot = Slot {
     flags: 0,
     mode: 0,
     pos: 0,
+    used: false,
     epoch: 0,
     len: 0,
     path: [0; PATH_BYTES],
@@ -157,6 +160,15 @@ impl Table {
     pub fn moved(&mut self, uid: i32, bytes: i64) {
         if let Some(index) = self.find(uid) {
             self.slots[index].pos = self.slots[index].pos.saturating_add(bytes);
+            self.slots[index].used = true;
+        }
+    }
+
+    /// `uid` read or written at a place of the call's own, which moves
+    /// nothing.
+    pub fn touched(&mut self, uid: i32) {
+        if let Some(index) = self.find(uid) {
+            self.slots[index].used = true;
         }
     }
 
@@ -165,6 +177,16 @@ impl Table {
         if let Some(index) = self.find(uid) {
             self.slots[index].pos = at;
         }
+    }
+
+    /// The path of a handle opened to read with nothing read of it, which
+    /// closed now was opened for nothing (`file_census::Unread`).
+    pub fn unread(&self, uid: i32) -> Option<&[u8]> {
+        /// `SCE_O_WRONLY`, which `SCE_O_RDWR` holds too.
+        const WRITES: i32 = 2;
+        let slot = &self.slots[self.find(uid)?];
+        (!slot.used && slot.flags & WRITES == 0)
+            .then(|| &slot.path[..usize::from(slot.len).min(PATH_BYTES)])
     }
 
     /// A wake: every handle opened before it may be gone.
@@ -311,6 +333,13 @@ pub fn noted(uid: i32, path: &[u8], flags: i32, mode: i32) {
     lock(&TABLE).opened(uid, path, flags, mode);
 }
 
+/// Hands `note` [`Table::unread`]'s path on the run's table, if any.
+pub fn if_unread(uid: i32, note: impl FnOnce(&[u8])) {
+    if let Some(path) = lock(&TABLE).unread(uid) {
+        note(path);
+    }
+}
+
 /// [`Table::closed`] on the run's table.
 pub fn forget(uid: i32) -> i32 {
     lock(&TABLE).closed(uid)
@@ -319,6 +348,11 @@ pub fn forget(uid: i32) -> i32 {
 /// [`Table::moved`] on the run's table.
 pub fn moved(uid: i32, bytes: i64) {
     lock(&TABLE).moved(uid, bytes);
+}
+
+/// [`Table::touched`] on the run's table.
+pub fn touched(uid: i32) {
+    lock(&TABLE).touched(uid);
 }
 
 /// [`Table::placed`] on the run's table.
@@ -717,6 +751,26 @@ mod tests {
         card.sleep();
         lock(&table).resumed();
         assert_eq!(card.read(&table, uid, 3).unwrap(), b"789");
+    }
+
+    /// A handle opened to read and never read is told from one read, by its
+    /// position or at a place of the call's own, and from one to write.
+    #[test]
+    fn a_handle_never_read_is_told() {
+        let mut table = Table::new();
+        table.opened(1, b"ux0:a", 1, 0);
+        assert_eq!(table.unread(1), Some(&b"ux0:a"[..]));
+        // Its length asked and its place sought, as a whole read starts.
+        table.placed(1, 0);
+        assert_eq!(table.unread(1), Some(&b"ux0:a"[..]));
+        table.moved(1, 16);
+        table.placed(1, 0);
+        assert_eq!(table.unread(1), None);
+        table.opened(2, b"ux0:b", 1, 0);
+        table.touched(2);
+        assert_eq!(table.unread(2), None);
+        table.opened(3, b"ux0:c", 2, 0);
+        assert_eq!((table.unread(3), table.unread(4)), (None, None));
     }
 
     #[test]

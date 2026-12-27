@@ -495,7 +495,8 @@ mod batches {
     /// The reflection draws the room again, so the draws it costs are the
     /// room's batches, opaque and lit, and the platform's base's one: the
     /// set's two worlds stay a few dozen batches (`PaintShop01`: the room's
-    /// 2,735 faces, the base's 144 and the floor's 840).
+    /// 2,735 faces, the base's 144 and the floor's 1,800, its three discs'
+    /// 480 each and the ground's 360).
     #[test]
     fn the_sets_two_worlds_are_a_few_dozen_batches() {
         let Ok(bytes) = std::fs::read("../nfsu2/FRONTEND/PLATFORMS/PaintShop01.BIN") else {
@@ -518,9 +519,18 @@ mod batches {
         assert_eq!(room.triangles, 2735);
         assert_eq!(base.triangles, 144);
         assert!(base.batches.len() <= 8, "{} batches", base.batches.len());
-        assert_eq!(floor.triangles, 840);
+        assert_eq!(floor.triangles, 1800);
         assert!(room.batches.len() < 120, "{} batches", room.batches.len());
         assert!(floor.batches.len() < 40, "{} batches", floor.batches.len());
+        // What `DISC02` and `DISC03` cost over `DISC01`: a few draws.
+        let one: Vec<_> = set
+            .floor_apart
+            .iter()
+            .chain(&set.discs[0])
+            .cloned()
+            .collect();
+        let one = crate::region_cook::prepare_retained_world(&one).expect("one disc");
+        assert!(floor.batches.len() <= one.batches.len() + 6);
     }
 }
 
@@ -598,6 +608,111 @@ mod sets {
                 std::fs::create_dir_all(&dir).expect("the directory");
                 std::fs::write(format!("{dir}/set_{name}.bmp"), reflected.bmp()).expect("an image");
             }
+        }
+    }
+
+    /// The crib's Car Select on a locked slot (`career_car_select`): the
+    /// padlock on the disc in front, after a step RIGHT and after a second,
+    /// lit by the crib's lights as `main.rs`'s `GarageView::padlock` lights
+    /// it, drawn before the floor.
+    #[test]
+    fn a_locked_slot_shows_its_padlock() {
+        use crate::{car_envmap, car_light, car_materials, showroom};
+        const ROOT: &str = "../nfsu2";
+        let (Ok(bytes), Ok(raw), Ok(globalb)) = (
+            std::fs::read(format!("{ROOT}/FRONTEND/PLATFORMS/Crib01.BIN")),
+            std::fs::read(format!("{ROOT}/FRONTEND/FrontB.lzc")),
+            std::fs::read(format!("{ROOT}/GLOBAL/GLOBALB.BUN")),
+        ) else {
+            return;
+        };
+        let frontb = gizmo_nfs::compression::decompress(&raw).expect("FrontB");
+        let (global, _) = crate::region_cook::load_global_texture_packs(ROOT);
+        let set = ShopSet::parse("Crib01", &bytes, None, &global, None).expect("the crib");
+        let lock = shop_set::Lock::parse(&frontb).expect("LOCK");
+        let view = garage_views::DEFAULT[0];
+        let horizontal = (view.fov * 78.67 / 71.52).to_radians();
+        let vertical = 2.0 * ((horizontal * 0.5).tan() * 544.0 / 960.0).atan();
+        let camera = Camera::look_at(view.eye, view.look, vertical, 960.0 / 544.0);
+        let heading = view.turntable.to_radians();
+        let (sin, cos) = heading.sin_cos();
+        let harmonic = car_light::car_harmonic_keys(
+            &shop_set::lights_for(&shop_set::set_lights(&frontb), "Crib01").expect("its lights"),
+            &car_light::Frame {
+                forward: camera.forward,
+                left: camera.right.map(|axis| -axis),
+                up: camera.up,
+            },
+            &car_light::Frame {
+                forward: [cos, sin, 0.0],
+                left: [-sin, cos, 0.0],
+                up: [0.0, 0.0, 1.0],
+            },
+            [0.0; 3],
+            &[],
+            &car_light::Scales::ORIGINAL,
+        );
+        let model = [
+            cos, sin, 0.0, 0.0, -sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let faces = lock.triangles(
+            &harmonic,
+            &car_materials::parse_material_table(&globalb),
+            car_envmap::local_eye(&model, view.eye, true),
+            1.0,
+            Some(set.textures.len()),
+        );
+        let textures: Vec<Option<Texture>> = set
+            .textures
+            .iter()
+            .chain(lock.texture.as_ref())
+            .map(Texture::new)
+            .collect();
+        let mut platform = showroom::Platform::default();
+        for step in 1..=2 {
+            platform.start_empty(true, true);
+            platform.settle();
+            let render = |locked: bool| {
+                let mut frame = Frame::new(960, 544);
+                let still = |p: [f32; 3]| p;
+                draw(
+                    &mut frame,
+                    &camera,
+                    &still,
+                    &set.triangles,
+                    &textures,
+                    false,
+                );
+                if locked {
+                    let place = |p: [f32; 3]| platform.lock_point(platform.front, heading, p);
+                    draw(&mut frame, &camera, &place, &faces, &textures, false);
+                }
+                draw(
+                    &mut frame,
+                    &camera,
+                    &still,
+                    &set.floor_triangles,
+                    &textures,
+                    true,
+                );
+                frame
+            };
+            let (with, without) = (render(true), render(false));
+            let changed = (0..with.rgb.len())
+                .filter(|&at| with.rgb[at] != without.rgb[at])
+                .count();
+            if let Ok(dir) = std::env::var("FLOOR_PREVIEW_DIR") {
+                std::fs::create_dir_all(&dir).expect("the directory");
+                std::fs::write(format!("{dir}/lock_{step}.bmp"), with.bmp()).expect("an image");
+            }
+            // At most 0.8 m by 1 m, 9.4 m off, where the frame is 6 m by
+            // 3.4 m: under 4% of it, less what the shackle leaves open.
+            let share = changed as f32 / with.rgb.len() as f32;
+            println!(
+                "step {step}: the padlock {:.1}% of the frame",
+                share * 100.0
+            );
+            assert!((0.01..0.04).contains(&share), "{share}");
         }
     }
 }

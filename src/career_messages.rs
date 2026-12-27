@@ -82,6 +82,18 @@ impl CareerMessages {
         debug_assert_eq!(save.objectives.len(), OBJECTIVE_BYTES);
     }
 
+    /// The factory's two text counters (`0x86420C`, `0x864210`) for the
+    /// runtime's next start (`boot_request::Carried::sms`): the original's
+    /// run on from race to race and are in no save.
+    pub fn counted(&self) -> [u32; 2] {
+        [self.counters.visual, self.counters.magazine]
+    }
+
+    /// [`Self::counted`] taken on after a start of the runtime's own.
+    pub fn count_from(&mut self, [visual, magazine]: [u32; 2]) {
+        self.counters = Counters { visual, magazine };
+    }
+
     /// `0x533890`: the message of a name (`0x501310`, its name's hash)
     /// added unless it is retained already (`0x514CB0`, `0x5295F0`); the
     /// entry's index, `None` when there was none to add.
@@ -239,6 +251,43 @@ mod tests {
             .generic(dispatch::GenericKind::Wins, 5, 9, true)
             .iter()
             .any(|f| f.objective));
+    }
+
+    /// The magazines' texts take turns over the runtime's own starts
+    /// between races, as over the original's one run (`0x864210`, which
+    /// nothing resets): stage 3's two messages, a start between them, read
+    /// 1 then 2.
+    #[test]
+    fn the_magazines_texts_take_turns_over_a_start() {
+        let Some(mut c) = career() else {
+            return;
+        };
+        let mut bodies = Vec::new();
+        for wins in 0..=35 {
+            for fired in c.generic(dispatch::GenericKind::Wins, 3, wins, true) {
+                let entry = fired.appended.map(|at| c.messages.entries[at].body);
+                bodies.push(entry);
+            }
+            let mut save = SaveGame::default();
+            c.store(&mut save);
+            let carried = crate::boot_request::Carried {
+                sms: c.counted(),
+                ..crate::boot_request::Carried::START
+            };
+            c = career().unwrap();
+            c.restore(&save);
+            c.count_from(crate::boot_request::Carried::parse(&carried.format()).sms);
+        }
+        let magazine =
+            |n: u32| crate::car_materials::bstring_hash(&format!("SMS_MAG_GENERIC_BODY_{n}"));
+        let turns: Vec<u32> = bodies
+            .iter()
+            .flatten()
+            .filter_map(|&body| (1..=2).find(|&n| magazine(n) == body))
+            .collect();
+        assert!(turns.len() > 1, "{bodies:X?}");
+        let canon: Vec<u32> = (0..turns.len() as u32).map(|n| n % 2 + 1).collect();
+        assert_eq!(turns, canon);
     }
 
     fn career() -> Option<CareerMessages> {

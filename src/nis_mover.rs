@@ -702,6 +702,7 @@ mod tests {
                     extension: lift.extension,
                     bounce,
                     ready,
+                    ..Default::default()
                 };
                 drive(
                     &mut mover,

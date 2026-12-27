@@ -228,6 +228,17 @@ impl Screen<'_> {
             }
         }
         let at = picker.at();
+        // The PC's mouse steps the colours by the two arrows (`0x5644D0`,
+        // `+0xAC` and `+0xB0`). A tap on a swatch is ours: another one is
+        // walked to and tried on, the current one accepted.
+        crate::feng::touch_layout::set(
+            package,
+            crate::feng::touch_layout::Rows::Strip {
+                stem: "PAINT_SWATCH_",
+                selected: at,
+                arrows: [LEFT_ARROW, RIGHT_ARROW],
+            },
+        );
         let place = self
             .swatches
             .get(at)
@@ -765,5 +776,60 @@ mod tests {
         assert_eq!(bstring_hash(&swatch_name(11)), 0x371B_8386);
         assert_eq!(bstring_hash("U2_Paint_HighLight"), HIGHLIGHT);
         assert_eq!(bstring_hash("Non_Interactive_Group"), PREVIEW_GROUP);
+    }
+
+    /// The colours under a finger: the arrows step one, another swatch is
+    /// walked to and not taken, the current one accepted, a swatch past the
+    /// colours no target.
+    #[test]
+    fn the_swatches_take_their_taps() {
+        use crate::fe_touch::{capture, take_frame, tap, Step as Move, Tap};
+        use crate::feng::rest_check::{fonts_and_strings, package};
+        let Some((fonts, strings)) = fonts_and_strings() else {
+            return;
+        };
+        let package = package("FRONTEND/FrontB.lzc", PACKAGE).expect(PACKAGE);
+        let swatches = row(5);
+        let mut stored = Stored::default();
+        let mut picker = Picker::new(1);
+        picker.input(Input::Right, &swatches, &mut stored);
+        picker.input(Input::Right, &swatches, &mut stored);
+        let _ = take_frame();
+        let changes = Screen {
+            picker: Some(&picker),
+            swatches: &swatches,
+            set: 3,
+            top: 8500,
+            title: None,
+            blink: None,
+            units: None,
+        }
+        .changes(&package);
+        capture(
+            &package,
+            &crate::feng::quads(&package, &changes, &fonts, &strings),
+        );
+        let drawn = take_frame();
+        let steps = |want: Tap| {
+            let (rect, _) = *drawn
+                .iter()
+                .flat_map(|rows| &rows.targets)
+                .find(|(_, tap)| *tap == want)
+                .unwrap_or_else(|| panic!("{want:?} in {drawn:?}"));
+            let at = [(rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5];
+            tap(&drawn, at).expect("a tap on it").1
+        };
+        let row = |index: usize, accept: bool| Tap::Row { index, accept };
+        assert_eq!(steps(Tap::Left), vec![Move::Left]);
+        assert_eq!(steps(Tap::Right), vec![Move::Right]);
+        assert_eq!(steps(row(0, false)), vec![Move::Left, Move::Left]);
+        assert_eq!(steps(row(4, false)), vec![Move::Right, Move::Right]);
+        assert_eq!(steps(row(2, true)), vec![Move::Accept]);
+        let rows = drawn
+            .iter()
+            .flat_map(|rows| &rows.targets)
+            .filter(|(_, tap)| matches!(tap, Tap::Row { .. }))
+            .count();
+        assert_eq!(rows, 5);
     }
 }

@@ -99,6 +99,88 @@ pub const CATEGORY: [u8; 16] = [0, 1, 2, 3, 4, 5, 13, 6, 13, 7, 8, 11, 9, 10, 12
 /// The legend's rows (`DATA_A_1` to `DATA_D_14`).
 pub const LEGEND_ROWS: usize = 14;
 
+/// Whether the maps leave a legend category out (`0x4964D0`). The original
+/// keeps 16 bytes in the career (`+0x8869`), one a key type, 1 for shown, a
+/// new career's all 1 (`0x5329F3`), saved and read with it (`0x5146A9`,
+/// `0x52939C`); the special events' three types are written together and
+/// read from the last (`0x496390`). `hidden` is the save's `map_hidden`,
+/// the categories whose bytes are 0.
+pub fn category_hidden(hidden: &[u8], category: u8) -> bool {
+    hidden.contains(&category)
+}
+
+/// Whether a key's type is left out: the disc's own test
+/// (`0x4CA7B5`, the type's byte not 1).
+pub fn key_hidden(hidden: &[u8], key_type: u8) -> bool {
+    CATEGORY
+        .get(usize::from(key_type))
+        .is_some_and(|&category| category_hidden(hidden, category))
+}
+
+/// The help bar's words for Accept on a legend row: Show on World Map on
+/// one crossed out, else Hide on World Map (`0x52D330`'s bits `0x800_0000`
+/// and `0x400_0000`).
+pub fn filter_words(hidden: bool) -> u32 {
+    if hidden {
+        0xC6B7_EB02
+    } else {
+        0x9DB5_4A80
+    }
+}
+
+/// The categories a career's 16 bytes leave out ([`category_hidden`]).
+pub fn hidden_of(bytes: &[u8]) -> Vec<u8> {
+    let mut hidden: Vec<u8> = CATEGORY
+        .iter()
+        .zip(bytes)
+        .filter(|&(_, &byte)| byte == 0)
+        .map(|(&category, _)| category)
+        .collect();
+    hidden.sort_unstable();
+    hidden.dedup();
+    hidden
+}
+
+/// Accept on a legend row (`0x4B0EF0`, `0x496390`): its category left out,
+/// or shown again. Returns whether it is now left out.
+pub fn toggle_category(hidden: &mut Vec<u8>, category: u8) -> bool {
+    match hidden.iter().position(|&each| each == category) {
+        Some(at) => {
+            hidden.remove(at);
+            false
+        }
+        None => {
+            hidden.push(category);
+            hidden.sort_unstable();
+            true
+        }
+    }
+}
+
+/// The marker picked after row `row`'s Accept (`0x4B0EF0`): a category
+/// shown again takes its first marker (`0x4B07F0`), or while the GPS runs
+/// (`guided`) the one at its target, if the map has it (`0x4B07B0`); then
+/// a marker of a category left out is let go.
+pub fn picked_after_toggle(
+    rows: &[LegendRow],
+    row: usize,
+    hidden: &[u8],
+    selected: Option<usize>,
+    guided: Option<Option<usize>>,
+) -> Option<usize> {
+    let shown = rows
+        .get(row)
+        .filter(|row| !category_hidden(hidden, row.category));
+    let picked = match (shown, guided) {
+        (None, _) => selected,
+        (Some(row), None) => row.markers.first().copied(),
+        (Some(_), Some(target)) => target.or(selected),
+    };
+    picked.filter(|&marker| {
+        row_of(rows, marker).is_none_or(|row| !category_hidden(hidden, rows[row].category))
+    })
+}
+
 /// The narrowest window, texels: about 560 m of Bayview across (ours).
 pub const NARROWEST: f32 = 48.0;
 
@@ -290,9 +372,15 @@ pub fn move_cursor(cursor: [f32; 2], view: View, stick_xy: [f32; 2], dt: f32) ->
 }
 
 /// The marker nearest the cursor within [`SNAP_UNITS`] on the canvas, at
-/// the view's scale (ours).
-pub fn under_cursor(markers: &[[f32; 2]], cursor: [f32; 2], view: &View) -> Option<usize> {
-    under_within(markers, cursor, view, SNAP_UNITS)
+/// the view's scale (ours), of those the map shows (`hidden` by marker,
+/// [`category_hidden`]).
+pub fn under_cursor(
+    markers: &[[f32; 2]],
+    hidden: &[bool],
+    cursor: [f32; 2],
+    view: &View,
+) -> Option<usize> {
+    under_within(markers, hidden, cursor, view, SNAP_UNITS)
 }
 
 /// A fingertip's reach on the canvas, its half and a little more (ours).
@@ -311,9 +399,11 @@ pub struct Tapped {
 /// A tap at `at` on the canvas, from its centre: on the image the cursor
 /// goes there and the marker within a fingertip is picked; a tap on the
 /// marker already picked, or with none near on the cursor's own place,
-/// asks as X does. `None` off the image.
+/// asks as X does. `None` off the image. A marker left out takes no tap
+/// (`0x4CBE70`).
 pub fn tap(
     markers: &[[f32; 2]],
+    hidden: &[bool],
     cursor: [f32; 2],
     selected: Option<usize>,
     view: &View,
@@ -324,7 +414,7 @@ pub fn tap(
         return None;
     }
     let texel = view.texel_at(at);
-    let picked = under_within(markers, texel, view, TOUCH_SNAP_UNITS);
+    let picked = under_within(markers, hidden, texel, view, TOUCH_SNAP_UNITS);
     let ask = match picked {
         Some(marker) => selected == Some(marker),
         None => {
@@ -339,12 +429,19 @@ pub fn tap(
     })
 }
 
-/// The marker nearest `cursor` within `units` on the canvas.
-fn under_within(markers: &[[f32; 2]], cursor: [f32; 2], view: &View, units: f32) -> Option<usize> {
+/// The shown marker nearest `cursor` within `units` on the canvas.
+fn under_within(
+    markers: &[[f32; 2]],
+    hidden: &[bool],
+    cursor: [f32; 2],
+    view: &View,
+    units: f32,
+) -> Option<usize> {
     let reach = units / IMAGE_SIZE * view.width;
     markers
         .iter()
         .enumerate()
+        .filter(|&(index, _)| hidden.get(index) != Some(&true))
         .map(|(index, m)| (index, (m[0] - cursor[0]).hypot(m[1] - cursor[1])))
         .filter(|&(_, d)| d <= reach)
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -537,8 +634,14 @@ mod tests {
         let points = [[100.0, 100.0], [104.0, 100.0], [300.0, 300.0]];
         let view = View::full();
         // 10 units at the whole map is 14.5 texels.
-        assert_eq!(under_cursor(&points, [103.0, 101.0], &view), Some(1));
-        assert_eq!(under_cursor(&points, [200.0, 200.0], &view), None);
+        assert_eq!(under_cursor(&points, &[], [103.0, 101.0], &view), Some(1));
+        assert_eq!(under_cursor(&points, &[], [200.0, 200.0], &view), None);
+        // A marker left out is under nothing: the next nearest is.
+        let left_out = [false, true, false];
+        assert_eq!(
+            under_cursor(&points, &left_out, [103.0, 101.0], &view),
+            Some(0)
+        );
         let shown = View {
             corner: [0.0, 0.0],
             width: 100.0,
@@ -555,12 +658,21 @@ mod tests {
         let view = View::full();
         let markers = [[100.0, 100.0], [400.0, 300.0]];
         let on = |texel| view.canvas_of(texel);
-        let first = tap(&markers, [256.0, 256.0], None, &view, on([104.0, 98.0])).unwrap();
+        let first = tap(
+            &markers,
+            &[],
+            [256.0, 256.0],
+            None,
+            &view,
+            on([104.0, 98.0]),
+        )
+        .unwrap();
         assert_eq!(first.selected, Some(0));
         assert_eq!(first.cursor, markers[0]);
         assert!(!first.ask);
         let second = tap(
             &markers,
+            &[],
             first.cursor,
             first.selected,
             &view,
@@ -569,11 +681,75 @@ mod tests {
         .unwrap();
         assert!(second.ask);
         // A bare place: the cursor there, then asked on it.
-        let bare = tap(&markers, [256.0, 256.0], Some(1), &view, on([250.0, 50.0])).unwrap();
+        let bare = tap(
+            &markers,
+            &[],
+            [256.0, 256.0],
+            Some(1),
+            &view,
+            on([250.0, 50.0]),
+        )
+        .unwrap();
         assert_eq!((bare.selected, bare.ask), (None, false));
-        let again = tap(&markers, bare.cursor, None, &view, on([251.0, 51.0])).unwrap();
+        let again = tap(&markers, &[], bare.cursor, None, &view, on([251.0, 51.0])).unwrap();
         assert!(again.ask);
         let off = [IMAGE_CENTRE[0] + IMAGE_SIZE, IMAGE_CENTRE[1]];
-        assert_eq!(tap(&markers, [0.0; 2], None, &view, off), None);
+        assert_eq!(tap(&markers, &[], [0.0; 2], None, &view, off), None);
+        // A marker left out takes no tap: the place under it does.
+        let gone = tap(
+            &markers,
+            &[true, false],
+            [256.0, 256.0],
+            None,
+            &view,
+            on([104.0, 98.0]),
+        )
+        .unwrap();
+        assert_eq!((gone.selected, gone.ask), (None, false));
+    }
+
+    /// The legend's filter: a category left out and shown again, the
+    /// special events' three key types as one, a career's bytes read into
+    /// it.
+    #[test]
+    fn a_category_is_left_out_and_shown_again() {
+        let mut hidden = Vec::new();
+        assert!((0..16).all(|key| !key_hidden(&hidden, key)));
+        assert!(toggle_category(&mut hidden, 13));
+        assert!(toggle_category(&mut hidden, 0));
+        assert_eq!(hidden, vec![0, 13]);
+        let gone: Vec<u8> = (0..16).filter(|&key| key_hidden(&hidden, key)).collect();
+        assert_eq!(gone, vec![0, 6, 8, 15]);
+        // A key of no type (16) has no byte.
+        assert!(!key_hidden(&hidden, 16));
+        assert!(!toggle_category(&mut hidden, 0));
+        assert_eq!(hidden, vec![13]);
+        let mut bytes = [1u8; 16];
+        assert!(hidden_of(&bytes).is_empty());
+        for at in [6, 8, 15, 12] {
+            bytes[at] = 0;
+        }
+        assert_eq!(hidden_of(&bytes), vec![9, 13]);
+    }
+
+    /// What Accept on the legend leaves picked (`0x4B0EF0`).
+    #[test]
+    fn a_toggle_picks_as_the_original() {
+        // Two circuits, a drag, the garage.
+        let rows = legend(&[(0, false), (0, false), (1, false), (14, false)]);
+        let pick = |row, hidden: &[u8], selected, guided| {
+            picked_after_toggle(&rows, row, hidden, selected, guided)
+        };
+        // Left out: its picked marker let go, another row's kept.
+        assert_eq!(pick(0, &[0], Some(1), None), None);
+        assert_eq!(pick(0, &[0], Some(2), None), Some(2));
+        // Shown again: its first marker, whatever was picked.
+        assert_eq!(pick(0, &[], None, None), Some(0));
+        assert_eq!(pick(0, &[], Some(2), None), Some(0));
+        // The GPS running: its target's marker, unless that is left out,
+        // and the pick unchanged when the map has none there.
+        assert_eq!(pick(0, &[], None, Some(Some(3))), Some(3));
+        assert_eq!(pick(0, &[12], None, Some(Some(3))), None);
+        assert_eq!(pick(0, &[], Some(2), Some(None)), Some(2));
     }
 }

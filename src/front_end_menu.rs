@@ -98,9 +98,14 @@ pub enum Screen {
     /// Create Game's online options (`0x4B41C0`) on the Quick Race
     /// options' list.
     LanOptions,
+    /// The lobby's Filter, `UI_OLFilters.fng` (`0x4D4560`, `0x4A0C30`).
+    LanFilters,
     /// The game room, `PC_OL_GameRoom.fng` (`0x4E4320`, `0x4E4A30`), a
     /// player's menu over it.
     LanRoom,
+    /// The room's View Track Map and View Car (`0x4F26F0`, `0x4F2600`).
+    LanViewTrack,
+    LanViewCar,
 }
 
 /// What the profile list is for.
@@ -127,8 +132,16 @@ pub struct OptionsRow {
     pub page: Option<pause_menu::Page>,
 }
 
-/// The main menu's Options in their order; the online and LAN row only
-/// shows in those sessions, which the port has not.
+/// LAN Main's Options' last row (`0x4B6230`, session `0x200`), in EA GAMES
+/// TRAX's and Credits' place.
+pub const LAN_OPTIONS_ROW: OptionsRow = OptionsRow {
+    icon: 0x8307_0A37,
+    label: 0x1988_9765,
+    page: Some(pause_menu::Page::LanOptions),
+};
+
+/// The main menu's Options in their order; LAN Main's are the first five,
+/// then [`LAN_OPTIONS_ROW`] ([`options_rows`]).
 pub const OPTIONS_ROWS: [OptionsRow; 7] = [
     OptionsRow {
         icon: 0xF37A_F144,
@@ -166,6 +179,15 @@ pub const OPTIONS_ROWS: [OptionsRow; 7] = [
         page: None,
     },
 ];
+
+/// The Options screen's rows: the main menu's, or LAN Main's.
+pub fn options_rows(lan: bool) -> Vec<&'static OptionsRow> {
+    let shown = if lan { 5 } else { OPTIONS_ROWS.len() };
+    OPTIONS_ROWS[..shown]
+        .iter()
+        .chain(lan.then_some(&LAN_OPTIONS_ROW))
+        .collect()
+}
 
 /// The main menu's rows the port shows, as places in
 /// [`front_end::MAIN_ROWS`]: `0x4AEE30`'s seven less the one it can only
@@ -276,6 +298,19 @@ pub mod memcard {
         IDS.iter()
             .filter_map(|&(id, _)| Some((id, crate::cover_photo::loc_string(loc, id)?)))
             .collect()
+    }
+
+    /// One of them out of `words` with `name` for its `%1`, its English
+    /// where the file lacks it.
+    pub fn word(
+        words: &std::collections::HashMap<u8, String>,
+        (id, english): (u8, &str),
+        name: &str,
+    ) -> String {
+        words
+            .get(&id)
+            .map_or(english, String::as_str)
+            .replace("%1", name)
     }
 }
 
@@ -576,6 +611,10 @@ pub struct ProfileRequests {
 pub enum CarQuestion {
     /// No My Cars slot free (`0x4FC2FC`, `0x558570`): OK.
     TooMany,
+    /// My Cars are on the card and do not read (ours: the original's are in
+    /// the profile, whose load fails instead): the library's words for
+    /// that, [`memcard::LOAD_FAILED`], on the same box.
+    Unread,
     /// BUTTON1 on a My Cars car (`0x4FCA2F`, `0x558790`): Yes (0) or No
     /// (1), No focused.
     Delete { focus: usize },
@@ -584,6 +623,17 @@ pub enum CarQuestion {
     /// `SAVELOAD_CONFIRM_SAVE_THE_PROFILE` on `0xB8A7C6CD`): Yes (0) or No
     /// (1), No focused; either goes on to the main menu.
     Save { focus: usize },
+}
+
+impl CarQuestion {
+    /// Why Customize takes no car: its slots full, or My Cars not read.
+    fn no_slot(data: &Data) -> CarQuestion {
+        if data.my_cars_unread {
+            CarQuestion::Unread
+        } else {
+            CarQuestion::TooMany
+        }
+    }
 }
 
 /// The pad, as the menus read it.
@@ -603,6 +653,8 @@ pub enum Input {
     /// The PC's Quit action (N90: the help bar's Quit Game, `0x55DE00`, and
     /// Q, `0x558B70`); the port's control for it is ours.
     Quit,
+    /// A list's column head tapped, by its column's number.
+    Head(u8),
 }
 
 /// How the front end ends.
@@ -661,6 +713,9 @@ pub struct Data {
     pub memcard: std::collections::HashMap<u8, String>,
     /// Whether a My Cars slot is free (`0x5165E0`).
     pub my_cars_free: bool,
+    /// Whether they are on the card and do not read: no slot is free then,
+    /// as a new car would take one in use.
+    pub my_cars_unread: bool,
     /// `0x838540`: a My Cars change the front end's garage latched for
     /// Customize's way back to the main menu (`shop_saves`).
     pub my_cars_pending: bool,
@@ -961,6 +1016,12 @@ impl Menu {
         // A LAN session's screens, Create Game's Quick Race ones too
         // (`0x54E70C`).
         if self.in_lan() {
+            // Ours: no Customize on its car screens, where the port has
+            // none (the garage is a run of its own, without the session).
+            let mask = match self.screen {
+                Screen::Cars => mask & !0x1000,
+                _ => mask,
+            };
             return crate::help_bar::session_mask(mask, crate::lan_screens::SESSION);
         }
         if self.screen != Screen::Cars || !self.customize {
@@ -1569,11 +1630,21 @@ impl Menu {
                     let rows = self.modes_rows();
                     let row = rows[self.mode.min(rows.len() - 1)];
                     self.remembered.settings.kind = row.kind.min(12);
-                    self.open_tracks(data);
+                    self.lan_game.options.kind = row.kind.min(12);
+                    if row.kind == kind::OUTRUN {
+                        // No track screen: the game draws one of the four
+                        // (`0x4B2A80`), here as each race starts
+                        // (`lan_outrun::next_track`).
+                        let track = crate::lan_outrun::TRACKS[0];
+                        self.remembered.settings.current_mut().track = track as u16;
+                        self.open_lan_options(data);
+                    } else {
+                        self.open_tracks(data);
+                    }
                 }
                 Input::Back if self.lan_game.flow == crate::lan_screens::Flow::Create => {
                     self.lan_game.flow = crate::lan_screens::Flow::None;
-                    self.screen = Screen::LanLobby;
+                    self.open_lan_lobby();
                 }
                 Input::Accept => {
                     self.remembered.mode = self.mode as u32 + 1;
@@ -1713,7 +1784,7 @@ impl Menu {
                 // `0x4FC2FC`: no My Cars slot free refuses any car, a My
                 // Cars car's edit too.
                 Input::Accept if self.customize && !data.my_cars_free => {
-                    self.car_question = Some(CarQuestion::TooMany);
+                    self.car_question = Some(CarQuestion::no_slot(data));
                 }
                 Input::Accept if self.customize && !self.cars.is_empty() => {
                     let at = self.cars[self.car];
@@ -1778,7 +1849,7 @@ impl Menu {
                         return None;
                     }
                     if !data.my_cars_free {
-                        self.car_question = Some(CarQuestion::TooMany);
+                        self.car_question = Some(CarQuestion::no_slot(data));
                         return None;
                     }
                     self.remembered.category = 3;
@@ -1853,10 +1924,12 @@ impl Menu {
             Screen::OptionsMain => match input {
                 Input::Left => self.options_row = self.options_row.saturating_sub(1),
                 Input::Right => {
-                    self.options_row = (self.options_row + 1).min(OPTIONS_ROWS.len() - 1)
+                    let last = options_rows(self.lan_game.in_options).len() - 1;
+                    self.options_row = (self.options_row + 1).min(last)
                 }
                 Input::Accept => {
-                    let row = &OPTIONS_ROWS[self.options_row];
+                    let rows = options_rows(self.lan_game.in_options);
+                    let row = rows[self.options_row.min(rows.len() - 1)];
                     match row.page {
                         Some(page) => {
                             self.settings_menu.open_at(page);
@@ -1881,6 +1954,7 @@ impl Menu {
                 // LAN Main's Options (`0x4BC760`) back to LAN Main.
                 Input::Back if self.lan_game.in_options => {
                     self.lan_game.in_options = false;
+                    self.options_row = 0;
                     self.screen = Screen::LanMain;
                 }
                 Input::Back => self.screen = Screen::Main,
@@ -1942,6 +2016,7 @@ impl Menu {
                             }
                             MainAction::Options => {
                                 self.lan_game.in_options = true;
+                                self.options_row = 0;
                                 self.screen = Screen::OptionsMain;
                             }
                         }
@@ -1958,21 +2033,18 @@ impl Menu {
                 }
             }
             Screen::LanLobby => {
-                use crate::lan_screens::{LobbyStep, Typing};
-                match self
-                    .lan_game
-                    .lobby_input(input, &mut self.requests.lan_game)
-                {
-                    Some(LobbyStep::Create) => self.open_lan_create(),
-                    Some(LobbyStep::Password(game)) => {
-                        self.lan_game.typing = Some(Typing::Join(game));
-                        self.requests.lan_keyboard = true;
-                        self.screen = Screen::LanPassword;
-                    }
-                    Some(LobbyStep::Back) => self.screen = Screen::LanMain,
-                    None => {}
-                }
+                let warn = self.settings.on(pause_menu::Key::BadConnectionWarning);
+                let asks = &mut self.requests.lan_game;
+                let step = self.lan_game.lobby_input(input, warn, asks);
+                self.lobby_step(step);
             }
+            // LEFT and RIGHT the row's value, kept at once; ACCEPT, "Apply
+            // Filter", and BACK the lobby, its games asked for by them
+            // (`0x4A0C30`).
+            Screen::LanFilters => match input {
+                Input::Accept | Input::Back => self.open_lan_lobby(),
+                _ => self.lan_row_input(input),
+            },
             // The keyboard holds the pad; ACCEPT after a cancel opens it
             // again, BACK the lobby.
             Screen::LanPassword => match input {
@@ -1992,6 +2064,14 @@ impl Menu {
                 self.lan_game.room_input(input, &mut self.requests.lan_game);
                 if typing.is_none() && self.lan_game.typing.is_some() {
                     self.requests.lan_keyboard = true;
+                }
+                self.lan_views();
+            }
+            // BACK to the room (`0x4F26F0`'s and `0x4F2600`'s).
+            Screen::LanViewTrack | Screen::LanViewCar => {
+                if input == Input::Back {
+                    self.lan_game.viewing = None;
+                    self.lan_views();
                 }
             }
             // Each move shows its language (the row's value, which
@@ -2330,7 +2410,7 @@ impl Menu {
                 Input::Back => Press::Back,
                 Input::Previous => Press::Previous,
                 Input::Next => Press::Next,
-                Input::Reset | Input::Quit => Press::Ready,
+                Input::Reset | Input::Quit | Input::Head(_) => Press::Ready,
             };
             let sound = match after.screen {
                 Screen::Tracks | Screen::Cars => Some(screen::quick_race_select(press)),
@@ -2338,7 +2418,7 @@ impl Menu {
                     let active = self.options.get(self.option).is_some_and(|row| row.enabled);
                     Some(screen::quick_race_options(press, active))
                 }
-                Screen::LanOptions => {
+                Screen::LanOptions | Screen::LanFilters => {
                     let active = self
                         .lan_game
                         .option_rows
@@ -2382,7 +2462,7 @@ impl Menu {
             Input::Back => Action::Back,
             Input::Previous => Action::LTrigger,
             Input::Next => Action::RTrigger,
-            Input::Reset | Input::Quit => return None,
+            Input::Reset | Input::Quit | Input::Head(_) => return None,
         };
         Some((action, control))
     }
@@ -2543,7 +2623,7 @@ impl Menu {
             Input::Reset => Key::Grab,
             Input::Accept => Key::Preview,
             Input::Back => Key::Back,
-            Input::Quit => return,
+            Input::Quit | Input::Head(_) => return,
         };
         let ms = now as f32 * 1000.0 / TICKS_PER_SECOND as f32;
         let Some(page) = self.trax.as_mut() else {
@@ -2593,6 +2673,7 @@ impl Menu {
             Screen::OptionsMain => self.options_row,
             Screen::Language => self.language_row,
             Screen::LanMain => self.lan_game.main_row,
+            Screen::LanViewTrack => 0,
             _ => self.car,
         }
     }
@@ -2685,7 +2766,11 @@ impl Menu {
                         label: icon_label(row.label),
                     })
                     .collect();
-                feng::icon_screen(package, &rows, self.mode, slide, None, ms)
+                let mut changes = feng::icon_screen(package, &rows, self.mode, slide, None, ms);
+                if self.lan_game.flow == crate::lan_screens::Flow::Create {
+                    lan_title(&mut changes, crate::lan_screens::text::MODES_TITLE, strings);
+                }
+                changes
             }
             Screen::Tracks => {
                 // Each row's icon by its place, the lock or the mode's own
@@ -2704,48 +2789,16 @@ impl Menu {
                 let mut changes =
                     feng::icon_screen(package, &rows, self.track.index, slide, None, ms);
                 if let Some(row) = self.tracks.get(self.track.index) {
-                    // The race type's own words (`0x4988C0`), fetched with
-                    // the default string.
-                    let mode = strings.resolve(quick_race::type_label(kind)).to_string();
-                    changes.by_hash.entry(TRACK_TYPE).or_default().text = Some(mode);
-                    changes
-                        .by_hash
-                        .entry(quick_race_tracks::object::LENGTH)
-                        .or_default()
-                        .text = Some(quick_race_tracks::length_text(
-                        row.track.length,
-                        data.units,
-                        &|hash| strings.resolve(hash).to_string(),
-                    ));
-                    // The race's record (`0x4CE170`): the profile's best
-                    // of the track and the row's direction.
-                    changes.by_hash.entry(TRACK_RECORD_LABEL).or_default().text =
-                        Some(word(quick_race_tracks::record_label(kind), ""));
-                    changes
-                        .by_hash
-                        .entry(quick_race_tracks::object::RECORD_VALUE)
-                        .or_default()
-                        .text = Some(quick_race_tracks::record_text(
-                        kind,
-                        &row.track,
-                        row.direction != 0,
-                        &data.records,
-                    ));
-                    // `0x4CE170`: the name over the panel, `TRACK_NAME_<id>`
-                    // or, the row's direction set, `REVERSE_TRACK_NAME_<id>`
-                    // (`0x516280`), set as a label (`0x50C900`), where the
-                    // package's "Option title" stood: a file lacking it
-                    // leaves the package's text, not the record's name;
-                    // "Track Number DEBUG" hidden (`0x50CA00`), not
-                    // written with the row's place and count.
-                    let key = if row.direction != 0 {
-                        format!("REVERSE_TRACK_NAME_{}", row.track.id)
-                    } else {
-                        format!("TRACK_NAME_{}", row.track.id)
-                    };
-                    changes.by_hash.entry(TRACK_NAME).or_default().text = label(&key);
-                    changes.by_hash.entry(TRACK_NUMBER).or_default().hidden = Some(true);
+                    let shown = (kind, &row.track, row.direction != 0);
+                    track_panel(&mut changes, shown, data, strings, label);
                     feng::padlock(&mut changes, row.locked);
+                }
+                if self.lan_game.flow == crate::lan_screens::Flow::Create {
+                    lan_title(
+                        &mut changes,
+                        crate::lan_screens::text::TRACKS_TITLE,
+                        strings,
+                    );
                 }
                 changes
             }
@@ -2769,7 +2822,7 @@ impl Menu {
                             ours: false,
                             greyed: !admitted.enabled,
                             value_colour: None,
-                            skip: false,
+                            skip: !admitted.enabled,
                         }
                     })
                     .collect();
@@ -2807,13 +2860,7 @@ impl Menu {
                     .cars
                     .get(self.car)
                     .and_then(|&at| data.logos.get(&data.pool.get(at)?.name));
-                if let Some(&[maker, badge]) = logos {
-                    for (object, texture) in [(MANUFACTURER_LOGO, maker), (CAR_BADGE, badge)] {
-                        let change = changes.by_hash.entry(object).or_default();
-                        change.texture = Some(texture);
-                        change.colour = Some([255, 255, 255, 255]);
-                    }
-                }
+                car_logos(&mut changes, logos);
                 // Customize's (`0x4B2310`, session `0x20`): its title, and
                 // the button line hidden on a stock car, a My Cars car's
                 // Delete Tuned Car.
@@ -2862,7 +2909,7 @@ impl Menu {
                 feng::icon_screen(package, &rows, self.manager, slide, None, ms)
             }
             Screen::OptionsMain => {
-                let rows: Vec<IconRow> = OPTIONS_ROWS
+                let rows: Vec<IconRow> = options_rows(self.lan_game.in_options)
                     .iter()
                     .map(|row| IconRow {
                         icon: row.icon,
@@ -2927,14 +2974,21 @@ impl Menu {
                 crate::lan_screens::main_title(&mut changes, strings);
                 changes
             }
-            Screen::LanLobby => crate::lan_screens::lobby_changes(
-                &self.lan_game.lobby,
-                self.lan_game.lobby_row,
-                self.lan_game.lobby_button,
-                strings,
-                label,
-                ms,
-            ),
+            Screen::LanLobby => {
+                let game = &self.lan_game;
+                let mut changes = crate::lan_screens::lobby_changes(
+                    &game.lobby,
+                    &game.order,
+                    game.lobby_row,
+                    game.lobby_button,
+                    strings,
+                    label,
+                    ms,
+                );
+                let games = game.lobby.games.len();
+                crate::lan_screens::list_bar(&mut changes, package, games, game.lobby_row);
+                changes
+            }
             // `0x4D1810`: its header `PASSWORD`, its entry's name
             // `ENTER_PASSWORD`, the entry blank under the keyboard.
             Screen::LanPassword => {
@@ -2948,7 +3002,7 @@ impl Menu {
                 changes.object("option_data").text = Some(String::new());
                 changes
             }
-            Screen::LanOptions => {
+            Screen::LanOptions | Screen::LanFilters => {
                 let settings = self.settings();
                 let options = &self.lan_game.options;
                 let rows: Vec<ListRow> = self
@@ -2971,32 +3025,74 @@ impl Menu {
                         ours: false,
                         greyed: !admitted.enabled,
                         value_colour: None,
-                        skip: false,
+                        skip: !admitted.enabled,
                     })
                     .collect();
                 let selected = self.lan_game.option;
                 let first = selected.saturating_sub(feng::list::VISIBLE - 1);
                 let mut changes =
                     feng::options_list(package, fonts, &rows, selected, first, None, None, ms);
-                // The online title (`0x4EF3F0`, session `0x200`).
-                changes
-                    .by_hash
-                    .entry(quick_race::HEADER_TEXT)
-                    .or_default()
-                    .text = strings
-                    .get(crate::lan_screens::text::OPTIONS_TITLE)
-                    .map(str::to_string);
+                // The online title (`0x4EF3F0`, session `0x200`); the
+                // filter's its package's own label.
+                if self.screen == Screen::LanOptions {
+                    changes
+                        .by_hash
+                        .entry(quick_race::HEADER_TEXT)
+                        .or_default()
+                        .text = strings
+                        .get(crate::lan_screens::text::OPTIONS_TITLE)
+                        .map(str::to_string);
+                }
                 changes
             }
-            Screen::LanRoom => crate::lan_screens::room_changes(
-                &self.lan_game.room,
-                self.lan_game.room_row,
-                strings,
-                label,
-                ms,
-                &self.lan_game.chat,
-                self.lan_game.room_menu.is_some(),
-            ),
+            Screen::LanRoom => {
+                use crate::lan_screens as lan;
+                let game = &self.lan_game;
+                if let Some(font) = feng::font_of(package, lan::room::CHAT, fonts) {
+                    let width = |text: &str| font.text_width(text);
+                    game.chat.lay(strings, lan::CHAT_WIDTH, &width);
+                }
+                let mut changes = lan::room_changes(
+                    &game.room,
+                    game.room_row,
+                    strings,
+                    label,
+                    ms,
+                    &game.chat,
+                    game.room_menu.is_some(),
+                );
+                game.chat.bar(&mut changes, package);
+                changes
+            }
+            // The track screen on the game's one track (`0x4F26F0`).
+            Screen::LanViewTrack => {
+                let room = &self.lan_game.room;
+                let track = data.tracks.iter().find(|t| t.id == room.track as i16);
+                let row = track.map(|track| IconRow {
+                    icon: quick_race_tracks::icon(track, false, room.kind),
+                    label: label(&format!("TRACK_NAME_{}", track.id)).unwrap_or_default(),
+                });
+                let mut changes = feng::icon_screen(package, row.as_slice(), 0, slide, None, ms);
+                if let Some(track) = track {
+                    let shown = (room.kind, track, room.reverse);
+                    track_panel(&mut changes, shown, data, strings, label);
+                }
+                feng::padlock(&mut changes, false);
+                lan_title(
+                    &mut changes,
+                    crate::lan_screens::text::TRACKS_TITLE,
+                    strings,
+                );
+                changes
+            }
+            Screen::LanViewCar => {
+                let Some((player, look)) = self.lan_game.viewed() else {
+                    return Changes::default();
+                };
+                let mut changes = crate::lan_screens::view_car_changes(package, player, look);
+                car_logos(&mut changes, data.logos.get(&look.model));
+                changes
+            }
         }
     }
 
@@ -3024,7 +3120,9 @@ impl Menu {
     /// fewer than two rows, All Cars made again), No and BACK keep it.
     fn car_question_input(&mut self, question: CarQuestion, input: Input, data: &Data) {
         match (question, input) {
-            (CarQuestion::TooMany, Input::Accept | Input::Back) => self.car_question = None,
+            (CarQuestion::TooMany | CarQuestion::Unread, Input::Accept | Input::Back) => {
+                self.car_question = None
+            }
             (
                 CarQuestion::Delete { focus },
                 Input::Left | Input::Right | Input::Up | Input::Down,
@@ -3073,22 +3171,29 @@ impl Menu {
         self.screen = Screen::Main;
     }
 
-    /// Customize's question on `GenericDialog_SMALL.fng`: the refusal's OK,
-    /// or the delete's Yes and No.
+    /// Customize's question: the refusal's OK, or the delete's Yes and No.
+    /// Its package, as every question's here, by its body's length
+    /// (`generic_dialog::sized`: each is asked with the empty string).
     pub fn car_question_changes(
         &self,
         strings: &crate::language::Strings,
+        memcard: &std::collections::HashMap<u8, String>,
         ms: f32,
     ) -> Option<Changes> {
         let question = self.car_question?;
         let mut changes = Changes::default();
         changes.by_hash.entry(DIALOG_TITLE).or_default().hidden = Some(true);
         match question {
-            CarQuestion::TooMany => {
+            CarQuestion::TooMany | CarQuestion::Unread => {
                 // `0x558570`'s body, the default string where a file lacks
                 // it (`0x558583`).
-                changes.by_hash.entry(DIALOG_TEXT).or_default().text =
-                    Some(strings.resolve(quick_race_cars::TOO_MANY_CARS).to_string());
+                let body = if question == CarQuestion::TooMany {
+                    strings.resolve(quick_race_cars::TOO_MANY_CARS).to_string()
+                } else {
+                    let my_cars = strings.resolve(quick_race_cars::category_label(2));
+                    memcard::word(memcard, memcard::LOAD_FAILED, my_cars)
+                };
+                changes.by_hash.entry(DIALOG_TEXT).or_default().text = Some(body);
                 for object in [DIALOG_YES, DIALOG_NO, DIALOG_YES_BOX, DIALOG_NO_BOX] {
                     changes.by_hash.entry(object).or_default().hidden = Some(true);
                 }
@@ -3134,7 +3239,7 @@ impl Menu {
         Some(changes)
     }
 
-    /// The transmission question's changes on `GenericDialog_SMALL.fng`:
+    /// The transmission question's changes on its generic dialog:
     /// "Transmission:" (`0x497D50`'s text, `0x558790`'s body: the default
     /// string where a file lacks it), Manual and Auto (the buttons'
     /// labels, `0x54C3D0`), the choice highlighted.
@@ -3163,7 +3268,7 @@ impl Menu {
 }
 
 impl Menu {
-    /// The Quit prompt's changes on `GenericDialog_SMALL.fng` (N90,
+    /// The Quit prompt's changes on its generic dialog (N90,
     /// `0x558680`, `0x54C3D0`): its question, Quit Game and Cancel, the
     /// focused one highlighted; none while it is down. The question is
     /// `0x558790`'s body, the default string where a file lacks it; the
@@ -3185,7 +3290,7 @@ impl Menu {
 }
 
 impl Menu {
-    /// Gameplay's save question on `GenericDialog_SMALL.fng` (`0x49C690`
+    /// Gameplay's save question on its generic dialog (`0x49C690`
     /// over `0x558790`): its text, Yes and No, the focused one highlighted.
     pub fn save_question_changes(
         &self,
@@ -3220,7 +3325,10 @@ impl Menu {
                 | Screen::LanLobby
                 | Screen::LanPassword
                 | Screen::LanOptions
+                | Screen::LanFilters
                 | Screen::LanRoom
+                | Screen::LanViewTrack
+                | Screen::LanViewCar
         ) || (self.lan_game.flow != Flow::None
             && matches!(
                 self.screen,
@@ -3246,7 +3354,10 @@ impl Menu {
                         | Screen::LanLobby
                         | Screen::LanPassword
                         | Screen::LanOptions
+                        | Screen::LanFilters
                         | Screen::LanRoom
+                        | Screen::LanViewTrack
+                        | Screen::LanViewCar
                 ) || self.lan_game.flow == crate::lan_screens::Flow::Create;
                 if in_session {
                     return;
@@ -3260,6 +3371,7 @@ impl Menu {
                 if self.screen != Screen::LanRoom {
                     self.lan_game.chat.clear();
                 }
+                self.lan_game.viewing = None;
                 self.lan_game.dialog = None;
                 self.lan_game.flow = Flow::None;
                 self.lan_game.room_row = 0;
@@ -3272,17 +3384,61 @@ impl Menu {
             }
             Event::RoomClosed(key) => {
                 self.lan_game.room_menu = None;
+                self.lan_game.viewing = None;
+                self.lan_views();
                 self.lan_game.dialog = Some(Dialog::ok(key, Then::Main));
             }
             Event::ServerLost => {
                 self.lan_game = crate::lan_screens::Front {
                     dialog: Some(Dialog::ok(text::SERVER_LOST, Then::Servers)),
                     car: self.lan_game.car.clone(),
+                    options: self.lan_game.options.clone(),
                     ..Default::default()
                 };
+                self.lan_views();
             }
-            Event::Chat(line) => self.lan_game.heard(line),
+            Event::Chat(line) => self.lan_game.chat.heard(line),
         }
+    }
+
+    /// The room as the session has it now (`Front::set_room`), and the
+    /// view over it opened once its car has come, or closed with its player.
+    pub fn lan_room(&mut self, view: crate::lan_screens::RoomView) {
+        self.lan_game.set_room(view);
+        self.lan_views();
+    }
+
+    /// The room or the view its player menu opened over it.
+    fn lan_views(&mut self) {
+        use crate::lan_screens::Viewing;
+        if matches!(
+            self.screen,
+            Screen::LanRoom | Screen::LanViewTrack | Screen::LanViewCar
+        ) {
+            self.screen = match self.lan_game.viewing {
+                Some(Viewing::Track) => Screen::LanViewTrack,
+                Some(Viewing::Car(_)) if self.lan_game.viewed().is_some() => Screen::LanViewCar,
+                _ => Screen::LanRoom,
+            };
+        }
+    }
+
+    /// The track whose map the screen shows: the track screen's selected
+    /// row, View Track Map's the game's.
+    pub fn map_track(&self) -> Option<i16> {
+        match self.screen {
+            Screen::Tracks => self.tracks.get(self.track.index).map(|row| row.track.id),
+            Screen::LanViewTrack => Some(self.lan_game.room.track as i16),
+            _ => None,
+        }
+    }
+
+    /// The session slot whose car View Car shows on the platform.
+    pub fn lan_viewed_slot(&self) -> Option<u8> {
+        (self.screen == Screen::LanViewCar)
+            .then(|| self.lan_game.viewed())
+            .flatten()
+            .map(|(player, _)| player.slot)
     }
 
     /// Back from a LAN race whose server was lost (item 203: the race's
@@ -3294,14 +3450,6 @@ impl Menu {
         self.requests.lan = Some(LanAsk::List);
         self.screen = Screen::LanServers;
         self.lan_event(crate::lan_screens::Event::ServerLost);
-    }
-
-    /// The LAN keyboard types a chat line (its text kept out of the log).
-    pub fn lan_typing_chat(&self) -> bool {
-        matches!(
-            self.lan_game.typing,
-            Some(crate::lan_screens::Typing::Chat | crate::lan_screens::Typing::Private(_))
-        )
     }
 
     /// The keyboard's title for what it types: Host LAN Server's box, or
@@ -3316,6 +3464,8 @@ impl Menu {
     fn open_lan_lobby(&mut self) {
         self.lan_game.lobby_row = 0;
         self.lan_game.lobby_button = 0;
+        self.lan_game.order = Default::default();
+        self.lan_game.lobby.games.clear();
         self.requests.lan_game = Some(crate::lan_screens::Ask::Games);
         self.screen = Screen::LanLobby;
     }
@@ -3328,6 +3478,25 @@ impl Menu {
         self.customize = false;
         self.open_modes();
         self.mode = self.mode.min(self.modes_rows().len() - 1);
+    }
+
+    /// What a press on the lobby asked for past it.
+    fn lobby_step(&mut self, step: Option<crate::lan_screens::LobbyStep>) {
+        use crate::lan_screens::{LobbyStep, Typing};
+        match step {
+            Some(LobbyStep::Create) => self.open_lan_create(),
+            Some(LobbyStep::Password(game)) => {
+                self.lan_game.typing = Some(Typing::Join(game));
+                self.requests.lan_keyboard = true;
+                self.screen = Screen::LanPassword;
+            }
+            Some(LobbyStep::Filter) => {
+                self.lan_game.open_filters();
+                self.screen = Screen::LanFilters;
+            }
+            Some(LobbyStep::Back) => self.screen = Screen::LanMain,
+            None => {}
+        }
     }
 
     /// The mode screen's rows: a LAN game's (`0x4B2D60` in session
@@ -3361,24 +3530,9 @@ impl Menu {
 
     fn lan_options_input(&mut self, input: Input, data: &Data) {
         use crate::lan_screens::{self as lan, text, Dialog, Then, Typing};
-        let at = self.lan_game.option;
-        let row = self.lan_game.option_rows.get(at).copied();
+        let row = self.lan_game.option_rows.get(self.lan_game.option).copied();
         match input {
-            Input::Up | Input::Down => {
-                self.lan_game.option =
-                    lan::step_option(&self.lan_game.option_rows, at, Some(input == Input::Down));
-            }
-            Input::Left | Input::Right => {
-                if let Some(row) = row.filter(|row| row.enabled) {
-                    lan::edit(
-                        &mut self.remembered.settings,
-                        &mut self.lan_game.options,
-                        &mut self.lan_game.option_rows,
-                        row.row,
-                        input == Input::Right,
-                    );
-                }
-            }
+            Input::Up | Input::Down | Input::Left | Input::Right => self.lan_row_input(input),
             Input::Accept => match row {
                 Some(row) if row.enabled && row.row.typed() => {
                     self.lan_game.typing = Some(if row.row == lan::OptionRow::EnterPassword {
@@ -3393,7 +3547,34 @@ impl Menu {
                 }
                 _ => self.open_cars(data),
             },
+            // `0x4B2AF0`: an outrun's from the modes.
+            Input::Back if self.settings().kind == kind::OUTRUN => self.open_modes(),
             Input::Back => self.open_tracks(data),
+            _ => {}
+        }
+    }
+
+    /// UP, DOWN, LEFT and RIGHT on Create Game's options or the filter's.
+    fn lan_row_input(&mut self, input: Input) {
+        use crate::lan_screens as lan;
+        let at = self.lan_game.option;
+        match input {
+            Input::Up | Input::Down => {
+                self.lan_game.option =
+                    lan::step_option(&self.lan_game.option_rows, at, Some(input == Input::Down));
+            }
+            Input::Left | Input::Right => {
+                let row = self.lan_game.option_rows.get(at).copied();
+                if let Some(row) = row.filter(|row| row.enabled) {
+                    lan::edit(
+                        &mut self.remembered.settings,
+                        &mut self.lan_game.options,
+                        &mut self.lan_game.option_rows,
+                        row.row,
+                        input == Input::Right,
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -3443,6 +3624,7 @@ impl Menu {
         }
         match then {
             Then::Stay => {}
+            Then::StopViewing => self.lan_game.viewing = None,
             Then::LeaveRoom => {
                 self.requests.lan_game = Some(Ask::LeaveRoom);
                 self.lan_game.room_menu = None;
@@ -3456,6 +3638,10 @@ impl Menu {
             }
             Then::Main => self.screen = Screen::LanMain,
             Then::Lobby => self.screen = Screen::LanLobby,
+            Then::Join(game) => {
+                let step = self.lan_game.join_step(game, &mut self.requests.lan_game);
+                self.lobby_step(step);
+            }
             Then::Servers => {
                 self.lan_row = 0;
                 self.screen = Screen::LanServers;
@@ -3463,8 +3649,18 @@ impl Menu {
         }
     }
 
-    /// A LAN dialog on `GenericDialog_SMALL.fng`: its text, OK, Yes and No
-    /// or no button (a wait).
+    /// The package a LAN dialog names (`0x526C40`), a slow join's question's
+    /// (`0x4F1620`); the others' goes by their text (`generic_dialog::sized`).
+    pub fn lan_dialog_package(&self) -> Option<&'static str> {
+        self.lan_game
+            .dialog
+            .as_ref()
+            .filter(|dialog| dialog.large())
+            .map(|_| crate::generic_dialog::LARGE)
+    }
+
+    /// A LAN dialog on its generic dialog: its text, OK, Yes and No or no
+    /// button (a wait).
     pub fn lan_dialog_changes(
         &self,
         strings: &crate::language::Strings,
@@ -3492,12 +3688,17 @@ impl Menu {
                     changes.by_hash.entry(object).or_default().hidden = Some(true);
                 }
             }
-            Buttons::Ok => {
+            Buttons::Ok | Buttons::Cancel => {
+                let label = if dialog.buttons == Buttons::Cancel {
+                    text::CANCEL
+                } else {
+                    OK_LABEL
+                };
                 for object in [DIALOG_YES, DIALOG_NO, DIALOG_YES_BOX, DIALOG_NO_BOX] {
                     changes.by_hash.entry(object).or_default().hidden = Some(true);
                 }
                 let ok = changes.by_hash.entry(DIALOG_OK).or_default();
-                if let Some(text) = strings.get(OK_LABEL) {
+                if let Some(text) = strings.get(label) {
                     ok.text = Some(text.to_string());
                 }
                 ok.script = Some((HIGHLIGHT, ms % 1200.0));
@@ -3535,6 +3736,91 @@ impl Menu {
         };
         Some((package, lan::menu_changes(host, &rows, row, strings)))
     }
+
+    /// The player menu's scroll bar, on its package.
+    pub fn lan_overlay_bar(&self, package: &Package, changes: &mut Changes) {
+        use crate::lan_screens::{self as lan};
+        if let Some((slot, row)) = self.lan_game.room_menu {
+            let room = &self.lan_game.room;
+            let rows = lan::menu_rows(room.host, room.kind, slot == room.me).len();
+            lan::list_bar(changes, package, rows, row);
+        }
+    }
+}
+
+/// The track screen's panel (`0x4CE170`) for one track: its race type,
+/// distance, record and name; Quick Race's and Create Game's selected row,
+/// and View Track Map's one track.
+fn track_panel(
+    changes: &mut Changes,
+    (kind, track, reverse): (u32, &Track, bool),
+    data: &Data,
+    strings: &crate::language::Strings,
+    label: &dyn Fn(&str) -> Option<String>,
+) {
+    // The race type's own words (`0x4988C0`), fetched with
+    // the default string.
+    let mode = strings.resolve(quick_race::type_label(kind)).to_string();
+    changes.by_hash.entry(TRACK_TYPE).or_default().text = Some(mode);
+    changes
+        .by_hash
+        .entry(quick_race_tracks::object::LENGTH)
+        .or_default()
+        .text = Some(quick_race_tracks::length_text(
+        track.length,
+        data.units,
+        &|hash| strings.resolve(hash).to_string(),
+    ));
+    // The race's record (`0x4CE170`): the profile's best
+    // of the track and the row's direction.
+    changes.by_hash.entry(TRACK_RECORD_LABEL).or_default().text = Some(
+        strings
+            .get(quick_race_tracks::record_label(kind))
+            .unwrap_or_default()
+            .to_string(),
+    );
+    changes
+        .by_hash
+        .entry(quick_race_tracks::object::RECORD_VALUE)
+        .or_default()
+        .text = Some(quick_race_tracks::record_text(
+        kind,
+        track,
+        reverse,
+        &data.records,
+    ));
+    // `0x4CE170`: the name over the panel, `TRACK_NAME_<id>`
+    // or, the row's direction set, `REVERSE_TRACK_NAME_<id>`
+    // (`0x516280`), set as a label (`0x50C900`), where the
+    // package's "Option title" stood: a file lacking it
+    // leaves the package's text, not the record's name;
+    // "Track Number DEBUG" hidden (`0x50CA00`), not
+    // written with the row's place and count.
+    let key = if reverse {
+        format!("REVERSE_TRACK_NAME_{}", track.id)
+    } else {
+        format!("TRACK_NAME_{}", track.id)
+    };
+    changes.by_hash.entry(TRACK_NAME).or_default().text = label(&key);
+    changes.by_hash.entry(TRACK_NUMBER).or_default().hidden = Some(true);
+}
+
+/// A car's two logos ([`MANUFACTURER_LOGO`], [`CAR_BADGE`]).
+fn car_logos(changes: &mut Changes, logos: Option<&[u32; 2]>) {
+    if let Some(&[maker, badge]) = logos {
+        for (object, texture) in [(MANUFACTURER_LOGO, maker), (CAR_BADGE, badge)] {
+            let change = changes.by_hash.entry(object).or_default();
+            change.texture = Some(texture);
+            change.colour = Some([255, 255, 255, 255]);
+        }
+    }
+}
+
+/// A LAN session's title in a Quick Race screen, set as a label
+/// (`0x50C900`): the package's own where the file lacks it.
+fn lan_title(changes: &mut Changes, title: u32, strings: &crate::language::Strings) {
+    let header = changes.by_hash.entry(quick_race::HEADER_TEXT).or_default();
+    header.text = strings.get(title).map(str::to_string);
 }
 
 /// A dialog button's label (`0x54C3D0` through `0x495460`, `0x50C900`):
@@ -3544,7 +3830,7 @@ fn dialog_label(strings: &crate::language::Strings, key: u32) -> Option<String> 
     strings.get(key).map(str::to_string)
 }
 
-/// `GenericDialog_SMALL.fng` with two buttons (`0x54C3D0`): the single
+/// A generic dialog with two buttons (`0x54C3D0`): the single
 /// button's box hidden with its label (`BUTTON3`, which the run 0254
 /// screenshot showed drawn across the two), each label with its box
 /// highlighted or not, the focused label pulsing, as `race_results`'s.
@@ -3599,7 +3885,8 @@ pub const TRACK_MAP: u32 = 0xFFC8_509E;
 pub const TRACK_MAP_IMAGE: u32 = 0x90FE_80F3;
 /// The car screen's two filter texts.
 pub const CAR_FILTERS: [u32; 2] = [0x3E81_DE59, 0xD999_B6E7];
-/// `GenericDialog_SMALL.fng`'s text, title and buttons.
+/// The questions' smallest package, whose text, title and buttons the
+/// larger ones (`generic_dialog`) name alike.
 pub const DIALOG_PACKAGE: &str = "GenericDialog_SMALL.fng";
 /// The profile list (`0x4A32E0`), the main menu's Options and the settings
 /// pages' list, out of `FrontB.lzc`.
@@ -3673,13 +3960,7 @@ pub fn mc_main_changes(
     });
     let typed = typed.unwrap_or("");
     // The library formats `%1` with the profile's name (`0x8ADA40`).
-    let card = |(id, english): (u8, &str)| {
-        memcard
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| english.to_string())
-            .replace("%1", typed)
-    };
+    let card = |line: (u8, &str)| memcard::word(memcard, line, typed);
     let yes_no = || Some((label(YES_LABEL), label(NO_LABEL)));
     let (blurb, labels) = match step {
         ProfileStep::Ask => (label(CREATE_NEW_PROFILE_MENU), yes_no()),
@@ -3753,7 +4034,7 @@ pub const MC_MAIN: &str = "MC_Main.fng";
 /// (`main.rs`'s `run_front_end`): each screen's ([`package_of`]), the
 /// transmission's question and the song's card. v77 left the jukebox's out,
 /// and its page drew nothing.
-pub const BOOT_PACKAGES: [&str; 25] = [
+pub const BOOT_PACKAGES: [&str; 30] = [
     front_end::SPLASH,
     front_end::MAIN,
     front_end::START_CAREER,
@@ -3762,6 +4043,9 @@ pub const BOOT_PACKAGES: [&str; 25] = [
     quick_race::MODE_OPTIONS,
     quick_race::CAR_SELECT,
     DIALOG_PACKAGE,
+    // The questions' larger sizes (`generic_dialog::sized`).
+    crate::generic_dialog::MED,
+    crate::generic_dialog::LARGE,
     MC_MAIN,
     front_end::PROFILE_MANAGER,
     MC_LIST,
@@ -3775,10 +4059,13 @@ pub const BOOT_PACKAGES: [&str; 25] = [
     LAN_NAME,
     crate::lan_screens::LAN_MAIN,
     crate::lan_screens::LOBBY,
+    crate::lan_screens::FILTERS,
     crate::lan_screens::PASSWORD,
     crate::lan_screens::ROOM,
     crate::lan_screens::HOST_MENU,
     crate::lan_screens::CLIENT_MENU,
+    crate::lan_screens::VIEW_TRACK,
+    crate::lan_screens::VIEW_CAR,
 ];
 
 /// The icons the screens' icon rows name from outside their packages, out
@@ -3791,6 +4078,7 @@ pub fn row_icons() -> impl Iterator<Item = u32> {
         .iter()
         .map(|row| row.icon)
         .chain(quick_race::MODE_ROWS.iter().map(|row| row.icon))
+        .chain([quick_race::OUTRUN_ROW.icon])
         .chain(quick_race_tracks::icons())
         .chain(front_end::PROFILE_ROWS.iter().map(|row| row.icon))
         .chain(
@@ -3803,6 +4091,7 @@ pub fn row_icons() -> impl Iterator<Item = u32> {
             .map(|row| row.icon),
         )
         .chain(OPTIONS_ROWS.iter().map(|row| row.icon))
+        .chain([LAN_OPTIONS_ROW.icon])
         .chain(crate::lan_screens::MAIN_ROWS.iter().map(|row| row.icon))
         .chain(crate::language::OFFERED.iter().flat_map(|language| {
             [
@@ -3892,7 +4181,10 @@ pub fn package_of(screen: Screen) -> &'static str {
         Screen::LanLobby => crate::lan_screens::LOBBY,
         Screen::LanPassword => crate::lan_screens::PASSWORD,
         Screen::LanOptions => quick_race::MODE_OPTIONS,
+        Screen::LanFilters => crate::lan_screens::FILTERS,
         Screen::LanRoom => crate::lan_screens::ROOM,
+        Screen::LanViewTrack => crate::lan_screens::VIEW_TRACK,
+        Screen::LanViewCar => crate::lan_screens::VIEW_CAR,
     }
 }
 /// `MESSAGE_BLURB`, `HEADER_TEXT_02`, `PC_NAME_ENTRY` and its text
@@ -3941,42 +4233,45 @@ pub fn mc_list_slots(package: &Package) -> Vec<usize> {
 
 impl Menu {
     /// Where a front touch's tap steps from on the screen up (`fe_touch`):
-    /// its selection and whether its rows run across (an icon row) or down
-    /// (a list). A question's two buttons first (the Quit prompt, the
+    /// its selection on a row that runs across (icons, buttons). A
+    /// question's two buttons first (the Quit prompt, a LAN dialog, the
     /// transmission's, the profile screen's), any direction toggling them.
-    /// None where a tap reaches no rows: the splash, the name's box, and
-    /// the settings pages, whose list `main.rs` draws and steps.
-    pub fn touch_selection(&self) -> Option<(usize, bool)> {
+    /// None where [`Menu::touch_rows`] has the screen's rows from elsewhere
+    /// or a tap reaches none: the name's box, and the settings pages, whose
+    /// list `main.rs` draws.
+    pub fn touch_selection(&self) -> Option<usize> {
         if let Some(focus) = self.quit {
-            return Some((focus, true));
+            return Some(focus);
+        }
+        if let Some(dialog) = &self.lan_game.dialog {
+            return Some(dialog.focus);
         }
         if let Some((_, focus)) = self.save_question {
-            return Some((focus, true));
+            return Some(focus);
         }
         match self.car_question {
             Some(CarQuestion::Delete { focus } | CarQuestion::Save { focus }) => {
-                return Some((focus, true))
+                return Some(focus)
             }
-            Some(CarQuestion::TooMany) => return Some((0, true)),
+            Some(CarQuestion::TooMany | CarQuestion::Unread) => return Some(0),
             None => {}
         }
         match self.screen {
-            Screen::Transmission => Some((self.transmission, true)),
+            Screen::Transmission => Some(self.transmission),
             Screen::Profile(ProfileStep::Entry) => None,
-            Screen::Profile(_) => Some((self.profile_focus, true)),
-            Screen::Main => Some((self.main, true)),
-            Screen::Modes => Some((self.mode, true)),
-            Screen::Tracks => Some((self.track.index, true)),
-            Screen::Cars => Some((self.car, true)),
-            Screen::ProfileManager => Some((self.manager, true)),
-            Screen::StartCareer => Some((self.start_row, true)),
-            Screen::OptionsMain => Some((self.options_row, true)),
-            Screen::Language => Some((self.language_row, true)),
-            Screen::Options => Some((self.option, false)),
-            Screen::ProfileList(_) => Some((self.profile_row, false)),
-            Screen::LanMain => Some((self.lan_game.main_row, true)),
-            Screen::LanOptions => Some((self.lan_game.option, false)),
+            Screen::Profile(_) => Some(self.profile_focus),
+            Screen::Main => Some(self.main),
+            Screen::Modes => Some(self.mode),
+            Screen::Tracks => Some(self.track.index),
+            Screen::Cars => Some(self.car),
+            Screen::ProfileManager => Some(self.manager),
+            Screen::StartCareer => Some(self.start_row),
+            Screen::OptionsMain => Some(self.options_row),
+            Screen::Language => Some(self.language_row),
+            Screen::LanMain => Some(self.lan_game.main_row),
             Screen::Splash
+            | Screen::Options
+            | Screen::ProfileList(_)
             | Screen::OptionsPage
             | Screen::Credits
             | Screen::Trax
@@ -3984,51 +4279,133 @@ impl Menu {
             | Screen::LanName
             | Screen::LanLobby
             | Screen::LanPassword
-            | Screen::LanRoom => None,
+            | Screen::LanOptions
+            | Screen::LanFilters
+            | Screen::LanRoom
+            | Screen::LanViewTrack
+            | Screen::LanViewCar => None,
         }
     }
 
     /// A question on `GenericDialog_SMALL.fng` as drawn into `quads` (the
-    /// Quit prompt, the transmission's): Yes the first button, No the
-    /// second, each pressed by a tap.
+    /// Quit prompt, the transmission's, a LAN dialog): Yes the first
+    /// button, No the second, or the single OK, its label with its box,
+    /// each pressed by a tap. A wait, with no button, takes none.
     pub fn dialog_targets(
         &self,
         dialog: &Package,
         quads: &[feng::Quad],
     ) -> Vec<([f32; 4], crate::fe_touch::Tap)> {
-        use crate::fe_touch::{hash_targets, Tap};
-        hash_targets(
-            dialog,
-            quads,
-            &[
-                (
-                    &[DIALOG_YES],
-                    Tap::Row {
-                        index: 0,
-                        accept: true,
-                    },
-                ),
-                (
-                    &[DIALOG_NO],
-                    Tap::Row {
-                        index: 1,
-                        accept: true,
-                    },
-                ),
-            ],
-        )
+        use crate::fe_touch::{hashes_rect, Tap};
+        [
+            ([DIALOG_YES, DIALOG_YES_BOX], 0),
+            ([DIALOG_NO, DIALOG_NO_BOX], 1),
+            ([DIALOG_OK, DIALOG_OK_BOX], 0),
+        ]
+        .into_iter()
+        .filter_map(|(objects, index)| {
+            Some((
+                hashes_rect(dialog, quads, &objects)?,
+                Tap::Row {
+                    index,
+                    accept: true,
+                },
+            ))
+        })
+        .collect()
+    }
+
+    /// [`Menu::dialog_targets`] from the button focused: in place of the
+    /// screen's own rows, which a question under it holds.
+    pub fn dialog_rows(
+        &self,
+        dialog: &Package,
+        quads: &[feng::Quad],
+    ) -> Vec<crate::fe_touch::Rows> {
+        vec![crate::fe_touch::Rows {
+            targets: self.dialog_targets(dialog, quads),
+            selected: self.touch_selection().unwrap_or(0),
+            axis: crate::fe_touch::Axis::Across,
+        }]
+    }
+
+    /// The rows a front touch taps on the screen up, as [`Menu::changes`]
+    /// drew it into `quads`; `drawn` those its own drawer laid out
+    /// (`fe_touch::take_frame`). None under a question, whose own rows are
+    /// [`Menu::dialog_rows`]. The splash takes a tap anywhere as its Press
+    /// Start (ours: the PC's splash, `0x4C5580`, reads no mouse).
+    pub fn touch_rows(
+        &self,
+        package: &Package,
+        quads: &[feng::Quad],
+        drawn: Vec<crate::fe_touch::Rows>,
+    ) -> Vec<crate::fe_touch::Rows> {
+        use crate::fe_touch::{Axis, Rows, Tap};
+        use crate::lan_touch;
+        if self.quit.is_some()
+            || self.lan_game.dialog.is_some()
+            || self.save_question.is_some()
+            || self.car_question.is_some()
+        {
+            return Vec::new();
+        }
+        match self.screen {
+            Screen::Splash => vec![Rows::everywhere(Tap::Row {
+                index: 0,
+                accept: true,
+            })],
+            // The lists as their drawers laid them out: a profile's row
+            // pressed; an option's (`feng::options_list`) made current, its
+            // arrows stepping it (the screen's Accept is its Continue,
+            // whichever row is up), a password's pressed, a greyed one
+            // passed over.
+            Screen::ProfileList(_) | Screen::Options | Screen::LanOptions | Screen::LanFilters => {
+                drawn
+            }
+            Screen::Trax => self
+                .trax
+                .iter()
+                .map(|page| page.touch_rows(package, quads))
+                .collect(),
+            Screen::LanServers => vec![lan_touch::servers(
+                package,
+                quads,
+                self.lan.rows.len(),
+                self.lan.servers,
+                self.lan_row,
+            )],
+            Screen::LanLobby => lan_touch::lobby(package, quads, &self.lan_game),
+            Screen::LanRoom => vec![lan_touch::room(package, quads, &self.lan_game)],
+            _ => self
+                .touch_selection()
+                .map(|selected| Rows {
+                    targets: self.touch_targets(package, quads),
+                    selected,
+                    axis: Axis::Across,
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// The room's player menu's rows, over the room's.
+    pub fn lan_overlay_rows(
+        &self,
+        overlay: &Package,
+        quads: &[feng::Quad],
+    ) -> Vec<crate::fe_touch::Rows> {
+        vec![crate::lan_touch::room_menu(overlay, quads, &self.lan_game)]
     }
 
     /// The front touch's targets on the screen as [`Menu::changes`] drew it
-    /// into `quads` (`fe_touch::icon_targets`, `fe_touch::list_targets`),
-    /// for the screens [`Menu::touch_selection`] names.
+    /// into `quads` (`fe_touch::icon_targets`), for the screens
+    /// [`Menu::touch_selection`] names.
     pub fn touch_targets(
         &self,
         package: &Package,
         quads: &[feng::Quad],
-        data: &Data,
     ) -> Vec<([f32; 4], crate::fe_touch::Tap)> {
-        use crate::fe_touch::{hash_targets, icon_targets, list_targets, Tap};
+        use crate::fe_touch::{hash_targets, icon_targets, Tap};
         // The questions over a screen take the tap: their own package's
         // buttons (`Menu::dialog_targets`).
         if self.quit.is_some()
@@ -4067,37 +4444,7 @@ impl Menu {
         }
         match self.touch_selection() {
             None => Vec::new(),
-            Some((_, true)) => icon_targets(package, quads),
-            Some((_, false)) => match self.screen {
-                // Every row only made current: the screen's Accept is its
-                // Continue (the help bar's), whichever row is up.
-                Screen::Options => {
-                    let slots: Vec<usize> = (1..=feng::list::SLOTS).collect();
-                    let first = self.option.saturating_sub(feng::list::VISIBLE - 1);
-                    list_targets(
-                        package,
-                        quads,
-                        &slots,
-                        first,
-                        &vec![true; self.options.len()],
-                    )
-                }
-                _ => {
-                    let slots = mc_list_slots(package);
-                    let first = crate::pause_menu::menu_window_start(
-                        self.profile_row,
-                        data.profiles.len(),
-                        slots.len(),
-                    );
-                    list_targets(
-                        package,
-                        quads,
-                        &slots,
-                        first,
-                        &vec![false; data.profiles.len()],
-                    )
-                }
-            },
+            Some(_) => icon_targets(package, quads),
         }
     }
 }
@@ -4299,7 +4646,10 @@ mod tests {
             Screen::LanLobby,
             Screen::LanPassword,
             Screen::LanOptions,
+            Screen::LanFilters,
             Screen::LanRoom,
+            Screen::LanViewTrack,
+            Screen::LanViewCar,
         ];
         for screen in screens {
             let package = package_of(screen);
@@ -4370,6 +4720,13 @@ mod tests {
         assert!(missing.is_empty(), "icons in no pack: {missing:?}");
         assert!(row_icons().any(|hash| hash == OPTIONS_ROWS[0].icon));
         assert!(row_icons().any(|hash| hash == front_end::PROFILE_ROWS[0].icon));
+        // The mode screen's in every session it opens in, a LAN game's
+        // Outrun with them.
+        for session in [quick_race::SESSION, crate::lan_screens::SESSION] {
+            for row in quick_race::mode_rows(session) {
+                assert!(row_icons().any(|hash| hash == row.icon), "{row:?}");
+            }
+        }
     }
 
     /// A settings page in `UI_Options.fng` as the boot draws it: no colour
@@ -4473,6 +4830,21 @@ mod tests {
         assert_eq!(menu.car_question, Some(CarQuestion::TooMany));
         menu.input(Input::Accept, &data, 4);
         assert_eq!(menu.car_question, None);
+        // My Cars on the card and not read: the library's words for it.
+        data.my_cars_unread = true;
+        assert_eq!(menu.input(Input::Accept, &data, 4), None);
+        assert_eq!(menu.car_question, Some(CarQuestion::Unread));
+        if let Some(strings) = english() {
+            let words = |memcard: &std::collections::HashMap<u8, String>| {
+                let changes = menu.car_question_changes(&strings, memcard, 0.0).unwrap();
+                changes.by_hash[&DIALOG_TEXT].text.clone().unwrap()
+            };
+            assert_eq!(words(&Default::default()), "Unable to load My Cars.");
+            let german = [(memcard::LOAD_FAILED.0, "%1: nein.".to_string())];
+            assert_eq!(words(&german.into()), "My Cars: nein.");
+        }
+        menu.input(Input::Back, &data, 4);
+        assert_eq!(menu.car_question, None);
         // SQUARE on a stock car does nothing; on the tuned car it asks.
         menu.input(Input::Reset, &data, 5);
         assert_eq!(menu.car_question, None);
@@ -4539,7 +4911,11 @@ mod tests {
             assert_eq!(menu.screen, Screen::Cars);
             assert!(!menu.take_requests().clear_pending);
             let changes = menu
-                .car_question_changes(&crate::language::Strings::default(), 0.0)
+                .car_question_changes(
+                    &crate::language::Strings::default(),
+                    &Default::default(),
+                    0.0,
+                )
                 .unwrap();
             let text = changes.by_hash[&DIALOG_TEXT].text.clone().unwrap();
             assert_eq!(
@@ -4631,16 +5007,37 @@ mod tests {
         menu.input(Input::Accept, &data, 1);
         assert_eq!(menu.screen, Screen::LanLobby);
         assert_eq!(menu.take_requests().lan_game, Some(Ask::Games));
-        // Create Game: the LAN modes (Outrun in Free Run's place), the
-        // tracks, the online options, the car.
+        // Create Game: the LAN modes, the tracks, the online options, the
+        // car.
         menu.input(Input::Accept, &data, 2);
         assert_eq!(menu.screen, Screen::Modes);
+        assert!(menu.modes_rows().len() >= 5);
+        assert!(menu
+            .modes_rows()
+            .iter()
+            .all(|row| row.kind != kind::FREE_RUN));
+        // Outrun, in Free Run's place: no tracks, its two rows in the
+        // options (`0x4B2A80`), Back to the modes (`0x4B2AF0`).
+        let outrun = menu
+            .modes_rows()
+            .iter()
+            .position(|r| r.kind == kind::OUTRUN);
+        menu.mode = outrun.expect("Outrun is offered");
+        menu.input(Input::Accept, &data, 3);
+        assert_eq!(menu.screen, Screen::LanOptions);
+        assert!([4091, 4092, 4093, 4094].contains(&menu.settings().current().track));
+        // The mode is the filter's too: its own games are the ones listed.
+        assert_eq!(menu.lan_game.options.kind, kind::OUTRUN);
         assert_eq!(
-            menu.modes_rows().last().map(|row| row.kind),
-            Some(kind::OUTRUN)
+            menu.lan_game.option_rows[3].row,
+            lan::OptionRow::OutrunPoints
         );
+        menu.input(Input::Back, &data, 3);
+        assert_eq!(menu.screen, Screen::Modes);
+        menu.mode = 0;
         menu.input(Input::Accept, &data, 3);
         assert_eq!(menu.screen, Screen::Tracks);
+        assert_eq!(menu.lan_game.options.kind, kind::CIRCUIT);
         menu.input(Input::Accept, &data, 4);
         assert_eq!(menu.screen, Screen::LanOptions);
         assert_eq!(menu.lan_game.option_rows[0].row, lan::OptionRow::Passworded);
@@ -4686,7 +5083,7 @@ mod tests {
         menu.input(Input::Down, &data, 14);
         menu.input(Input::Accept, &data, 14);
         assert!(menu.take_requests().lan_keyboard);
-        assert!(menu.lan_typing_chat());
+        assert_eq!(menu.lan_game.typing, Some(crate::lan_screens::Typing::Chat));
         menu.lan_keyboard_closed(typed("  hi all "));
         assert_eq!(
             menu.take_requests().lan_game,
@@ -4701,22 +5098,87 @@ mod tests {
             private: false,
             sent: true,
         }));
-        assert_eq!(menu.lan_game.chat.len(), 1);
+        let strings = crate::language::Strings::default();
+        menu.lan_game.chat.lay(&strings, 100.0, &|_| 0.0);
+        assert_eq!(menu.lan_game.chat.text(), "Host> hi all");
+        // A player's menu: View Track Map and BACK, View Car once its car
+        // has come; the room's chat is kept under both.
+        let mut room = menu.lan_game.room.clone();
+        room.track = 4021;
+        room.players = vec![lan::RoomPlayer {
+            slot: 2,
+            ..lan::RoomPlayer::default()
+        }];
+        menu.lan_room(room.clone());
+        menu.lan_game.room_row = 1;
+        menu.input(Input::Accept, &data, 14);
+        menu.input(Input::Accept, &data, 14);
+        assert_eq!(menu.screen, Screen::LanViewTrack);
+        assert_eq!(
+            (menu.map_track(), menu.lan_viewed_slot()),
+            (Some(4021), None)
+        );
+        assert!(menu.in_lan());
+        menu.input(Input::Back, &data, 14);
+        assert_eq!((menu.screen, menu.map_track()), (Screen::LanRoom, None));
+        menu.input(Input::Accept, &data, 14);
+        menu.input(Input::Down, &data, 14);
+        menu.input(Input::Accept, &data, 14);
+        assert_eq!(menu.screen, Screen::LanRoom);
+        assert!(menu.lan_dialog_changes(&strings, 0.0).is_some());
+        room.players[0].look = Some(lan::CarLook::default());
+        menu.lan_room(room.clone());
+        assert_eq!(menu.screen, Screen::LanViewCar);
+        assert_eq!(menu.lan_viewed_slot(), Some(2));
+        assert!(menu.lan_dialog_changes(&strings, 0.0).is_none());
+        menu.input(Input::Back, &data, 14);
+        assert_eq!(menu.screen, Screen::LanRoom);
+        assert_eq!(menu.lan_game.chat.text(), "Host> hi all");
         // Out of the room: the question, Yes, LAN Main.
         menu.input(Input::Back, &data, 14);
         menu.input(Input::Left, &data, 15);
         menu.input(Input::Accept, &data, 16);
         assert_eq!(menu.take_requests().lan_game, Some(Ask::LeaveRoom));
         assert_eq!(menu.screen, Screen::LanMain);
-        // A locked game: its password, the join, the refusal, the lobby.
+        // The filter: Sprint, kept by BACK as by ACCEPT; the lobby again.
         menu.input(Input::Accept, &data, 17);
-        menu.take_requests();
+        assert!(menu.lan_game.lobby.games.is_empty());
+        for _ in 0..3 {
+            menu.input(Input::Right, &data, 17);
+        }
+        for (leave, kept) in [(Input::Back, kind::SPRINT), (Input::Accept, kind::DRAG)] {
+            menu.input(Input::Accept, &data, 17);
+            assert_eq!(menu.screen, Screen::LanFilters);
+            assert!(menu.in_lan());
+            menu.input(Input::Right, &data, 17);
+            menu.take_requests();
+            menu.input(leave, &data, 17);
+            assert_eq!(menu.screen, Screen::LanLobby);
+            assert_eq!(menu.take_requests().lan_game, Some(Ask::Games));
+            assert_eq!(menu.lan_game.options.kind, kept);
+            for _ in 0..3 {
+                menu.input(Input::Right, &data, 17);
+            }
+        }
+        for _ in 0..3 {
+            menu.input(Input::Left, &data, 17);
+        }
+        // A locked game: the warning, its password, the join, the refusal,
+        // the lobby.
         menu.lan_game.lobby.games = vec![LobbyGame {
+            id: 6,
             name: "Garage".into(),
             password: true,
             ..LobbyGame::default()
         }];
         menu.input(Input::Right, &data, 18);
+        menu.input(Input::Accept, &data, 18);
+        assert_eq!(menu.screen, Screen::LanLobby);
+        assert_eq!(
+            menu.lan_dialog_package(),
+            Some(crate::generic_dialog::LARGE)
+        );
+        menu.input(Input::Left, &data, 18);
         menu.input(Input::Accept, &data, 19);
         assert_eq!(menu.screen, Screen::LanPassword);
         assert!(menu.take_requests().lan_keyboard);
@@ -4725,7 +5187,7 @@ mod tests {
         assert_eq!(
             menu.take_requests().lan_game,
             Some(Ask::Join {
-                game: 0,
+                game: 6,
                 password: Some("secret".into())
             })
         );
@@ -4738,12 +5200,21 @@ mod tests {
         menu.input(Input::Right, &data, 22);
         menu.input(Input::Accept, &data, 23);
         assert_eq!(menu.screen, Screen::Cars);
+        assert_eq!(menu.help_mask(&data, 0x1405), 0x405);
         menu.input(Input::Accept, &data, 24);
         assert!(matches!(menu.take_requests().lan_game, Some(Ask::Car(_))));
         assert_eq!(menu.screen, Screen::LanMain);
         menu.input(Input::Right, &data, 25);
         menu.input(Input::Accept, &data, 26);
         assert_eq!(menu.screen, Screen::OptionsMain);
+        // LAN Options, the sixth and last icon in LAN (`0x4B6230`).
+        assert_eq!(options_rows(true).len(), 6);
+        assert_eq!(options_rows(false).len(), OPTIONS_ROWS.len());
+        for _ in 0..8 {
+            menu.input(Input::Right, &data, 26);
+        }
+        assert_eq!(menu.options_row, 5);
+        menu.input(Input::Left, &data, 26);
         menu.input(Input::Back, &data, 27);
         assert_eq!(menu.screen, Screen::LanMain);
         menu.input(Input::Back, &data, 28);
@@ -4990,6 +5461,7 @@ mod tests {
             active: None,
             memcard: Default::default(),
             my_cars_free: true,
+            my_cars_unread: false,
             my_cars_pending: false,
             records: Default::default(),
             logos: [("RX8".to_string(), [0x11, 0x22])].into_iter().collect(),
@@ -5644,6 +6116,87 @@ mod tests {
             Some(format!("<TRACK_NAME_{id}>").as_str())
         );
         assert_eq!(changes.by_hash[&TRACK_NUMBER].hidden, Some(true));
+    }
+
+    /// Create Game's Quick Race screens under a session's own titles
+    /// (`0x4E2A50`, `0x4E2F30`), and the room's views: View Track Map on
+    /// the game's track, its direction's name and its icon, View Car on the
+    /// player's name and logos.
+    #[test]
+    fn a_lan_session_s_titles_and_views() {
+        use crate::feng::rest_check::{fonts_and_strings, package};
+        use crate::lan_screens as lan;
+        let Some((fonts, strings)) = fonts_and_strings() else {
+            return;
+        };
+        let data = data();
+        let mut menu = Menu::new(Remembered::default(), 1, true);
+        let shown = |menu: &Menu| {
+            let name = package_of(menu.screen);
+            let package = package(front_end::BUNDLE, name).expect(name);
+            let label = |key: &str| Some(format!("<{key}>"));
+            let car_name = |_: &PoolCar| String::new();
+            let changes = menu.changes(
+                &package, &fonts, &data, 0.0, 0.0, &strings, &label, &car_name,
+            );
+            (package, changes)
+        };
+        let text = |changes: &Changes, hash: u32| {
+            let change = changes.by_hash.get(&hash);
+            change.and_then(|c| c.text.clone()).unwrap_or_default()
+        };
+        menu.open_lan_create();
+        assert_eq!(
+            text(&shown(&menu).1, quick_race::HEADER_TEXT),
+            "Race Mode Select"
+        );
+        menu.open_tracks(&data);
+        assert_eq!(
+            text(&shown(&menu).1, quick_race::HEADER_TEXT),
+            "Track Select"
+        );
+        menu.lan_game.flow = lan::Flow::None;
+        assert_eq!(text(&shown(&menu).1, quick_race::HEADER_TEXT), "");
+        // The room's game: a track of the data's, run backward.
+        menu.lan_game.viewing = Some(lan::Viewing::Track);
+        menu.screen = Screen::LanRoom;
+        menu.lan_room(lan::RoomView {
+            kind: kind::CIRCUIT,
+            track: 4012,
+            reverse: true,
+            players: vec![lan::RoomPlayer {
+                name: "Guest".into(),
+                look: Some(lan::CarLook {
+                    model: "RX8".into(),
+                    bars: [0.5; 3],
+                }),
+                ..lan::RoomPlayer::default()
+            }],
+            ..lan::RoomView::default()
+        });
+        let (package, changes) = shown(&menu);
+        assert_eq!(text(&changes, quick_race::HEADER_TEXT), "Track Select");
+        assert_eq!(text(&changes, TRACK_NAME), "<REVERSE_TRACK_NAME_4012>");
+        assert_eq!(
+            text(&changes, TRACK_TYPE),
+            strings.resolve(quick_race::type_label(kind::CIRCUIT))
+        );
+        for hash in [TRACK_NAME, TRACK_TYPE, TRACK_MAP_IMAGE] {
+            assert!(package.objects.iter().any(|object| object.hash == hash));
+        }
+        let icon = quick_race_tracks::icon(&data.tracks[1], false, kind::CIRCUIT);
+        assert!(changes
+            .by_index
+            .values()
+            .any(|change| change.texture == Some(icon) && change.hidden == Some(false)));
+        menu.lan_game.viewing = Some(lan::Viewing::Car(0));
+        menu.lan_views();
+        let (package, changes) = shown(&menu);
+        assert_eq!(text(&changes, quick_race::HEADER_TEXT), "Guest");
+        for (hash, texture) in [(MANUFACTURER_LOGO, 0x11), (CAR_BADGE, 0x22)] {
+            assert!(package.objects.iter().any(|object| object.hash == hash));
+            assert_eq!(changes.by_hash[&hash].texture, Some(texture));
+        }
     }
 
     /// The car screen binds the selected car's maker's logo and badge
@@ -6375,7 +6928,7 @@ mod tests {
         assert_eq!(menu.screen, Screen::Language);
         assert_eq!(menu.language_row, 2);
         assert_eq!(menu.slide_target(), 2);
-        assert_eq!(menu.touch_selection(), Some((2, true)));
+        assert_eq!(menu.touch_selection(), Some(2));
         menu.input(Input::Quit, &data, 2);
         assert!(menu.quit.is_none());
         menu.input(Input::Back, &data, 3);
@@ -6754,5 +7307,441 @@ mod tests {
             .filter(|quad| under.contains(&quad.object))
             .collect();
         assert!(raced.is_empty(), "{} quads under the group", raced.len());
+    }
+
+    /// The boot loop's screens under a finger: each drawn as `main.rs`
+    /// draws it, a question's rows in place of the screen's, and a tap's
+    /// steps taken as its inputs.
+    struct Finger {
+        fonts: std::collections::HashMap<u32, crate::feng::Font>,
+        strings: crate::language::Strings,
+        data: Data,
+        now: u32,
+    }
+
+    impl Finger {
+        fn new(data: Data) -> Option<Finger> {
+            let (fonts, strings) = crate::feng::rest_check::fonts_and_strings()?;
+            crate::feng::rest_check::package("FRONTEND/FrontB.lzc", DIALOG_PACKAGE)?;
+            Some(Finger {
+                fonts,
+                strings,
+                data,
+                now: 20_000,
+            })
+        }
+
+        fn rows(&self, menu: &Menu) -> Vec<crate::fe_touch::Rows> {
+            use crate::feng::rest_check::package;
+            let _ = crate::fe_touch::take_frame();
+            let strings = &self.strings;
+            let quads = |package: &Package, changes: &Changes| {
+                let quads = crate::feng::quads(package, changes, &self.fonts, strings);
+                crate::fe_touch::capture(package, &quads);
+                quads
+            };
+            let name = menu.package();
+            let screen = package("FRONTEND/FrontB.lzc", name).expect(name);
+            let label = |key: &str| strings.label(key).map(str::to_string);
+            let changes = menu.changes(
+                &screen,
+                &self.fonts,
+                &self.data,
+                600.0,
+                0.0,
+                strings,
+                &label,
+                &|_| String::new(),
+            );
+            let drawn = quads(&screen, &changes);
+            let mut rows = menu.touch_rows(&screen, &drawn, crate::fe_touch::take_frame());
+            if let Some((name, changes)) = menu.lan_overlay_changes(strings) {
+                let overlay = package("FRONTEND/FrontB.lzc", name).expect(name);
+                rows = menu.lan_overlay_rows(&overlay, &quads(&overlay, &changes));
+            }
+            let dialog = package("FRONTEND/FrontB.lzc", DIALOG_PACKAGE).expect(DIALOG_PACKAGE);
+            for changes in [
+                (menu.screen == Screen::Transmission)
+                    .then(|| menu.transmission_changes(strings, 600.0)),
+                menu.car_question_changes(strings, &data().memcard, 600.0),
+                menu.save_question_changes(strings, 600.0),
+                menu.lan_dialog_changes(strings, 600.0),
+                menu.quit_changes(strings, 600.0),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                rows = menu.dialog_rows(&dialog, &quads(&dialog, &changes));
+            }
+            rows
+        }
+
+        /// A tap at `point`: whether it landed, its steps given to the menu.
+        fn tap(&mut self, menu: &mut Menu, point: [f32; 2]) -> bool {
+            use crate::fe_touch::Step;
+            let Some((_, steps)) = crate::fe_touch::tap(&self.rows(menu), point) else {
+                return false;
+            };
+            for step in steps {
+                let input = match step {
+                    Step::Up => Input::Up,
+                    Step::Down => Input::Down,
+                    Step::Left => Input::Left,
+                    Step::Right => Input::Right,
+                    Step::Accept => Input::Accept,
+                    Step::Head(column) => Input::Head(column),
+                    Step::Key(bits) if bits == crate::pad_bindings::CTRL_LTRIGGER => {
+                        Input::Previous
+                    }
+                    Step::Key(bits) if bits == crate::pad_bindings::CTRL_RTRIGGER => Input::Next,
+                    Step::Key(bits) => panic!("key {bits:#x}"),
+                };
+                self.now += 1;
+                menu.input(input, &self.data, self.now);
+            }
+            true
+        }
+
+        /// The middle of `index`'s target as drawn, the last list's first.
+        fn at(&self, menu: &Menu, want: crate::fe_touch::Tap) -> Option<[f32; 2]> {
+            let rows = self.rows(menu);
+            let (rect, _) = rows
+                .iter()
+                .flat_map(|rows| &rows.targets)
+                .find(|(_, tap)| *tap == want)?;
+            Some([(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0])
+        }
+    }
+
+    fn row(index: usize, accept: bool) -> crate::fe_touch::Tap {
+        crate::fe_touch::Tap::Row { index, accept }
+    }
+
+    /// A LAN dialog's OK closes it at a tap, its Yes and No answer
+    /// whichever row the screen under it was on, a wait takes nothing, and
+    /// neither lets the screen under it take the tap.
+    #[test]
+    fn a_lan_dialog_takes_the_tap() {
+        use crate::lan_screens::{self as lan, text, Dialog, Then};
+        let Some(mut finger) = Finger::new(data()) else {
+            return;
+        };
+        let mut menu = Menu::new(Remembered::default(), 1, true);
+        menu.screen = Screen::LanMain;
+        // Where an icon of LAN Main stands, under every dialog.
+        let icon = finger.at(&menu, row(1, true)).expect("Select Car");
+        menu.lan_game.dialog = Some(Dialog::ok(text::SERVER_LOST, Then::Servers));
+        let ok = finger.at(&menu, row(0, true)).expect("OK");
+        let rows = finger.rows(&menu);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].targets.len(), 1, "one button");
+        assert!(finger.tap(&mut menu, ok));
+        assert_eq!(menu.lan_game.dialog, None);
+        assert_eq!(menu.screen, Screen::LanServers);
+        // Yes and No over LAN Main on its last row, No focused.
+        for (answer, screen) in [(0, Screen::LanServers), (1, Screen::LanMain)] {
+            menu.screen = Screen::LanMain;
+            menu.lan_game.main_row = 2;
+            menu.lan_game.dialog = Some(Dialog::question(text::CONFIRM_EXIT, Then::ExitLan));
+            let button = finger.at(&menu, row(answer, true)).expect("a button");
+            assert!(finger.tap(&mut menu, button));
+            assert_eq!(menu.lan_game.dialog, None);
+            assert_eq!(menu.screen, screen, "answer {answer}");
+        }
+        // Over the room, which names no selection of its own.
+        menu.screen = Screen::LanRoom;
+        menu.lan_game.room.players = vec![lan::RoomPlayer::default(); 2];
+        menu.lan_game.room.max_players = 4;
+        menu.lan_game.dialog = Some(Dialog::question(text::EXIT_ROOM, Then::LeaveRoom));
+        let yes = finger.at(&menu, row(0, true)).expect("Yes");
+        assert!(finger.tap(&mut menu, yes));
+        assert_eq!(
+            menu.take_requests().lan_game,
+            Some(lan::Ask::LeaveRoom),
+            "Yes leaves"
+        );
+        // A wait: nothing under a tap, the icons under it kept from it.
+        menu.screen = Screen::LanMain;
+        menu.lan_game.main_row = 0;
+        menu.lan_game.dialog = Some(Dialog::wait(text::CREATING, None));
+        for point in [icon, ok, yes] {
+            assert!(!finger.tap(&mut menu, point));
+        }
+        assert_eq!(menu.lan_game.main_row, 0);
+        assert!(menu.lan_game.dialog.is_some());
+        // The room's own wait while the session starts.
+        menu.lan_game.dialog = None;
+        menu.screen = Screen::LanRoom;
+        let ready = finger.at(&menu, row(0, true)).expect("the button");
+        menu.lan_game.room.starting_ms = Some(100);
+        assert!(!finger.tap(&mut menu, ready));
+    }
+
+    /// Customize's "too many cars" closes at its OK, and the Quit prompt
+    /// still answers by the button tapped.
+    #[test]
+    fn the_single_ok_and_the_quit_prompt_take_the_tap() {
+        let Some(mut finger) = Finger::new(data()) else {
+            return;
+        };
+        let mut menu = Menu::new(Remembered::default(), 1, true);
+        menu.open_quick_cars(&finger.data);
+        menu.car_question = Some(CarQuestion::TooMany);
+        let ok = finger.at(&menu, row(0, true)).expect("OK");
+        assert!(finger.tap(&mut menu, ok));
+        assert_eq!(menu.car_question, None);
+        assert_eq!(menu.screen, Screen::Cars);
+        menu.quit = Some(0);
+        let cancel = finger.at(&menu, row(1, true)).expect("Cancel");
+        assert!(finger.tap(&mut menu, cancel));
+        assert_eq!(menu.quit, None);
+    }
+
+    /// The options lists: Quick Race's with its laps greyed by Lap KO
+    /// (`0x5390E0`) makes the row tapped current and gives the greyed one
+    /// no target; Create Game's the same with its password rows greyed,
+    /// then lit, each opening the keyboard; a row's arrows step it.
+    #[test]
+    fn an_options_row_tapped_is_the_current_one() {
+        use crate::fe_touch::Tap;
+        use crate::lan_screens as lan;
+        let Some(mut finger) = Finger::new(data()) else {
+            return;
+        };
+        let mut menu = Menu::new(Remembered::default(), 1, true);
+        menu.remembered.settings.kind = kind::CIRCUIT;
+        menu.open_tracks(&finger.data);
+        menu.open_options(&finger.data);
+        assert_eq!(menu.screen, Screen::Options);
+        let laps = menu
+            .options
+            .iter()
+            .position(|r| r.row == OptionRow::Laps)
+            .expect("the laps");
+        let ko = menu
+            .options
+            .iter()
+            .position(|r| r.row == OptionRow::LapKnockout)
+            .expect("Lap KO");
+        assert!(ko < laps && laps + 1 < menu.options.len());
+        let all = menu.options.iter().filter(|r| r.enabled).count();
+        let targets = |finger: &Finger, menu: &Menu| {
+            finger.rows(menu)[0]
+                .targets
+                .iter()
+                .filter(|(_, tap)| matches!(tap, Tap::Row { .. }))
+                .count()
+        };
+        assert_eq!(targets(&finger, &menu), all);
+        // Lap KO by its own arrow: its row current, then stepped.
+        let at = finger.at(&menu, row(ko, false)).expect("Lap KO's row");
+        assert!(finger.tap(&mut menu, at));
+        assert_eq!(menu.option, ko);
+        let right = finger.at(&menu, Tap::Right).expect("its arrow");
+        assert!(finger.tap(&mut menu, right));
+        assert!(!menu.options[laps].enabled, "the laps greyed");
+        assert_eq!(targets(&finger, &menu), all - 1);
+        // The last row, past the greyed one, and back above it.
+        let last = menu.options.len() - 1;
+        let at = finger.at(&menu, row(last - 1, false)).expect("the last");
+        assert!(finger.tap(&mut menu, at));
+        assert_eq!((menu.screen, menu.option), (Screen::Options, last));
+        let at = finger.at(&menu, row(ko, false)).expect("Lap KO's row");
+        assert!(finger.tap(&mut menu, at));
+        assert_eq!(menu.option, ko);
+
+        // Create Game's.
+        menu.lan_game.flow = lan::Flow::Create;
+        menu.open_options(&finger.data);
+        assert_eq!(menu.screen, Screen::LanOptions);
+        let rows = &menu.lan_game.option_rows;
+        assert!(rows[1].row.typed() && !rows[1].enabled);
+        let next = (3..rows.len()).find(|&k| rows[k].enabled).expect("a row");
+        // Numbered among the rows the cursor stops on: the first past the
+        // greyed passwords is the second.
+        let at = finger.at(&menu, row(1, false)).expect("a value's row");
+        assert!(finger.tap(&mut menu, at));
+        assert_eq!(
+            (menu.screen, menu.lan_game.option),
+            (Screen::LanOptions, next)
+        );
+        assert!(!menu.take_requests().lan_keyboard);
+        let first = finger.at(&menu, row(0, false)).expect("the first row");
+        assert!(finger.tap(&mut menu, first));
+        let right = finger.at(&menu, Tap::Right).expect("its arrow");
+        assert!(finger.tap(&mut menu, right));
+        assert!(menu.lan_game.options.passworded);
+        for (index, typing) in [(1, lan::Typing::Password), (2, lan::Typing::Confirm)] {
+            let at = finger
+                .at(&menu, row(index, true))
+                .expect("a password's row");
+            assert!(finger.tap(&mut menu, at));
+            assert_eq!(menu.lan_game.option, index);
+            assert_eq!(menu.lan_game.typing.take(), Some(typing));
+            assert!(menu.take_requests().lan_keyboard);
+        }
+    }
+
+    /// The lobby's heads sort at a tap, a second one the other way; the
+    /// filter's rows take one as Create Game's do; the slow join's warning
+    /// answers on its larger dialog.
+    #[test]
+    fn the_lobbys_heads_and_filter_take_the_tap() {
+        use crate::fe_touch::Tap;
+        use crate::lan_screens::{self as lan, text, Column};
+        let Some(mut finger) = Finger::new(data()) else {
+            return;
+        };
+        let mut menu = Menu::new(Remembered::default(), 1, true);
+        menu.screen = Screen::LanLobby;
+        menu.lan_game.lobby.games = vec![lan::LobbyGame {
+            name: "Garage".into(),
+            kind: kind::CIRCUIT,
+            players: 1,
+            max_players: 4,
+            ..Default::default()
+        }];
+        for (column, up) in [
+            (Column::Name, true),
+            (Column::Name, false),
+            (Column::Course, true),
+            (Column::Racers, true),
+            (Column::Connection, true),
+            (Column::Name, true),
+        ] {
+            let head = Tap::Head(column as u8);
+            let at = finger.at(&menu, head).expect("a head");
+            assert!(finger.tap(&mut menu, at));
+            let order = &menu.lan_game.order;
+            assert_eq!(
+                (order.by, order.turned[column as usize]),
+                (column, Some(up))
+            );
+        }
+        assert_eq!(
+            (menu.lan_game.lobby_row, menu.lan_game.lobby_button),
+            (0, 0)
+        );
+        // No head reaches into a game's row.
+        let rows: Vec<_> = finger
+            .rows(&menu)
+            .into_iter()
+            .flat_map(|rows| rows.targets)
+            .collect();
+        let game = rows
+            .iter()
+            .find(|(_, tap)| *tap == row(1, true))
+            .expect("the game's row");
+        for (rect, tap) in &rows {
+            if matches!(tap, Tap::Head(_)) {
+                assert!(rect[3] <= game.0[1] + 0.5, "{rect:?} {:?}", game.0);
+            }
+        }
+        let filter = finger.at(&menu, row(3, true)).expect("Filter");
+        assert!(finger.tap(&mut menu, filter));
+        assert_eq!(menu.screen, Screen::LanFilters);
+        let right = finger.at(&menu, Tap::Right).expect("the mode's arrow");
+        assert!(finger.tap(&mut menu, right));
+        assert_eq!(menu.lan_game.options.kind, kind::SPRINT);
+        let last = finger.at(&menu, row(3, false)).expect("the last row");
+        assert!(finger.tap(&mut menu, last));
+        assert_eq!((menu.screen, menu.lan_game.option), (Screen::LanFilters, 3));
+        let left = finger.at(&menu, Tap::Left).expect("its arrow");
+        assert!(finger.tap(&mut menu, left));
+        assert!(!menu.lan_game.options.collisions);
+        // A join with no round trip yet: Yes on the larger dialog.
+        menu.screen = Screen::LanLobby;
+        menu.lan_game.lobby_button = 1;
+        menu.input(Input::Accept, &finger.data, 90_000);
+        let dialog = menu.lan_game.dialog.clone().expect("the warning");
+        assert_eq!(dialog.text, text::UNKNOWN_CONNECTION);
+        let yes = finger.at(&menu, row(0, true)).expect("Yes");
+        assert!(finger.tap(&mut menu, yes));
+        assert!(matches!(
+            menu.take_requests().lan_game,
+            Some(lan::Ask::Join { game: 0, .. })
+        ));
+    }
+
+    /// The profile list by its own drawer's rows: a name tapped is loaded.
+    #[test]
+    fn a_profile_tapped_is_picked() {
+        let Some(mut finger) = Finger::new(named_data(&["amy", "Zed"], Some("Zed"))) else {
+            return;
+        };
+        let mut menu = Menu::new(Remembered::default(), 1, false);
+        past_splash(&mut menu, &finger.data);
+        assert_eq!(menu.screen, Screen::ProfileList(ListPurpose::Boot));
+        let zed = finger.at(&menu, row(1, true)).expect("the second name");
+        assert!(finger.tap(&mut menu, zed));
+        assert_eq!(menu.take_requests().load.as_deref(), Some("Zed"));
+    }
+
+    /// The splash takes a tap anywhere as its Press Start, once it asks.
+    #[test]
+    fn the_splash_takes_a_tap_anywhere() {
+        let Some(mut finger) = Finger::new(data()) else {
+            return;
+        };
+        let mut menu = Menu::new(Remembered::default(), 1, false);
+        menu.tick(16_002);
+        menu.tick(17_000);
+        assert_eq!(menu.screen, Screen::Splash);
+        // The panel's left edge, outside the canvas.
+        assert!(finger.tap(&mut menu, [-110.0, 470.0]));
+        assert_eq!(menu.screen, Screen::Main);
+    }
+
+    /// EA GAMES TRAX (`0x565D90`): a song tapped is current and auditioned,
+    /// the current row's arrows turn its flag, another's only make it
+    /// current, the order's arrows turn the order; a grabbed row is
+    /// carried to the row tapped.
+    #[test]
+    fn trax_takes_the_tap() {
+        use crate::fe_touch::Tap;
+        let Some(mut finger) = Finger::new(data()) else {
+            return;
+        };
+        let mut menu = Menu::new(Remembered::default(), 1, true);
+        menu.screen = Screen::Trax;
+        menu.trax = Some(crate::trax_screen::Page::new(
+            crate::music_playlist::TraxOptions::default(),
+        ));
+        let page = |menu: &Menu| menu.trax.clone().expect("the page");
+        let third = finger.at(&menu, row(2, true)).expect("the third song");
+        let song = usize::from(page(&menu).options.rows[2].song);
+        assert!(finger.tap(&mut menu, third));
+        assert_eq!(page(&menu).cursor, 2);
+        assert_eq!(menu.take_requests().preview, Some(song));
+        let flag = page(&menu).options.rows[2].flag;
+        let right = finger.at(&menu, Tap::Right).expect("its right arrow");
+        assert!(finger.tap(&mut menu, right));
+        assert_eq!(page(&menu).options.rows[2].flag, (flag + 1) % 4);
+        let left = finger.at(&menu, Tap::Left).expect("its left arrow");
+        assert!(finger.tap(&mut menu, left));
+        assert_eq!(page(&menu).options.rows[2].flag, flag);
+        assert_eq!(menu.take_requests().preview, None);
+        // The first song's arrow, an arrow's height above: its row alone.
+        if let Some(other) = finger.at(&menu, row(0, false)) {
+            assert!(finger.tap(&mut menu, other));
+            assert_eq!(page(&menu).cursor, 0);
+            assert_eq!(menu.take_requests().preview, None);
+        }
+        let random = page(&menu).options.random;
+        let next = Tap::Key(crate::pad_bindings::MenuAction::Next.button());
+        let order = finger.at(&menu, next).expect("the order's arrow");
+        assert!(finger.tap(&mut menu, order));
+        assert_eq!(page(&menu).options.random, !random);
+        // Grabbed, the row goes where it is tapped, no song played.
+        menu.input(Input::Up, &finger.data, 30_000);
+        menu.input(Input::Up, &finger.data, 30_001);
+        let first = page(&menu).options.rows[0].song;
+        menu.input(Input::Reset, &finger.data, 30_002);
+        menu.take_requests();
+        let second = finger.at(&menu, row(1, false)).expect("the second song");
+        assert!(finger.tap(&mut menu, second));
+        assert_eq!(page(&menu).options.rows[1].song, first);
+        assert!(page(&menu).grabbing);
+        assert_eq!(menu.take_requests().preview, None);
     }
 }

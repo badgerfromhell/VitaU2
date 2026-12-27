@@ -22,7 +22,8 @@
 /// A list on the card, read in place of the build's.
 pub const CARD_LIST: &str = concat!(env!("NFSU2_DATA_ROOT"), "/test_list.txt");
 /// The statuses and comments, one test a line: its key in hex, a tab, its
-/// status word, a tab, its comment (none before 2026-12-14).
+/// status word, a tab, its comment (none before 2026-12-14). Read and
+/// written as a save is ([`TestList::open`], [`TestList::save`]).
 pub const CARD_STATE: &str = concat!(env!("NFSU2_DATA_ROOT"), "/test_list_state.txt");
 /// The build's own list; a public build has none (no Developer pages).
 #[cfg(not(feature = "public"))]
@@ -331,6 +332,22 @@ impl TestList {
         }
     }
 
+    /// [`load`](Self::load) with the state file at `state`, recovered from
+    /// its backup or set aside when it does not read
+    /// (`save_file::read_or_set_aside`), so that the next status written
+    /// never goes over the ones that were not read; the run log's lines.
+    pub fn open(card_list: Option<&str>, state: &std::path::Path) -> (Self, Vec<String>) {
+        let (text, lines) = crate::save_file::read_or_set_aside(state);
+        (Self::load(card_list, text.as_deref()), lines)
+    }
+
+    /// The card's statuses and comments written, whole or not at all
+    /// (`save_file::write`; its end line has no tab, so no reader of the
+    /// file takes it for a test).
+    pub fn save(&self, state: &std::path::Path) -> std::io::Result<()> {
+        crate::save_file::write(state, self.state_text())
+    }
+
     /// Steps a test's status; the run log's line for it.
     pub fn step(&mut self, index: usize) -> Option<String> {
         let item = self.items.get_mut(index)?;
@@ -482,6 +499,51 @@ mod tests {
         let again = TestList::load(Some(LIST), Some(&format!("{key:08x}\tdone\n")));
         assert_eq!(again.items[2].state, State::Done);
         assert_eq!(again.items[2].comment, "");
+    }
+
+    /// The Author's statuses and comments through the card: kept by a cut
+    /// or broken file, from its backup or beside the new one.
+    #[test]
+    fn a_state_that_does_not_read_is_not_wiped() {
+        use crate::save_file::{beside, BACKUP, UNREAD};
+        let root = std::env::temp_dir().join("nfsu2-test-list-state");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = root.join("test_list_state.txt");
+        let (mut list, lines) = TestList::open(Some(LIST), &state);
+        assert!(lines.is_empty());
+        list.step(0);
+        list.set_comment(1, "the timer is late");
+        list.save(&state).unwrap();
+        let same = |list: &TestList| {
+            assert_eq!(list.items[0].state, State::Done);
+            assert_eq!(list.items[1].comment, "the timer is late");
+        };
+        let (again, lines) = TestList::open(Some(LIST), &state);
+        same(&again);
+        assert!(lines.is_empty());
+        // Cut short, then not text: the backup's.
+        let whole = std::fs::read(&state).unwrap();
+        for broken in [whole[..12].to_vec(), b"\xFF\xFE".to_vec()] {
+            std::fs::write(&state, &broken).unwrap();
+            let (again, lines) = TestList::open(Some(LIST), &state);
+            same(&again);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+        }
+        // An older build's file, no end line and no backup.
+        std::fs::remove_file(beside(&state, BACKUP)).unwrap();
+        std::fs::write(&state, list.state_text()).unwrap();
+        same(&TestList::open(Some(LIST), &state).0);
+        // Not text and no backup: kept beside the next one written.
+        let broken = [list.state_text().as_bytes(), b"\xE9"].concat();
+        std::fs::write(&state, &broken).unwrap();
+        let (mut again, lines) = TestList::open(Some(LIST), &state);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(again.items[0].state, State::Open);
+        again.step(2);
+        again.save(&state).unwrap();
+        assert_eq!(std::fs::read(beside(&state, UNREAD)).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -977,6 +977,15 @@ pub fn default_colours() -> [u32; 3] {
     ]
 }
 
+/// The colour an empty colour slot stands for ([`default_colours`]), by its
+/// car slot; `None` for any other slot.
+pub fn stock_colour(slot: u16) -> Option<u32> {
+    (0..LAYER_SLOTS.len()).find_map(|layer| {
+        let n = colour_slots(layer).iter().position(|&each| each == slot)?;
+        Some(default_colours()[n])
+    })
+}
+
 /// A setup's fitted layers, bottom first, as `CarSource::set_vinyls` takes
 /// them: each layer slot's vinyl with its three colour slots' parts, an
 /// empty one the default's, given what `part` says each car slot holds.
@@ -1241,5 +1250,9 @@ mod setup_tests {
         assert_eq!(colour_slots(0), [77, 78, 79]);
         assert_eq!(colour_slots(3), [89, 90, 91]);
         assert_eq!(cleared_by_unique(1), vec![64, 66, 67]);
+        assert_eq!(stock_colour(77), Some(default_colours()[0]));
+        assert_eq!(stock_colour(91), Some(default_colours()[2]));
+        assert_eq!(stock_colour(92), None);
+        assert_eq!(stock_colour(64), None);
     }
 }

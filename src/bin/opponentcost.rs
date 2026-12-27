@@ -63,6 +63,11 @@ mod car_suspension;
 mod car_trunk_audio;
 #[path = "../car_vinyls.rs"]
 mod car_vinyls;
+#[path = "../geometry_pieces.rs"]
+mod geometry_pieces;
+#[allow(dead_code)]
+#[path = "../language.rs"]
+mod language;
 #[path = "../player_car.rs"]
 mod player_car;
 #[path = "../shop_prices.rs"]
@@ -208,8 +213,9 @@ fn main() {
             .map(|texture| texture.width as usize * texture.height as usize * 4)
             .sum();
         let batches = asset
-            .triangles
+            .body_model
             .iter()
+            .chain(&asset.wheel_model)
             .map(|triangle| triangle.texture)
             .collect::<std::collections::BTreeSet<_>>()
             .len();
@@ -221,7 +227,7 @@ fn main() {
             mib(build_peak.max(read_peak)),
             mib(model),
             mib(rgba),
-            asset.triangles.len(),
+            asset.body_triangles + asset.wheel_triangles,
             asset.textures.len(),
             batches,
         );

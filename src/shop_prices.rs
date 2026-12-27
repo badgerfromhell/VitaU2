@@ -2,8 +2,8 @@
 //! A.2): each part is a shop item, and the career's price table in
 //! `GLOBALB.BUN` (container `0x80034A10`, sub-chunk `0x34A1C`, loaded by
 //! `0x512C00` to `0x83845C`) gives an item's price at each of the three
-//! levels. Level-4 (unique) parts and items with no price are free. Free roam
-//! has no bank, so a price is shown and not charged (ours).
+//! levels. Level-4 (unique) parts and items with no price are free. `bank`
+//! charges them.
 
 const CAREER_CONTAINER: u32 = 0x8003_4A10;
 const PRICES_CHUNK: u32 = 0x0003_4A1C;

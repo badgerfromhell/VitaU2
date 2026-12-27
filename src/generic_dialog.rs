@@ -467,6 +467,13 @@ pub mod asked {
         TUNE_STORE: Question, None, [(0x55A580, 159)], [
             label("CONFIRM_SETTINGS_CHANGED_STORE"),
         ];
+        /// A tuning page's tip (`0x5650C0` with `0x510120`'s text,
+        /// `0x5654D0` with the graph's and the nitrous's); the empty string.
+        TUNE_TIP: Notice, None, [(0x5654D0, 638)], [
+            label("DYNO_TIP_ECU"),
+            label("DYNO_TIP_TURBO"),
+            label("DYNO_TIP_NITROUS"),
+        ];
         /// Gameplay > Save moved (`0x4A7F70`); the empty string.
         GAMEPLAY_SAVE: Question, None, [(0x4A7F70, 159)], [0x22BC_94AF, 0xF356_8B86];
         /// The help bar's Quit Game (`0x55DE00`); the empty string.
@@ -518,6 +525,21 @@ pub struct Bank {
     pub installed: Asked,
     pub short: Asked,
     pub ask: Asked,
+}
+
+/// The package a dialog asked with the empty string is drawn in, by the
+/// body its `changes` write in the language's own bytes.
+pub fn sized(
+    changes: &Changes,
+    strings: &crate::language::Strings,
+    line_height: f32,
+) -> &'static str {
+    let bytes = changes
+        .by_hash
+        .get(&object::BODY)
+        .and_then(|change| change.text.as_deref())
+        .map_or(0, |body| strings.file_bytes(body));
+    package(None, bytes, line_height)
 }
 
 /// `0x526C40`: `named` the package the caller asked for, else the size by
@@ -717,6 +739,62 @@ mod tests {
         assert_eq!(package(None, 81, 32.0), MED);
         assert_eq!(package(None, 160, 32.0), MED);
         assert_eq!(package(None, 161, 32.0), LARGE);
+    }
+
+    /// The size counts the language file's own bytes: every string of every
+    /// language the port offers, Korean's pairs among them, measured from
+    /// its text as from the file.
+    #[test]
+    fn the_body_is_measured_in_the_files_bytes() {
+        for language in crate::language::OFFERED {
+            let Ok(file) = std::fs::read(format!("../nfsu2/{}", language.file())) else {
+                return;
+            };
+            let raw = crate::language::Strings::parse(&file);
+            let strings = crate::language::Strings::parse_wide(&file);
+            let mut checked = 0;
+            for hash in strings.hashes() {
+                let (Some(raw), Some(text)) = (raw.get(hash), strings.get(hash)) else {
+                    continue;
+                };
+                assert_eq!(
+                    strings.file_bytes(text),
+                    raw.chars().count(),
+                    "{}: {hash:08X} {text}",
+                    language.file()
+                );
+                checked += 1;
+            }
+            assert!(checked > 3000, "{}: {checked}", language.file());
+        }
+    }
+
+    /// The main menu's questions, each asked with the empty string, so sized
+    /// by its body: too many cars and a delete (`0x4FC1F0`), the
+    /// transmission (`0x497D50`), Quit Game (`0x55DE00`) and the save
+    /// prompt's (`0x49C690`); and the size each has in English, the save
+    /// prompt's and the car limit's past SMALL's 80 bytes.
+    #[test]
+    fn the_menus_questions_are_sized_by_their_bodies() {
+        let asked = [
+            (0x4FC1F0, 2945, 0x9192_1A8D, Asker::NoticeButton, MED),
+            (0x4FC1F0, 2945, 0x3671_61F5, Asker::Question, SMALL),
+            (0x497D50, 78, 0x3000_3D27, Asker::Question, SMALL),
+            (0x55DE00, 409, 0x9DE6_B485, Asker::Question, SMALL),
+            (0x49C690, 812, 0x22BC_94AF, Asker::Question, MED),
+            (0x49C690, 812, 0xF356_8B86, Asker::Question, MED),
+        ];
+        if let Some((_, strings)) = crate::feng::rest_check::fonts_and_strings() {
+            for (_, _, body, _, size) in asked {
+                let changes = changes(
+                    &Dialog::open(Buttons::YES_NO),
+                    strings.get(body).unwrap(),
+                    &|_| None,
+                    0.0,
+                );
+                assert_eq!(sized(&changes, &strings, 32.0), size, "{body:08X}");
+            }
+        }
     }
 
     /// The buttons' words: every shop question's Yes and No pushed before

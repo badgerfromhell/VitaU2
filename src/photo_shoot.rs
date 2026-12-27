@@ -778,6 +778,21 @@ pub enum Opening {
     Doors,
 }
 
+impl Opening {
+    /// Its sound outside the front end, a pattern of the collisions' list
+    /// (`0x61F820`: the sound manager's `+0x90` other than 1): the hood's 3
+    /// opening and 2 shutting, the trunk's 5 and 4, the doors' 1 and 0, the
+    /// pair playing one.
+    pub fn pattern(self, open: bool) -> usize {
+        let shut = match self {
+            Opening::Doors => 0,
+            Opening::Hood => 2,
+            Opening::Trunk => 4,
+        };
+        shut + usize::from(open)
+    }
+}
+
 /// What a press asks of the game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {

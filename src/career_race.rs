@@ -23,7 +23,9 @@
 //!   track record's region (`+0x40`) and sprint byte (`+0x85`, a run to a
 //!   finish line, `0x89E7B4`).
 //! - **The reward** (`0x541420`, N4c): a win, the race's place 1, pays the
-//!   race's purse, once (`D27`); a loss pays nothing. The purse
+//!   race's purse the first time it is won (`+0xD26`, [`pays`]); a loss pays
+//!   nothing, nor does a race started from the crib's World Map (`+0xD27`),
+//!   whose win counts all the same. The purse
 //!   (`0x532E50`, and the prompt's `0x500C30`) is the event's `+0x30`, or,
 //!   for a sponsor's race (`+0x34` 1) with a sponsor signed on the stage
 //!   (the stage block's `+0xE8`, `+0x7AF8` the stage), that sponsor's
@@ -38,6 +40,23 @@ pub fn purse(category: u8, cash: i32, signed: Option<&Sponsor>) -> i32 {
         Some(sponsor) if category == 1 => i32::from(sponsor.event_cash),
         _ => cash,
     }
+}
+
+/// Whether a career race's win pays its purse and its reputation, and shows
+/// the reward page (`0x541420`, `0x500DB0` at `0x4F3FED`): the event not won
+/// when the race was entered (the career's `+0xD26`, `0x532EA0`), and the
+/// race not started from the crib's World Map (`from_map`, its `+0xD27`,
+/// `0x85BA67`: `0x5325E0` sets it, every race start after it clears it,
+/// `0x5322E0`, so a Restart's win pays, and a tournament's whose next round
+/// was run). The win, its messages and its stage go on either way.
+pub fn pays(won_before: bool, from_map: bool) -> bool {
+    !won_before && !from_map
+}
+
+/// Whether Return to Explore asks for the race's outro (`0x513A50`): not
+/// after a race started from the crib's World Map (`+0xD27`, as [`pays`]).
+pub fn plays_outro(from_map: bool) -> bool {
+    !from_map
 }
 
 /// The sponsor signed on `stage` (`sponsors` the save's, by stage), from
@@ -243,8 +262,9 @@ pub struct Race {
     /// Career Difficulty (`0x5322E0`, `career_field::difficulty`), a Quick
     /// Race's its own option.
     pub difficulty: usize,
-    /// The race's catch-up (`0x89E7F8`): a career race's off (not read), a
-    /// Quick Race's its option.
+    /// The race's catch-up (`0x89E7F8`): a Quick Race's its option, a career
+    /// race's off (its setup `0x5322E0` writes none, `ai_pace::setup_catchup`,
+    /// so free roam's 0 stands).
     pub catch_up: bool,
     /// A Lap KO (`0x89E7B0` 3, `race_knockout`): a Quick Race's circuit
     /// with the option on, never a career race.
@@ -660,6 +680,17 @@ impl TrackInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A race from the crib's World Map pays nothing and has no outro; the
+    /// same race engaged in the world, or restarted, pays its first win and
+    /// has one (`0x541420`, `0x513A50`).
+    #[test]
+    fn the_crib_maps_race_pays_nothing() {
+        assert!(pays(false, false) && plays_outro(false));
+        assert!(!pays(false, true) && !plays_outro(true));
+        // Won before: nothing more to pay, wherever it was started.
+        assert!(!pays(true, false) && !pays(true, true));
+    }
 
     /// The prompt's package holds every object `0x4B53C0` writes, and the
     /// buttons run their `HIGHLIGHT` and `UNHIGHLIGHT`.

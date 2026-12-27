@@ -12,11 +12,24 @@
 //! lamps (`0x5CAAD0`), and laid on the screen as a quad at 200..440 by 15..95
 //! of the 640 x 480 canvas, its U reversed: a mirror (`0x5CBF40`).
 //!
-//! Ours: the world's opaque, light and cutout passes and the traffic are
-//! drawn, not its particles or lamps; the mirror's camera takes the car's
-//! own up for the eye's lift; the quad is drawn opaque, where the original
-//! blends it at the target's alpha, since this runtime's world writes the
-//! road's reflectivity into the frame's alpha.
+//!
+//! Over the scene it draws the other cars' lamps (`0x5CAED2`, `0x61AE90`) and
+//! the sections' street lamps (`0x5CAEE5`, `0x491860`; not the light markers'
+//! reflectors and traffic lights, which only the main views pool), then two
+//! textures of `InGameCommon.bun` over the whole target through the front
+//! end's effect: [`TINT`], black at an alpha of 136 of 255, blended over it
+//! (`0x5CAF72`), and [`MASK`], whose alpha replaces the target's (`0x5CAFAA`:
+//! ONE/ZERO with only the alpha written). The quad on the screen is blended
+//! by that alpha (`0x5CC1B3`), so the mirror is the mask's rounded strip, and
+//! the front end's effect doubles its colour ([`QUAD_SCALE`]), which the tint
+//! answers: 0.93 of the scene.
+//!
+//! Ours: the world's opaque, light and cutout passes, the cars and the lamps
+//! are drawn, not the particles; the mirror's camera takes the car's own up
+//! for the eye's lift; the racers' lamps leave no nitrous trail there, which
+//! only their tail lamps have and those face away from the mirror.
+
+use crate::world_flares::{self, Flare, FlareQuad};
 
 /// The target's side, pixels (`0x7FEE80`, `0x7FEE84`).
 pub const TARGET_SIZE: u32 = 256;
@@ -33,6 +46,23 @@ pub const EYE_LIFT: f32 = 0.5;
 pub const MIN_SIZE: f32 = 32.0;
 /// The quad on the 640 x 480 canvas (`0x5CC0F5`): left, top, right, bottom.
 pub const CANVAS_RECT: [f32; 4] = [200.0, 15.0, 440.0, 95.0];
+
+/// The two textures laid over the target (`0x5B98B0`, 128 x 64 in
+/// `InGameCommon.bun`): what darkens the picture, and its shape.
+pub const TINT: &str = "RVM";
+pub const MASK: &str = "RVM_MASK";
+/// What the front end's effect multiplies a texture's colour by
+/// (`IDI_FE_FX`: `mul r0,t0,v0; add r0.rgb,r0,r0`), its alpha as it is.
+pub const QUAD_SCALE: f32 = 2.0;
+/// The most lamp quads the mirror draws a frame (ours: what its vertex
+/// buffer holds; a street's lamps and a field of cars come to about a
+/// hundred).
+pub const MOST_LAMPS: usize = 256;
+
+/// The view's pixel scale (`eView+0xC`, `0x5C7EC0`).
+pub fn pixel_scale() -> f32 {
+    256.0 / (fov() * 0.5).tan()
+}
 
 /// The field of view in radians.
 pub fn fov() -> f32 {
@@ -154,6 +184,105 @@ pub fn sees(camera: &Camera, centre: [f32; 3], radius: f32) -> bool {
     size >= MIN_SIZE
 }
 
+/// Whether a point is inside the mirror's view (`0x5BC450`, the six planes).
+pub fn sees_point(camera: &Camera, point: [f32; 3]) -> bool {
+    let relative = [
+        point[0] - camera.eye[0],
+        point[1] - camera.eye[1],
+        point[2] - camera.eye[2],
+    ];
+    let depth = dot(relative, camera.forward);
+    let half = depth * (fov() * 0.5).tan();
+    depth > NEAR
+        && depth < FAR
+        && dot(relative, camera.right).abs() < half
+        && dot(relative, camera.up).abs() < half
+}
+
+/// Adds a lamp's quads as the mirror draws them (`0x490920` in its mode 0
+/// for view 3) to `out`, while they fit [`MOST_LAMPS`]: `glow` the menu's
+/// flare strength. Their colours go to the nearest step of 8, so lamps
+/// alike share a draw (ours, the tint being per draw).
+pub fn push_lamp(
+    out: &mut Vec<FlareQuad>,
+    camera: &Camera,
+    flare: &Flare,
+    intensity: f32,
+    glow: f32,
+) {
+    if !sees_point(camera, flare.position) {
+        return;
+    }
+    for layer in world_flares::mirror_layers(flare.kind) {
+        if out.len() >= MOST_LAMPS {
+            return;
+        }
+        let Some(mut quad) = world_flares::evaluate_at(
+            flare,
+            layer,
+            camera.eye,
+            camera.forward,
+            pixel_scale(),
+            intensity,
+        ) else {
+            continue;
+        };
+        quad.color = quad.additive_colour(glow).map(|channel| match channel {
+            0..=7 => channel,
+            _ => channel.saturating_add(4) & !7,
+        });
+        quad.alpha = 255;
+        if quad.color.iter().any(|channel| *channel > 0) {
+            out.push(quad);
+        }
+    }
+}
+
+/// Adds a car's lamps ([`push_lamp`]): each marker's hash, place and
+/// direction in the car's space, `matrix` the car's in the world,
+/// column-major (`0x615630`).
+pub fn push_car(
+    out: &mut Vec<FlareQuad>,
+    camera: &Camera,
+    matrix: &[f32; 16],
+    markers: impl Iterator<Item = (u32, [f32; 3], [f32; 3])>,
+    headlights: bool,
+    braking: bool,
+    glow: f32,
+) {
+    let place = |v: [f32; 3], w: f32| -> [f32; 3] {
+        std::array::from_fn(|axis| {
+            matrix[axis] * v[0]
+                + matrix[4 + axis] * v[1]
+                + matrix[8 + axis] * v[2]
+                + matrix[12 + axis] * w
+        })
+    };
+    for (hash, position, direction) in markers {
+        let Some((kind, intensity)) = world_flares::car_lamp(hash, headlights, braking) else {
+            continue;
+        };
+        let flare = Flare {
+            position: place(position, 1.0),
+            direction: place(direction, 0.0),
+            kind,
+            flags: world_flares::DIRECTIONAL,
+        };
+        push_lamp(out, camera, &flare, intensity, glow);
+    }
+}
+
+/// The two textures' quad over the whole target in clip space (`0x5C27B0`),
+/// as triangles: x, y, u, v.
+pub const TARGET_QUAD: [[f32; 4]; 6] = [
+    [-1.0, 1.0, 0.0, 0.0],
+    [1.0, 1.0, 1.0, 0.0],
+    [1.0, -1.0, 1.0, 1.0],
+    [-1.0, 1.0, 0.0, 0.0],
+    [1.0, -1.0, 1.0, 1.0],
+    [-1.0, -1.0, 0.0, 1.0],
+];
+
 /// The quad on a screen of `screen` pixels, the canvas centred at the
 /// height's scale as the front end draws it (`feng::canvas`, an
 /// even scale): left, top, right, bottom.
@@ -249,6 +378,97 @@ mod tests {
             "projected under 32"
         );
         assert!(sees(&camera, [0.0, 0.0, 0.0], 3.0), "around the eye");
+    }
+
+    /// A car's headlamps show in the mirror when it follows, at 2.7 times the
+    /// main view's inner size at full intensity; its tail lamps face away and
+    /// do not, nor does anything ahead of the eye.
+    #[test]
+    fn the_lamps_behind_shine_in_it() {
+        let camera = camera([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let lamps = [
+            (0x9DB9_0133u32, [2.0, 0.7, 0.5], [1.0, 0.0, 0.0]),
+            (0x31A6_6786, [-2.0, 0.7, 0.5], [-1.0, 0.0, 0.0]),
+        ];
+        let at = |x: f32| {
+            let mut matrix = [0.0f32; 16];
+            for axis in 0..4 {
+                matrix[axis * 5] = 1.0;
+            }
+            matrix[12] = x;
+            let mut out = Vec::new();
+            push_car(
+                &mut out,
+                &camera,
+                &matrix,
+                lamps.iter().copied(),
+                true,
+                false,
+                1.0,
+            );
+            out
+        };
+        let behind = at(-20.0);
+        assert_eq!(behind.len(), 2, "{behind:?}");
+        assert!(behind.iter().all(|quad| quad.texture < 2));
+        // The inner layer: 172.8 of the view's pixels at the clamp's most,
+        // 0.048 of a metre each (18 m over the pixel scale is past it).
+        let inner = behind.iter().find(|quad| quad.texture == 0).unwrap();
+        assert!((inner.half_size - 172.8 * 0.048).abs() < 0.1, "{inner:?}");
+        assert!(at(30.0).is_empty());
+        assert!(at(-250.0).is_empty(), "past the far plane");
+        // Never more than the buffer holds.
+        let mut out = Vec::new();
+        for _ in 0..MOST_LAMPS {
+            push_car(
+                &mut out,
+                &camera,
+                &[
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -20.0, 0.0, 0.0,
+                    1.0,
+                ],
+                lamps.iter().copied(),
+                true,
+                false,
+                1.0,
+            );
+        }
+        assert_eq!(out.len(), MOST_LAMPS);
+    }
+
+    /// The two textures of `InGameCommon.bun`: the tint black at 136 of 255
+    /// wherever the shape is whole, so the doubled picture is 0.93 of the
+    /// scene; the shape one strip, clear at every edge.
+    #[test]
+    fn the_shape_and_the_tint_are_the_originals() {
+        let Ok(raw) = std::fs::read("../nfsu2/GLOBAL/InGameCommon.bun") else {
+            return;
+        };
+        let packs = crate::feng::texture_packs(&raw);
+        let index = crate::feng::PackIndex::new(&packs);
+        let texture = |name: &str| {
+            index
+                .texture(&packs, crate::feng::feng_hash(name))
+                .unwrap_or_else(|| panic!("no {name}"))
+        };
+        let (tint, mask) = (texture(TINT), texture(MASK));
+        assert_eq!((tint.width, tint.height), (128, 64));
+        assert_eq!((mask.width, mask.height), (128, 64));
+        let mut whole = 0;
+        for y in 0..64usize {
+            for x in 0..128usize {
+                let at = (y * 128 + x) * 4;
+                let edge = x == 0 || y == 0 || x == 127 || y == 63;
+                assert!(!edge || mask.rgba[at + 3] == 0);
+                if mask.rgba[at + 3] == 255 {
+                    whole += 1;
+                    assert_eq!(tint.rgba[at..at + 4], [0, 0, 0, 136], "{x} {y}");
+                }
+            }
+        }
+        assert!((3000..4000).contains(&whole), "{whole}");
+        let seen = QUAD_SCALE * (1.0 - 136.0 / 255.0);
+        assert!((seen - 0.933).abs() < 0.001);
     }
 
     /// On the Vita's 960 x 544 the quad stands at 344..616 by 17..107.7, its

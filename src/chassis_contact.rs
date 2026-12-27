@@ -26,7 +26,7 @@ use crate::chassis_simplex::{
     self, cross, difference, dot, normalize, same_point, witness, Shape, Side, TrackShape,
     WitnessPath, WitnessState, TRACK_THICKNESS, XZY, ZYX,
 };
-use crate::region_geometry::PhysicsTri;
+use crate::region_geometry::{PhysicsTri, Triangles};
 
 type P = [f32; 3];
 
@@ -102,6 +102,9 @@ pub const TRACK_REMAINING: f32 = 1000.0;
 /// (`fixed_one_side`), and a side once decided is remembered.
 pub const FIXED_ONE_SIDE: bool = true;
 pub const REMEMBER_SIDE: bool = true;
+/// How far short of a wall's face a push leaves a hull's centre (ours,
+/// [`ContactWorld::settle`]), metres.
+pub const SHORT_OF_WALL: f32 = 0.05;
 /// The live track bodies the pool holds (ours: the original's pool size is
 /// not read).
 pub const TRACK_POOL: usize = 96;
@@ -823,7 +826,11 @@ impl Polygon {
     /// sharing the first's first and third corners), the rest as they are.
     /// A drawn wall, with no original flags, is two-sided (ours); an
     /// original polygon is two-sided only in a race barrier group.
-    pub fn collect(triangles: &[PhysicsTri], indices: &[usize], out: &mut Vec<Polygon>) {
+    pub fn collect(
+        triangles: &(impl Triangles + ?Sized),
+        indices: &[usize],
+        out: &mut Vec<Polygon>,
+    ) {
         let mut taken = std::collections::HashSet::<usize>::new();
         for &index in indices {
             if taken.contains(&index) {
@@ -947,14 +954,14 @@ impl Polygon {
     }
 }
 
-/// Which cooked triangles the contact takes (ours): the original's ground
-/// and walls, and the drawn world's walls.
+/// Which cooked triangles the contact takes (ours): the original's ground,
+/// walls and unflagged upright faces, and the drawn world's walls. The
+/// original's list refuses none by its slope (`0x5E0D30`, `0x5AE930`); the
+/// `0x0800` class is left out (`region_geometry::is_original_face`).
 pub fn eligible(triangle: &PhysicsTri) -> bool {
-    if triangle.original_collision {
-        crate::region_geometry::is_original_ground(triangle) || triangle.body_collision
-    } else {
-        triangle.body_collision
-    }
+    triangle.body_collision
+        || triangle.original_collision
+            && triangle.collision_flags & crate::region_geometry::ORIGINAL_NOT_GROUND == 0
 }
 
 /// The car's body as the contact works on it: the original's rigid body
@@ -971,6 +978,19 @@ pub struct CarState {
     pub heading: f32,
     pub pitch: f32,
     pub roll: f32,
+}
+
+impl CarState {
+    /// Turned by `angle` about the world's up, its velocity left.
+    pub fn turn(&mut self, angle: f32) {
+        let (sin, cos) = angle.sin_cos();
+        for lane in 0..3 {
+            let [x, y] = [self.rotation[4 * lane], self.rotation[4 * lane + 1]];
+            self.rotation[4 * lane] = x * cos - y * sin;
+            self.rotation[4 * lane + 1] = x * sin + y * cos;
+        }
+        self.heading += angle;
+    }
 }
 
 /// The port's rotation as the original's column-major lanes: the car's
@@ -1459,6 +1479,14 @@ impl ContactWorld {
         self.turn = None;
     }
 
+    /// The world's records changed: the next gather asks it again. The
+    /// pairs stay, since a resident record's triangles keep their numbers
+    /// (`record_residency::MergedPhysics`) and one whose polygon has left
+    /// goes at the next step (`delete_stale`).
+    pub fn world_changed(&mut self) {
+        self.polygons.clear();
+    }
+
     /// What a replay snapshot keeps of the contact between steps (item
     /// 175, R3, ours: the whole of it, so a replay from the snapshot meets
     /// the walls as the race did): the live pairs, the query's rectangle and
@@ -1499,16 +1527,23 @@ impl ContactWorld {
     }
 
     /// `0x592E60`: a pair whose polygon's bounds no longer touch the car's
-    /// is deleted; so is one whose polygon has left the world.
-    fn delete_stale(&mut self, position: P, triangles: &[PhysicsTri]) {
+    /// is deleted; so is one whose polygon has left the world, and then the
+    /// polygons gathered with it are of a world that is gone too: the next
+    /// gather asks again ([`Self::world_changed`], for a car nobody told).
+    fn delete_stale(&mut self, position: P, triangles: &(impl Triangles + ?Sized)) {
         let (lo, hi) = self.xy_bounds(position);
+        let mut left = false;
         self.pairs.retain(|pair| {
             let present = triangles.get(pair.polygon.key).is_some_and(|triangle| {
                 triangle.p[0] == pair.polygon.identity[0]
                     && triangle.p[1] == pair.polygon.identity[1]
             });
+            left |= !present;
             present && bounds_overlap(lo, hi, pair.polygon.min, pair.polygon.max, 0.0)
         });
+        if left {
+            self.world_changed();
+        }
     }
 
     /// `0x5E7100`, `0x5AE930`: the candidate polygons in the query
@@ -1521,7 +1556,7 @@ impl ContactWorld {
         &mut self,
         state: &CarState,
         body: &PortBody,
-        triangles: &[PhysicsTri],
+        triangles: &(impl Triangles + ?Sized),
         gather: &mut dyn FnMut([f32; 2], [f32; 2], bool, &mut Vec<usize>),
     ) {
         let (lo, hi) = self.xy_bounds(state.position);
@@ -2060,7 +2095,7 @@ impl ContactWorld {
     pub fn step(
         &mut self,
         body: &PortBody,
-        triangles: &[PhysicsTri],
+        triangles: &(impl Triangles + ?Sized),
         gather: &mut dyn FnMut([f32; 2], [f32; 2], bool, &mut Vec<usize>),
     ) -> StepOut {
         self.step_within(body, triangles, gather, &mut EventBudget::frame())
@@ -2073,7 +2108,7 @@ impl ContactWorld {
     pub fn step_within(
         &mut self,
         body: &PortBody,
-        triangles: &[PhysicsTri],
+        triangles: &(impl Triangles + ?Sized),
         gather: &mut dyn FnMut([f32; 2], [f32; 2], bool, &mut Vec<usize>),
         budget: &mut EventBudget,
     ) -> StepOut {
@@ -2085,6 +2120,83 @@ impl ContactWorld {
         self.close(body)
     }
 
+    /// The car where the contact between the cars pushed it, `from` its
+    /// state before, set out of the walls it was pushed into. The
+    /// original's cars and walls are one list of events (`0x5FFA50`): after
+    /// each, the pairs of both its bodies are made and queried again, so a
+    /// car another pushes into a wall meets it in the same step. The port's
+    /// contact between the cars comes after its step with the world, and a
+    /// car it pushed takes one more, of no length.
+    ///
+    /// Ours: the push never carries the hull's centre through a wall's face.
+    /// A race barrier's side is the one that centre is on (`0x593DF0`), so in
+    /// the original a car set 1.4 m off over the line stays beyond it.
+    pub fn settle(
+        &mut self,
+        from: &CarState,
+        body: &PortBody,
+        triangles: &(impl Triangles + ?Sized),
+        gather: &mut dyn FnMut([f32; 2], [f32; 2], bool, &mut Vec<usize>),
+        budget: &mut EventBudget,
+    ) -> StepOut {
+        let mut body = *body;
+        let middle = |state: &CarState| {
+            cached_centre(self.shape.box_centre, &state.rotation, state.position)
+        };
+        let from = middle(from);
+        let to = middle(&body.car_state(self.rigid.cog));
+        let share = self.short_of_walls(from, to);
+        if share < 1.0 {
+            for h in 0..3 {
+                body.origin[h] -= ((d(to[h]) - d(from[h])) * (1.0 - share)) as f32;
+            }
+        }
+        self.begin_step(&body, 0.0);
+        self.step_within(&body, triangles, gather, budget)
+    }
+
+    /// How much of the way from `from` to `to` the hull's centre goes before
+    /// it is [`SHORT_OF_WALL`] of the first wall's face it would cross, of
+    /// the polygons about it at its last step.
+    fn short_of_walls(&self, from: P, to: P) -> f64 {
+        let mut share = 1.0f64;
+        for polygon in &self.polygons {
+            if d(polygon.normal[2]).abs() > d(GROUND_NORMAL_Z) {
+                continue;
+            }
+            let off = |p: P| {
+                dot(
+                    difference(p, polygon.slots[0]),
+                    polygon.normal,
+                    chassis_simplex::XYZ,
+                )
+            };
+            let (a, b) = (off(from), off(to));
+            // A one-sided wall is crossed from its face alone: it pushes a
+            // car behind it out by itself.
+            if (a > 0.0) == (b > 0.0) || (a < 0.0 && !polygon.two_sided) {
+                continue;
+            }
+            let at = a / (a - b);
+            let point: P =
+                std::array::from_fn(|h| (d(from[h]) + (d(to[h]) - d(from[h])) * at) as f32);
+            let slots = &polygon.slots[..polygon.count];
+            let inside = slots.iter().enumerate().all(|(k, &corner)| {
+                let edge = difference(slots[(k + 1) % slots.len()], corner);
+                dot(
+                    cross(edge, difference(point, corner)),
+                    polygon.normal,
+                    chassis_simplex::XYZ,
+                ) >= 0.0
+            });
+            if inside {
+                let short = (a.abs() - d(SHORT_OF_WALL)) / (a - b).abs();
+                share = share.min(short.max(0.0));
+            }
+        }
+        share
+    }
+
     /// The step's first half (`0x5FFA50` before its loop): stale pairs
     /// deleted, candidates paired, every pair queried and its event queued
     /// by time. The step's state is kept for [`Self::resolve_next`] and
@@ -2092,7 +2204,7 @@ impl ContactWorld {
     pub fn open(
         &mut self,
         body: &PortBody,
-        triangles: &[PhysicsTri],
+        triangles: &(impl Triangles + ?Sized),
         gather: &mut dyn FnMut([f32; 2], [f32; 2], bool, &mut Vec<usize>),
     ) {
         self.stats = Stats::default();
@@ -2150,7 +2262,7 @@ impl ContactWorld {
     pub fn resolve_next(
         &mut self,
         body: &PortBody,
-        triangles: &[PhysicsTri],
+        triangles: &(impl Triangles + ?Sized),
         gather: &mut dyn FnMut([f32; 2], [f32; 2], bool, &mut Vec<usize>),
     ) {
         let Some(mut turn) = self.turn.take() else {
@@ -2233,7 +2345,7 @@ impl ContactWorld {
 /// [`ContactWorld::step_within`] exactly.
 pub fn step_together(
     cars: &mut [(&mut ContactWorld, PortBody)],
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     gather: &(dyn Fn([f32; 2], [f32; 2], bool, &mut Vec<usize>) + Sync),
     budget: &mut EventBudget,
     run: &dyn Fn(usize, &(dyn Fn(usize) + Sync)),
@@ -2604,6 +2716,74 @@ mod tests {
         assert!(most > 1, "the roof over more than one quad");
     }
 
+    /// A record out of the world and in again may take another place, so its
+    /// triangles take other numbers. A car at rest on it, whose rectangle
+    /// asks for nothing new, takes the numbers there are now all the same,
+    /// told of the change or not: a racer's and a struck traffic car's
+    /// contact is not told, nor one a replay's snapshot puts back
+    /// ([`ContactWorld::restore`]). Until 2026-12-26 its polygons kept the
+    /// old numbers for as long as it lay still, every pair made of them gone
+    /// at the next event, its revisits (`0x802084`) with it: the frame's
+    /// twenty events (`0x802080`), every car's, on the one road.
+    #[test]
+    fn a_car_at_rest_takes_its_roads_new_numbers() {
+        let Some((shape, rigid)) = stock_240sx() else {
+            return;
+        };
+        let road = road_triangles(0.0, 40.0);
+        // The same road six numbers on, nothing where it was.
+        let mut moved = vec![PhysicsTri::inert(); 6];
+        moved.extend(road.iter().cloned());
+        let roof = shape
+            .raw
+            .iter()
+            .map(|v| v[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut world = ContactWorld::new(shape, rigid);
+        let mut body = PortBody {
+            origin: [0.0, 0.0, roof + 0.05],
+            heading: 0.0,
+            pitch: 0.0,
+            roll: std::f32::consts::PI,
+            yaw_rate: 0.0,
+            pitch_rate: 0.0,
+            roll_rate: 0.0,
+            origin_velocity: [0.0; 3],
+            wheels_in_contact: 0,
+            previous_contacts: 0,
+        };
+        let dt = 1.0 / 60.0;
+        let mut step = |world: &mut ContactWorld, triangles: &[PhysicsTri], first: usize| {
+            world.begin_step(&body, dt);
+            body.origin_velocity[2] -= 9.8 * dt;
+            body.origin[2] += body.origin_velocity[2] * dt;
+            let out = world.step(&body, triangles, &mut |_, _, _, out| {
+                out.clear();
+                out.extend([first, first + 1]);
+            });
+            body = out.body;
+            assert!(out.stats.events <= MAX_REVISITS, "{}", out.stats.line());
+            world
+                .pairs
+                .iter()
+                .map(|pair| pair.polygon.key)
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..120 {
+            step(&mut world, &road, 0);
+        }
+        assert_eq!(step(&mut world, &road, 0), vec![0], "it lies on the road");
+        let snapshot = world.checkpoint();
+        for k in 0..10 {
+            assert_eq!(step(&mut world, &moved, 6), vec![6], "step {k}");
+        }
+        // The snapshot's own numbers are the old ones.
+        world.restore(&snapshot);
+        for k in 0..10 {
+            assert_eq!(step(&mut world, &moved, 6), vec![6], "restored, {k}");
+        }
+    }
+
     /// A 240SX dropped onto its roof on a flat road is held by its hull:
     /// after two seconds of steps it rests on the road rather than falling
     /// through it, and a car dropped on its wheels' side is never caught
@@ -2706,6 +2886,85 @@ mod tests {
         assert!(stats.events > 0);
         assert_eq!(stats.wall_events, 0);
         assert!(stats.face_point.is_some() && stats.wall_point.is_none());
+    }
+
+    /// The original's upright faces it does not flag as walls, the pillars
+    /// under the freeway's deck (`0x4101`) and the low dividers: a car
+    /// driven at one stops at it as at a wall, one coming from behind the
+    /// one-sided face goes on through it, a kerb's 10 cm riser passes under
+    /// the hull, and the `0x0800` class is met by no car.
+    #[test]
+    fn an_unflagged_upright_stops_the_car_that_faces_it() {
+        let Some((shape, rigid)) = stock_240sx() else {
+            return;
+        };
+        let floor = shape.raw.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
+        let front = shape
+            .raw
+            .iter()
+            .map(|v| v[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        // The face at x = 8 looking to -x, driven at from `side` at 20 m/s:
+        // how far past it the nose comes and the speed kept.
+        let drive = |flags: u16, height: f32, side: f32| {
+            let mut triangles = road_triangles(0.0, 40.0);
+            for p in [
+                [[8.0, -3.0, 0.0], [8.0, 3.0, height], [8.0, 3.0, 0.0]],
+                [[8.0, -3.0, 0.0], [8.0, -3.0, height], [8.0, 3.0, height]],
+            ] {
+                triangles.push(PhysicsTri {
+                    p,
+                    original_collision: true,
+                    collision_flags: flags,
+                    ..PhysicsTri::inert()
+                });
+            }
+            let mut world = ContactWorld::new(shape.clone(), rigid);
+            let mut body = PortBody {
+                origin: [8.0 + side * 8.0, 0.0, -floor + 0.15],
+                heading: if side < 0.0 {
+                    0.0
+                } else {
+                    std::f32::consts::PI
+                },
+                pitch: 0.0,
+                roll: 0.0,
+                yaw_rate: 0.0,
+                pitch_rate: 0.0,
+                roll_rate: 0.0,
+                origin_velocity: [-20.0 * side, 0.0, 0.0],
+                wheels_in_contact: 4,
+                previous_contacts: 4,
+            };
+            let dt = 1.0 / 60.0;
+            let mut past = f32::NEG_INFINITY;
+            for _ in 0..60 {
+                world.begin_step(&body, dt);
+                for axis in 0..2 {
+                    body.origin[axis] += body.origin_velocity[axis] * dt;
+                }
+                let out = world.step(&body, &triangles, &mut |_, _, _, out| {
+                    out.clear();
+                    out.extend(0..4usize);
+                });
+                body = out.body;
+                body.origin_velocity[2] = 0.0;
+                past = past.max((8.0 - body.origin[0]) * side + front);
+            }
+            (past, body.origin_velocity[0] * -side)
+        };
+        let (past, speed) = drive(0x4101, 5.0, -1.0);
+        assert!(past < 0.3 && speed < 2.0, "{past} m past at {speed} m/s");
+        let (past, speed) = drive(0x0001, 1.0, -1.0);
+        assert!(past < 0.3 && speed < 2.0, "{past} m past at {speed} m/s");
+        for (flags, height, side) in [(0x4101, 5.0, 1.0), (0x0010, 0.1, -1.0), (0x0801, 5.0, -1.0)]
+        {
+            let (past, speed) = drive(flags, height, side);
+            assert!(
+                past > 5.0 && speed > 19.0,
+                "{flags:04X} {height} m from {side}: {past} m past at {speed} m/s"
+            );
+        }
     }
 
     /// A racer's cadence (item 180): one contact step a 1/60 s frame after
@@ -3090,6 +3349,20 @@ pub(crate) mod yard {
         steps: usize,
         share: usize,
     ) -> (u64, Stats) {
+        run_between(shape, rigid, triangles, runs, steps, share, &|_, _| ())
+    }
+
+    /// [`run_sharing`] with `between` called on the car's contact after
+    /// each step.
+    fn run_between(
+        shape: &BodyShape,
+        rigid: RigidBody,
+        triangles: &[PhysicsTri],
+        runs: usize,
+        steps: usize,
+        share: usize,
+        between: &dyn Fn(usize, &mut ContactWorld),
+    ) -> (u64, Stats) {
         let bounds: Vec<([f32; 2], [f32; 2])> = triangles
             .iter()
             .map(|t| {
@@ -3165,9 +3438,40 @@ pub(crate) mod yard {
                     body.origin_velocity = [10.0, 0.0, 0.0];
                     world.clear();
                 }
+                between(step, &mut world);
             }
         }
         (fold.0, total)
+    }
+
+    /// A record in or out elsewhere in the city changes nothing of a car's
+    /// contact, bit for bit, however often one does; forgetting the contact
+    /// there, as the runtime did until 2026-12-26, did.
+    #[test]
+    fn a_change_of_the_worlds_records_leaves_the_contact_as_it_is() {
+        let Some((shape, rigid)) = stock("240SX", "240SX_CV") else {
+            return;
+        };
+        let triangles = triangles();
+        let run = |between: &dyn Fn(usize, &mut ContactWorld)| {
+            run_between(&shape, rigid, &triangles, 6, 120, MAX_EVENTS, between).0
+        };
+        let alone = run(&|_, _| ());
+        assert_eq!(run(&|_, world| world.world_changed()), alone);
+        assert_eq!(
+            run(&|step, world| {
+                if step % 7 == 3 {
+                    world.world_changed()
+                }
+            }),
+            alone
+        );
+        let forgotten = run(&|step, world| {
+            if step % 7 == 3 {
+                world.clear()
+            }
+        });
+        assert_ne!(forgotten, alone);
     }
 
     /// Every result of the yard run as the contact gave it at `135b4fa`

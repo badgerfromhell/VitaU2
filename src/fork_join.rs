@@ -7,8 +7,18 @@
 //! The caller never waits for a helper that has not started: a helper joins
 //! a run under the lock, and once the caller has claimed the last index it
 //! closes the run and waits only for the helpers that joined it. A helper
-//! held off its core by other work leaves the whole run to the caller, so a
-//! run is never slower than doing it alone by more than the lock's cost.
+//! held off its core by other work leaves the whole run to the caller.
+//!
+//! A helper that has joined and is then held off its core is waited for,
+//! index in hand, however long that takes: the Vita's scheduler is strict by
+//! priority, and with the helpers under the record worker (v82 to v91.4) a
+//! frame whose helper lost its core to a collision merge waited the merge
+//! out, 20 to 400 ms (runs 0318 to 0430: 764 of the 2,038 windows with the
+//! worker busy, 27 of the 3,344 with it idle; `frame_spike`'s `traffic` and
+//! `world_end`). So the helpers must stand above everything that computes
+//! for long on their cores, and [`ForkJoin::with_wait_hook`] tells the
+//! platform when the caller is about to wait, to lift them over the rest
+//! until it has them (the usual priority inheritance, by hand).
 //!
 //! The helpers are placed by the `start` hook (`main.rs` puts them on the
 //! Vita's cores 1 and 2); the host runs the same code on its own threads,
@@ -18,6 +28,16 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long the caller watches for the last helpers before it sleeps on
+/// them: an index of traffic's is a few tens of microseconds, and the sleep,
+/// the wake and the hook are kernel calls.
+const WATCH: Duration = Duration::from_micros(80);
+
+/// The helpers' stack, bytes: over what the deepest task takes, a racer's
+/// whole step (`career_field`'s test races on it).
+pub const HELPER_STACK: usize = 128 * 1024;
 
 type Task = dyn Fn(usize) + Sync;
 
@@ -44,11 +64,59 @@ struct Shared {
     next: AtomicUsize,
     helped: AtomicUsize,
     panicked: AtomicBool,
+    /// `State::active` for the caller's watch, which takes no lock.
+    joined: AtomicUsize,
+    waits: Waits,
 }
+
+/// The caller's sleeps on its helpers since the last [`ForkJoin::take_waits`].
+#[derive(Default)]
+struct Waits {
+    count: AtomicUsize,
+    micros: AtomicUsize,
+    worst: AtomicUsize,
+}
+
+/// What the helpers did for one kind of work: the indices they ran and the
+/// caller's sleeps on them. One pool serves several kinds in a frame, so each
+/// takes what has gathered as its runs end ([`Tally::take`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub helped: usize,
+    pub waits: usize,
+    wait_us: usize,
+    worst_us: usize,
+}
+
+impl Tally {
+    /// All `pool` counted since it was last taken, added to this one's.
+    pub fn take(&mut self, pool: &ForkJoin) {
+        let (waits, micros, worst) = pool.take_waits();
+        self.helped += pool.take_helped();
+        self.waits += waits;
+        self.wait_us += micros;
+        self.worst_us = self.worst_us.max(worst);
+    }
+
+    /// The sleeps over `frames` frames, for the run log.
+    pub fn waited(&self, frames: usize) -> String {
+        format!(
+            "waited for them {} times, {:.2} ms a frame, worst {:.1} ms",
+            self.waits,
+            self.wait_us as f32 / 1000.0 / frames.max(1) as f32,
+            self.worst_us as f32 / 1000.0
+        )
+    }
+}
+
+/// Called with `true` before the caller sleeps on helpers still at work and
+/// with `false` once it has them.
+type WaitHook = dyn Fn(bool) + Send + Sync;
 
 pub struct ForkJoin {
     shared: Arc<Shared>,
     helpers: Vec<thread::JoinHandle<()>>,
+    wait_hook: Option<Arc<WaitHook>>,
 }
 
 impl ForkJoin {
@@ -68,6 +136,8 @@ impl ForkJoin {
             next: AtomicUsize::new(0),
             helped: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
+            joined: AtomicUsize::new(0),
+            waits: Waits::default(),
         });
         let mut threads = Vec::new();
         for k in 0..helpers {
@@ -88,7 +158,15 @@ impl ForkJoin {
         Self {
             shared,
             helpers: threads,
+            wait_hook: None,
         }
+    }
+
+    /// `hook(true)` before each sleep on helpers still at work, `hook(false)`
+    /// after it; on the calling thread, no lock held.
+    pub fn with_wait_hook(mut self, hook: Arc<WaitHook>) -> Self {
+        self.wait_hook = Some(hook);
+        self
     }
 
     /// Helper threads running.
@@ -99,6 +177,17 @@ impl ForkJoin {
     /// Indices the helpers ran since the last call.
     pub fn take_helped(&self) -> usize {
         self.shared.helped.swap(0, Ordering::Relaxed)
+    }
+
+    /// The caller's sleeps on its helpers since the last call: how many,
+    /// their microseconds together and the longest.
+    pub fn take_waits(&self) -> (usize, usize, usize) {
+        let waits = &self.shared.waits;
+        (
+            waits.count.swap(0, Ordering::Relaxed),
+            waits.micros.swap(0, Ordering::Relaxed),
+            waits.worst.swap(0, Ordering::Relaxed),
+        )
     }
 
     /// `task(i)` for every `i` in `0..count`, on this thread and the helpers;
@@ -122,9 +211,40 @@ impl ForkJoin {
             self.shared.wake.notify_all();
         }
         let caught = panic::catch_unwind(AssertUnwindSafe(|| claim(&self.shared, count, task)));
+        // Closed: no helper joins from here, so `joined` only falls.
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task = None;
+        if self.shared.joined.load(Ordering::SeqCst) > 0 {
+            self.wait_for_helpers();
+        }
+        if let Err(payload) = caught {
+            panic::resume_unwind(payload);
+        }
+        if self.shared.panicked.swap(false, Ordering::SeqCst) {
+            panic!("a fork-join helper's task panicked");
+        }
+    }
+
+    /// Until every helper that joined is done: watched for [`WATCH`], then
+    /// slept on with the hook told.
+    fn wait_for_helpers(&self) {
+        let started = Instant::now();
+        while started.elapsed() < WATCH {
+            for _ in 0..32 {
+                if self.shared.joined.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        if let Some(hook) = &self.wait_hook {
+            hook(true);
+        }
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.task = None;
             while state.active > 0 {
                 state = self
                     .shared
@@ -133,12 +253,30 @@ impl ForkJoin {
                     .unwrap_or_else(|e| e.into_inner());
             }
         }
-        if let Err(payload) = caught {
-            panic::resume_unwind(payload);
+        if let Some(hook) = &self.wait_hook {
+            hook(false);
         }
-        if self.shared.panicked.swap(false, Ordering::SeqCst) {
-            panic!("a fork-join helper's task panicked");
-        }
+        let micros = started.elapsed().as_micros() as usize;
+        let waits = &self.shared.waits;
+        waits.count.fetch_add(1, Ordering::Relaxed);
+        waits.micros.fetch_add(micros, Ordering::Relaxed);
+        waits.worst.fetch_max(micros, Ordering::Relaxed);
+    }
+
+    /// `task(i, item)` on each of `items`, one thread to an item.
+    pub fn each<T: Send>(&self, items: &mut [T], task: &(dyn Fn(usize, &mut T) + Sync)) {
+        struct Items<T>(*mut T);
+        // SAFETY: shared only for `run`, below, whose every index goes to
+        // one thread, once: an item is one thread's alone, and `T: Send`
+        // lets it be another's than the caller's.
+        unsafe impl<T: Send> Sync for Items<T> {}
+        let first = Items(items.as_mut_ptr());
+        self.run(items.len(), &|at| {
+            let first = &first;
+            // SAFETY: `at` is under `items.len()`, and `run` returns, with
+            // every index done, before `items`' borrow ends.
+            task(at, unsafe { &mut *first.0.add(at) });
+        });
     }
 
     /// `task(i)` for every `i` in `0..count`, collected in order.
@@ -151,6 +289,40 @@ impl ForkJoin {
             .into_iter()
             .map(|slot| slot.into_inner().expect("every index ran"))
             .collect()
+    }
+}
+
+/// A slice's items, each handed out once by its index, whichever thread asks:
+/// for a task that changes its own item under a runner given as a closure
+/// (`traffic::Runner`), where [`ForkJoin::each`] is not at hand.
+pub struct Hands<'a, T> {
+    first: *mut T,
+    taken: Vec<AtomicBool>,
+    items: std::marker::PhantomData<&'a mut [T]>,
+}
+
+// SAFETY: an item is given to one asker alone (`taken`), so it is one
+// thread's, and `T: Send` lets it be another's than the owner's.
+unsafe impl<T: Send> Sync for Hands<'_, T> {}
+
+impl<'a, T: Send> Hands<'a, T> {
+    pub fn new(items: &'a mut [T]) -> Self {
+        Hands {
+            first: items.as_mut_ptr(),
+            taken: items.iter().map(|_| AtomicBool::new(false)).collect(),
+            items: std::marker::PhantomData,
+        }
+    }
+
+    /// Item `at`, to the first who asks for it; none after, or past the end.
+    #[allow(clippy::mut_from_ref)]
+    pub fn take(&self, at: usize) -> Option<&mut T> {
+        if self.taken.get(at)?.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: under the slice's length, borrowed for `'a`, and given
+        // once.
+        Some(unsafe { &mut *self.first.add(at) })
     }
 }
 
@@ -197,6 +369,7 @@ fn helper(shared: &Shared) {
                 continue;
             };
             state.active += 1;
+            shared.joined.store(state.active, Ordering::SeqCst);
             (task, state.count)
         };
         // SAFETY: the run that set the pointer waits for this helper
@@ -210,6 +383,7 @@ fn helper(shared: &Shared) {
         }
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active -= 1;
+        shared.joined.store(state.active, Ordering::SeqCst);
         if state.active == 0 {
             shared.done.notify_all();
         }
@@ -223,6 +397,22 @@ mod tests {
 
     fn pool(helpers: usize) -> ForkJoin {
         ForkJoin::new(helpers, 64 * 1024, Arc::new(|_| {}))
+    }
+
+    #[test]
+    fn an_item_is_handed_out_once() {
+        let mut items: Vec<usize> = (0..64).collect();
+        let hands = Hands::new(&mut items);
+        let pool = ForkJoin::new(2, 64 * 1024, Arc::new(|_| {}));
+        pool.run(128, &|at| {
+            // Every item asked for twice: one of the two gets it.
+            if let Some(item) = hands.take(at / 2) {
+                *item += 100;
+            }
+        });
+        assert!(hands.take(3).is_none() && hands.take(64).is_none());
+        drop(hands);
+        assert!(items.iter().enumerate().all(|(at, &item)| item == at + 100));
     }
 
     #[test]
@@ -256,6 +446,76 @@ mod tests {
             pool.run(8, &|_| thread::sleep(std::time::Duration::from_millis(2)));
         }
         assert!(pool.take_helped() > 0);
+    }
+
+    /// The caller sleeps only on helpers still at work past the watch, the
+    /// hook told before and after each sleep, and every index is done.
+    #[test]
+    fn the_hook_brackets_each_sleep_on_the_helpers() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&calls);
+        let pool =
+            pool(2).with_wait_hook(Arc::new(move |waiting| noted.lock().unwrap().push(waiting)));
+        let caller = thread::current().id();
+        let ran = AtomicU32::new(0);
+        for _ in 0..20 {
+            // The helpers slow, the caller quick: it runs out first.
+            pool.run(8, &|_| {
+                let ms = if thread::current().id() == caller {
+                    1
+                } else {
+                    4
+                };
+                thread::sleep(Duration::from_millis(ms));
+                ran.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(ran.swap(0, Ordering::SeqCst), 8);
+        }
+        let calls = calls.lock().unwrap();
+        let (count, micros, worst) = pool.take_waits();
+        assert!(count > 0, "never slept on a helper");
+        assert_eq!(calls.len(), 2 * count);
+        assert!(calls.chunks(2).all(|pair| pair == [true, false]));
+        assert!(worst <= micros && worst >= WATCH.as_micros() as usize);
+        assert_eq!(pool.take_waits(), (0, 0, 0));
+    }
+
+    /// Two kinds of work on one pool are each counted their own.
+    #[test]
+    fn each_kind_of_work_has_its_tally() {
+        let pool = pool(2);
+        let caller = thread::current().id();
+        let (mut first, mut second) = (Tally::default(), Tally::default());
+        let mut run = |count: usize, slow: bool| {
+            let by_helpers = AtomicUsize::new(0);
+            pool.run(count, &|_| {
+                let ms = if thread::current().id() == caller {
+                    1
+                } else {
+                    by_helpers.fetch_add(1, Ordering::SeqCst);
+                    if slow {
+                        5
+                    } else {
+                        1
+                    }
+                };
+                thread::sleep(Duration::from_millis(ms));
+            });
+            by_helpers.into_inner()
+        };
+        let (mut of_first, mut of_second) = (0, 0);
+        for _ in 0..10 {
+            of_first += run(12, true);
+            first.take(&pool);
+            let before = first;
+            of_second += run(5, false);
+            second.take(&pool);
+            first.take(&pool);
+            assert_eq!(first, before);
+        }
+        assert_eq!((first.helped, second.helped), (of_first, of_second));
+        assert!(first.waits > 0 && first.wait_us >= first.worst_us);
+        assert!(first.waited(10).starts_with("waited for them "));
     }
 
     #[test]

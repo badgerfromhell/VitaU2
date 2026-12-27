@@ -193,13 +193,20 @@ pub fn sector_intersects_rect(
     half_angle: f32,
     range: f32,
 ) -> bool {
-    if rect.contains(apex) {
-        return true;
-    }
-    if rect.distance(apex) > range {
-        return false;
-    }
-    let cos_limit = half_angle.cos();
+    rect.contains(apex)
+        || rect.distance(apex) <= range
+            && corner_in_sector(rect, apex, direction, half_angle.cos(), range)
+}
+
+/// Whether the rectangle's nearest point, a corner or its centre lies within
+/// the sector, whose half-angle's cosine is `cos_limit`.
+fn corner_in_sector(
+    rect: &RecordRect,
+    apex: [f32; 2],
+    direction: [f32; 2],
+    cos_limit: f32,
+    range: f32,
+) -> bool {
     let candidates = [
         rect.closest_point(apex),
         [rect.min[0], rect.min[1]],
@@ -220,8 +227,10 @@ pub fn sector_intersects_rect(
 
 /// First record along the ray from `origin` that has no physics, within
 /// `reach`, stepping `step` metres.
+/// `near` has every rectangle within `reach` and a metre of the origin.
 fn first_without_physics_along_ray(
     input: &PolicyInput<'_>,
+    near: &[(f32, &RecordRect)],
     direction: [f32; 2],
     reach: f32,
     step: f32,
@@ -232,7 +241,7 @@ fn first_without_physics_along_ray(
             input.position[0] + direction[0] * distance,
             input.position[1] + direction[1] * distance,
         ];
-        if let Some(record) = record_at(input.records, p) {
+        if let Some(record) = record_among(near.iter().map(|&(_, rect)| rect), p) {
             if !has_physics(input.resident, record) {
                 return Some(record);
             }
@@ -244,8 +253,11 @@ fn first_without_physics_along_ray(
 
 /// The record whose rectangle holds `p`, ties to the nearest centre.
 pub fn record_at(records: &[RecordRect], p: [f32; 2]) -> Option<usize> {
+    record_among(records.iter(), p)
+}
+
+fn record_among<'a>(records: impl Iterator<Item = &'a RecordRect>, p: [f32; 2]) -> Option<usize> {
     records
-        .iter()
         .filter(|rect| rect.contains(p))
         .min_by(|a, b| {
             let da = {
@@ -283,12 +295,26 @@ pub fn plan(input: &PolicyInput<'_>) -> Plan {
     };
     let range = cone_range(input.speed, input.ready_est_s, input.view_distance);
 
+    // The records within any reach below, in the records' order, each with
+    // its distance: the plan is made every frame, and each rule measured the
+    // whole map again (ours, item 62).
+    let ahead = (input.speed * AHEAD_S).max(AHEAD_MIN_M);
+    let reach = range.max(PHYSICS_KEEP_M).max(ahead + 1.0);
+    let mut near = Vec::with_capacity(input.records.len());
+    near.extend(input.records.iter().filter_map(|rect| {
+        let nearest = rect.closest_point(input.position);
+        // Too far along one axis is too far: most records, without the root.
+        if (0..2).any(|axis| (nearest[axis] - input.position[axis]).abs() > reach) {
+            return None;
+        }
+        let distance = rect.distance(input.position);
+        (distance <= reach).then_some((distance, rect))
+    }));
+    let within = |radius: f32| near.iter().filter(move |(distance, _)| *distance <= radius);
+
     // 1. The halo, nearest first.
-    let mut halo = input
-        .records
-        .iter()
-        .filter(|rect| rect.intersects_disc(input.position, HALO_M))
-        .map(|rect| (rect.distance(input.position), rect.record))
+    let mut halo = within(HALO_M)
+        .map(|&(distance, rect)| (distance, rect.record))
         .collect::<Vec<_>>();
     halo.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let halo = halo
@@ -297,11 +323,13 @@ pub fn plan(input: &PolicyInput<'_>) -> Plan {
         .collect::<Vec<_>>();
 
     // 2. The cone, nearest first along the travel direction.
-    let mut cone = input
-        .records
-        .iter()
-        .filter(|rect| sector_intersects_rect(rect, input.position, direction, half_angle, range))
-        .map(|rect| (rect.distance(input.position), rect.record))
+    let cos_limit = half_angle.cos();
+    let mut cone = within(range)
+        .filter(|(_, rect)| {
+            rect.contains(input.position)
+                || corner_in_sector(rect, input.position, direction, cos_limit, range)
+        })
+        .map(|&(distance, rect)| (distance, rect.record))
         .collect::<Vec<_>>();
     cone.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let cone = cone
@@ -310,11 +338,8 @@ pub fn plan(input: &PolicyInput<'_>) -> Plan {
         .collect::<Vec<_>>();
 
     // 3. The tail.
-    let tail = input
-        .records
-        .iter()
-        .filter(|rect| rect.intersects_disc(input.position, TAIL_M))
-        .map(|rect| rect.record)
+    let tail = within(TAIL_M)
+        .map(|(_, rect)| rect.record)
         .collect::<Vec<_>>();
 
     let mut actions = Vec::new();
@@ -327,8 +352,8 @@ pub fn plan(input: &PolicyInput<'_>) -> Plan {
         .find(|&record| !has_physics(input.resident, record))
         .map(Action::LoadPhysics)
         .or_else(|| {
-            let reach = (input.speed * AHEAD_S).max(AHEAD_MIN_M);
-            first_without_physics_along_ray(input, direction, reach, 6.0).map(Action::LoadPhysics)
+            first_without_physics_along_ray(input, &near, direction, ahead, 6.0)
+                .map(Action::LoadPhysics)
         })
         .or_else(|| {
             cone.iter()
@@ -345,9 +370,9 @@ pub fn plan(input: &PolicyInput<'_>) -> Plan {
     let keep_visual = |record: usize| cone.contains(&record) || tail.contains(&record);
     let keep_physics = |record: usize| {
         halo.contains(&record)
-            || input.records.iter().any(|rect| {
-                rect.record == record && rect.intersects_disc(input.position, PHYSICS_KEEP_M)
-            })
+            || near
+                .iter()
+                .any(|(distance, rect)| rect.record == record && *distance <= PHYSICS_KEEP_M)
     };
     let behind = |record: usize| -> f32 {
         input
@@ -669,6 +694,102 @@ mod tests {
             cpu_bytes: 1_000_000,
             gpu_bytes: 2_000_000,
         }
+    }
+
+    /// The plan's sets are what each rule says read over the whole map, an
+    /// empty record among them: from anywhere, at any speed.
+    #[test]
+    fn the_sets_are_each_rule_over_the_whole_map() {
+        let mut state_of = 0x2026_1226u32;
+        let mut draw = |low: f32, high: f32| {
+            state_of = state_of.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low + (state_of >> 8) as f32 / 16_777_216.0 * (high - low)
+        };
+        let mut records: Vec<RecordRect> = (26..281)
+            .map(|record| {
+                let min = [draw(-3000.0, 3000.0), draw(-3000.0, 3000.0)];
+                let max = [min[0] + draw(20.0, 420.0), min[1] + draw(20.0, 420.0)];
+                RecordRect { record, min, max }
+            })
+            .collect();
+        records.push(RecordRect {
+            record: 281,
+            min: [f32::MAX; 2],
+            max: [-f32::MAX; 2],
+        });
+        let resident: Vec<ResidentState> = (26..281)
+            .step_by(3)
+            .map(|record| state(record, record % 2 == 0, record % 5 != 0, 0.0))
+            .collect();
+        let (mut cones, mut ahead) = (0, 0);
+        for step in 0..20_000 {
+            let at = [draw(-3200.0, 3200.0), draw(-3200.0, 3200.0)];
+            let speed = if step % 4 == 0 { 0.0 } else { draw(0.0, 95.0) };
+            let turn = draw(-3.2, 3.2);
+            let input = input(
+                &records,
+                &resident,
+                at,
+                [speed * turn.cos(), speed * turn.sin()],
+            );
+            let plan = plan(&input);
+            let nearest_first = |keep: &dyn Fn(&RecordRect) -> bool| {
+                let mut found: Vec<_> = records
+                    .iter()
+                    .filter(|rect| keep(rect))
+                    .map(|rect| (rect.distance(at), rect.record))
+                    .collect();
+                found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                found.into_iter().map(|(_, record)| record).collect()
+            };
+            let halo: Vec<usize> = nearest_first(&|rect| rect.intersects_disc(at, HALO_M));
+            let half_angle = if input.speed < JUNCTION_SPEED {
+                JUNCTION_HALF_ANGLE
+            } else {
+                CONE_HALF_ANGLE
+            };
+            let cone: Vec<usize> = nearest_first(&|rect| {
+                sector_intersects_rect(rect, at, plan.direction, half_angle, plan.cone_range)
+            });
+            let tail: Vec<usize> = records
+                .iter()
+                .filter(|rect| rect.intersects_disc(at, TAIL_M))
+                .map(|rect| rect.record)
+                .collect();
+            let kept: Vec<usize> = resident
+                .iter()
+                .map(|state| state.record)
+                .filter(|record| {
+                    let rect = records.iter().find(|rect| rect.record == *record).unwrap();
+                    cone.contains(record)
+                        || tail.contains(record)
+                        || halo.contains(record)
+                        || rect.intersects_disc(at, PHYSICS_KEEP_M)
+                })
+                .collect();
+            assert_eq!(plan.halo, halo);
+            assert_eq!(plan.cone, cone);
+            assert_eq!(plan.tail, tail);
+            assert_eq!(plan.kept, kept);
+            cones += cone.len();
+            // The look ahead, a step at a time over the whole map.
+            let physics = |record: usize| has_physics(&resident, record);
+            if halo.iter().all(|&record| physics(record)) {
+                let reach = (input.speed * AHEAD_S).max(AHEAD_MIN_M);
+                let first = (0..)
+                    .map(|k| k as f32 * 6.0)
+                    .take_while(|distance| *distance <= reach)
+                    .find_map(|distance| {
+                        let p = [0, 1].map(|axis| at[axis] + plan.direction[axis] * distance);
+                        record_at(&records, p).filter(|&record| !physics(record))
+                    });
+                if let Some(record) = first {
+                    assert_eq!(plan.actions.first(), Some(&Action::LoadPhysics(record)));
+                    ahead += 1;
+                }
+            }
+        }
+        assert!(cones > 20_000 && ahead > 150, "{cones} {ahead}");
     }
 
     /// Run 0036's thrash, reduced: a record loaded long ago leaves the cone

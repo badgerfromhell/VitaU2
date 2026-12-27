@@ -88,6 +88,9 @@ pub struct Shop {
     pub hash: u32,
     /// `+0x3C`: its door zone's name.
     pub zone_hash: u32,
+    /// `+0x40`: its scene's file, `PARTSSHOP01.BIN`.
+    #[allow(dead_code)]
+    pub scene: String,
     pub kind: ShopKind,
     /// `+0x9D`: the career stage it opens at; free roam here is past them all.
     pub stage: u8,
@@ -197,12 +200,16 @@ pub fn parse_shops(globalb: &[u8]) -> Vec<Shop> {
     (0..bytes / SHOP_BYTES)
         .filter_map(|index| {
             let at = payload + index * SHOP_BYTES;
-            let name = globalb.get(at..at + 0x38)?;
-            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            let text = |from: usize, to: usize| -> Option<String> {
+                let text = globalb.get(at + from..at + to)?;
+                let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+                Some(String::from_utf8_lossy(&text[..end]).into_owned())
+            };
             Some(Shop {
-                name: String::from_utf8_lossy(&name[..end]).into_owned(),
+                name: text(0, 0x38)?,
                 hash: u32_at(globalb, at + 0x38)?,
                 zone_hash: u32_at(globalb, at + 0x3C)?,
+                scene: text(0x40, 0x50)?,
                 kind: ShopKind::from_type(*globalb.get(at + 0x50)?)?,
                 stage: *globalb.get(at + 0x9D)?,
             })

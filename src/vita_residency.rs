@@ -448,6 +448,25 @@ impl VitaResidencyIndex {
         containing.map(|section| section.record_index)
     }
 
+    /// The record whose collision rectangle stands nearest the box, the
+    /// lowest-indexed on a tie, and the square of the metres between them: 0
+    /// for one it touches (`world_semantics::bounds_intersect`).
+    pub fn nearest_record(&self, bounds: ([f32; 2], [f32; 2])) -> Option<(usize, f32)> {
+        self.sections
+            .iter()
+            .map(|section| {
+                let rect = section.rect;
+                let dx = (rect.min_x - bounds.1[0])
+                    .max(bounds.0[0] - rect.max_x)
+                    .max(0.0);
+                let dy = (rect.min_y - bounds.1[1])
+                    .max(bounds.0[1] - rect.max_y)
+                    .max(0.0);
+                (section.record_index, dx * dx + dy * dy)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+    }
+
     /// Every record whose rectangle holds one of `points`, once each: those
     /// holding the first point first, nearest centre first, then the
     /// others' in the points' order. Sections overlap, and the one nearest
@@ -610,6 +629,30 @@ mod tests {
             scenes: vec![Vec::new(); sections.len()],
             sections,
         }
+    }
+
+    /// The nearest record to a box: one it touches before any other, the
+    /// lowest-indexed on a tie, and the square of the metres between.
+    #[test]
+    fn the_nearest_record_is_by_the_gap_between_the_boxes() {
+        let index = index_of(vec![
+            section(26, 0.0, 10.0),
+            section(27, 15.0, 25.0),
+            section(28, 25.0, 40.0),
+        ]);
+        let nearest = |x: [f32; 2], y: [f32; 2]| index.nearest_record(([x[0], y[0]], [x[1], y[1]]));
+        // Touching both 27 and 28.
+        assert_eq!(nearest([25.0, 25.0], [2.0, 3.0]), Some((27, 0.0)));
+        assert_eq!(nearest([24.0, 60.0], [2.0, 3.0]), Some((27, 0.0)));
+        // 3 m past 28 and 4 m over it.
+        assert_eq!(nearest([43.0, 44.0], [14.0, 15.0]), Some((28, 25.0)));
+        // Between 26 and 27, nearer 26, then midway.
+        assert_eq!(nearest([11.0, 12.0], [0.0, 1.0]), Some((26, 1.0)));
+        assert_eq!(nearest([12.0, 13.0], [0.0, 1.0]), Some((26, 4.0)));
+        assert_eq!(
+            index_of(Vec::new()).nearest_record(([0.0; 2], [1.0; 2])),
+            None
+        );
     }
 
     #[test]

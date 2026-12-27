@@ -155,6 +155,8 @@ pub enum Press {
     Start,
     /// `PAD_BUTTON1`, `0xC519BFC0`: a tuning slider back at rest.
     Reset,
+    /// `PAD_BUTTON4`, `0xC519BFC3`: a tuning page's tip.
+    Tip,
 }
 
 /// The engage dialogs' handlers.
@@ -439,7 +441,9 @@ pub fn widget_menu(press: Press, widget: Widget) -> Option<Sound> {
 /// `_Drivetrain`, `0x5650C0`), its widget menu silent: the bare ids, on
 /// every press, LEFT 9 and RIGHT 8 (the slider's samples the other way
 /// round from the table's), UP 0 and DOWN 1; `PAD_BUTTON1`'s rest 0xB;
-/// Back BACK (`0x51DE60(pkg, 10)`); Accept and START none.
+/// `PAD_BUTTON4`'s tip SUMMONHELP (`0x51DE60(pkg, 2)`) and Back BACK
+/// (`0x51DE60(pkg, 10)`); Accept and START none. The graph's and the
+/// nitrous's handler (`0x5654D0`) plays nothing at all.
 pub fn tuning_sliders(press: Press) -> Option<Sound> {
     Some(match press {
         Press::Left => Sound::Id(9),
@@ -447,6 +451,7 @@ pub fn tuning_sliders(press: Press) -> Option<Sound> {
         Press::Up => Sound::Id(0),
         Press::Down => Sound::Id(1),
         Press::Reset => Sound::Id(0xB),
+        Press::Tip => Sound::Menu(Action::SummonHelp, Control::Generic),
         Press::Back => Sound::Menu(Action::Back, Control::Generic),
         _ => return None,
     })
@@ -549,6 +554,17 @@ pub enum Browser {
     /// neon overlays (`0x568D30`, `0x56A300`) and the HUD (`0x563D00`),
     /// INSTALL on both Yes messages.
     Other,
+}
+
+/// `0x521280`, a part's INSTALL by its database slot (`+4`): an exhaust
+/// tip's (16) its own, and with a neon's (54) the bare 0x54 beside the
+/// generic one.
+pub fn install_by_slot(slot: u8) -> (Control, Option<i32>) {
+    match slot {
+        16 => (Control::Exhaust, None),
+        54 => (Control::Generic, Some(0x54)),
+        _ => (Control::Generic, None),
+    }
 }
 
 /// A part's question answered Yes, `price` what it cost: the generic

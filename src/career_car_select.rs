@@ -11,8 +11,8 @@
 //!   (`0x93475966`) and its number from 1; an owned one its maker's logo,
 //!   badge and three bars, `SPONSOR_LOCKED_TEXT` hidden; an open one "OPEN
 //!   FOR SPONSOR CAR" (`0xCA89507E`), a locked one "LOCKED" (`0xC9F7F7E5`),
-//!   `CARBADGE` and `BOTTOM_GROUP` hidden. The arrows hide at the first and
-//!   the last entry.
+//!   `CARBADGE` and `BOTTOM_GROUP` hidden. The scroll bar's tab at the
+//!   entry, both its arrows left up ([`scroll_bar`]).
 //! - `0x4DFC50`: LEFT and RIGHT move, no wrap; Accept on an owned car not in
 //!   use asks "Do you want to drive your %s instead of your %s?"
 //!   (`0x1231C38F`, the entry's car then the one in use), Yes
@@ -29,14 +29,16 @@
 //! - **The turntable** ([`turntable`]): a move stamps the time (`+0xB8`),
 //!   and the frame message `0xC98356BA` past the wait builds an owned
 //!   entry's car, with its parts, on GarageMain's platform
-//!   (`0x4D8EC0(0x511E00(), 1, 0)`); an open or a locked entry builds
-//!   nothing (`0x4A7960`, `0x4A7930` only turn the platform). The car lot's
-//!   browse of the garage (mode 5, `0x4AFFA0`) does the same.
+//!   (`0x4D8EC0(0x511E00(), 1, 0)`). An open entry (`0x4A7960`) and a
+//!   locked one (`0x4A7930`) build nothing: the platform turns to its next
+//!   disc, empty or with the padlock `LOCK` on it (`shop_set::Lock`), and
+//!   takes the last car away. The car lot's browse of the garage (mode 5,
+//!   `0x4AFFA0`) builds an owned entry's car the same way.
 //!
 //! Ours: the slots' locked and owned bytes are the save's garage and the
-//! slots its sponsors open (`career_garage::slots`); the platform's swap
-//! (`0x4A7830`'s `+0x148`, the direction `0x4A7900` to `0x4A7960` set) is
-//! the lot's swap of the car shown, with no turn.
+//! slots its sponsors open (`career_garage::slots`). A car swaps with the
+//! platform's turn (`showroom::Platform`, the way `0x4A7900` keeps in
+//! `+0x148`).
 
 /// "Slot", `SLOT_TITLE`'s word.
 pub const SLOT: u32 = 0x9347_5966;
@@ -58,6 +60,51 @@ pub const WIN_MORE_RACES: u32 = 0x2415_BE66;
 /// the garage in mode 5) each set the selected entry (`+0x54`, `+0x58`) to
 /// the first one built, and nothing moves it before the screen is drawn.
 pub const OPENS_AT: usize = 0;
+
+/// Both screens' scroll bar (`0x4F9930` and `0x4F9AD0`: `0x542AC0(pkg,
+/// "Scroll_Bar", 0, 0, 0)`), across, its tab a fixed size.
+const BAR: crate::sms_screen::Scrollbar = crate::sms_screen::Scrollbar {
+    name: "Scroll_Bar",
+    vertical: false,
+    ends: false,
+};
+/// Its arrows by name.
+pub const ARROW_1: &str = "Scroll_Bar_Arrow_1";
+pub const ARROW_2: &str = "Scroll_Bar_Arrow_2";
+
+/// The bar with `selected` of `count` up: its tab along the backing by the
+/// selection (`0x538080(1, count, selected + 1)`), tab and arrows hidden
+/// with one car. The lot then hides the first arrow at the list's head and
+/// the second at its end (`0x4AFE00`, by `0x50D820`); the Car Select, `slots`,
+/// does so before it places the bar (`0x4B0140`), which puts both back up.
+///
+/// Ours: the lot's index counts the moves from 1 and its browse of the
+/// garage (mode 5) keeps the count of the list it came from (`0x4DF9C0`
+/// leaves `+0x84`), so the original's tab stands off the car there, past the
+/// bar's end from far enough down; here it is the selection's in every list.
+///
+/// For the front touch each arrow is LEFT or RIGHT, as the PC's mouse
+/// presses them (`0x538130`'s 1 and -1 in `0x4ED9E0` and `0x4DFC50`); it has
+/// nothing else on either screen but the bar's tab.
+pub fn scroll_bar(
+    changes: &mut crate::feng::Changes,
+    package: &crate::feng::Package,
+    selected: usize,
+    count: usize,
+    slots: bool,
+) {
+    use crate::feng::feng_hash;
+    let bar = crate::sms_screen::scrollbar_changes(package, BAR, 1, count, selected + 1);
+    changes.by_hash.extend(bar.by_hash);
+    if !slots {
+        if selected == 0 {
+            changes.object(ARROW_1).hidden = Some(true);
+        } else if selected + 1 >= count {
+            changes.object(ARROW_2).hidden = Some(true);
+        }
+    }
+    crate::fe_touch::lay_out_arrows(package, &[feng_hash(ARROW_1)], &[feng_hash(ARROW_2)]);
+}
 
 /// One of the five entries (`0x4E0160`), by its garage slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +192,9 @@ pub enum Turntable {
     Own,
     /// Another garage slot's car, as the save keeps it.
     Saved(usize),
-    /// An open or a locked slot: no car is built, the last one stays.
-    Keep,
+    /// An open or a locked slot: no car is built, the platform turns to an
+    /// empty disc, a locked one's with the padlock.
+    Empty { locked: bool },
 }
 
 /// [`Turntable`] for `entry`, `in_use` the slot of the car in use.
@@ -154,7 +202,8 @@ pub fn turntable(entry: Entry, in_use: Option<usize>) -> Turntable {
     match entry {
         Entry::Owned(slot) if Some(slot) == in_use => Turntable::Own,
         Entry::Owned(slot) => Turntable::Saved(slot),
-        Entry::Open(_) | Entry::Locked(_) => Turntable::Keep,
+        Entry::Open(_) => Turntable::Empty { locked: false },
+        Entry::Locked(_) => Turntable::Empty { locked: true },
     }
 }
 
@@ -233,8 +282,12 @@ mod tests {
         assert_eq!(meter(Entry::Locked(4)), Screen::Removed);
         assert_eq!(turntable(Entry::Owned(0), Some(0)), Turntable::Own);
         assert_eq!(turntable(Entry::Owned(2), Some(0)), Turntable::Saved(2));
-        assert_eq!(turntable(Entry::Open(1), Some(0)), Turntable::Keep);
-        assert_eq!(turntable(Entry::Locked(4), None), Turntable::Keep);
+        let open_slot = Turntable::Empty { locked: false };
+        assert_eq!(turntable(Entry::Open(1), Some(0)), open_slot);
+        assert_eq!(
+            turntable(Entry::Locked(4), None),
+            Turntable::Empty { locked: true }
+        );
     }
 
     /// The texts are the language file's.
@@ -257,5 +310,82 @@ mod tests {
             .get(PICK_UP_SPONSOR_CAR)
             .is_some_and(|t| t.contains("sponsor")));
         assert!(strings.get(WIN_MORE_RACES).is_some());
+    }
+
+    /// The bar's tab along its backing: at the near end on the first car, at
+    /// the far end on the last, even steps between, on its own line; none
+    /// with one car. Both screens build the bar the same way.
+    #[test]
+    fn the_tab_stands_at_the_selection() {
+        use crate::feng::{feng_hash, float, rest_check::package, Changes};
+        for name in ["UI_CareerCarLot.fng", "UI_CareerCarSelect.fng"] {
+            let Some(package) = package("FRONTEND/FrontB.lzc", name) else {
+                return;
+            };
+            let state = |part: &str| {
+                let named = package.named(&format!("Scroll_Bar_{part}"));
+                assert_eq!(named.len(), 1, "{name} {part}");
+                package.objects[named[0]].init_state()
+            };
+            let (backing, tab) = (state("Backing"), state("Handle"));
+            let (middle, length) = (float(&backing, 7), float(&backing, 14));
+            let (y, size) = (float(&tab, 8), float(&tab, 14));
+            assert!(length > size && size > 0.0, "{name} {length} {size}");
+            let at = |selected: usize, count: usize| {
+                let mut changes = Changes::default();
+                scroll_bar(&mut changes, &package, selected, count, false);
+                let tab = changes.by_hash[&feng_hash("Scroll_Bar_Handle")].clone();
+                (tab.hidden, tab.position)
+            };
+            let near = middle - length * 0.5 + size * 0.5;
+            for selected in 0..12 {
+                let (hidden, place) = at(selected, 12);
+                assert_eq!(hidden, Some(false));
+                let [x, line] = place.expect("placed");
+                let want = near + (length - size) * selected as f32 / 11.0;
+                assert!((x - want).abs() < 0.01, "{name} {selected}: {x} {want}");
+                assert_eq!(line, y);
+            }
+            assert_eq!(at(0, 1), (Some(true), None));
+        }
+    }
+
+    /// Both screens' arrows under a finger: LEFT and RIGHT, none at the end
+    /// the lot hides it at.
+    #[test]
+    fn the_arrows_take_their_taps() {
+        use crate::fe_touch::{capture, key_at, take_frame, tap, Step};
+        use crate::feng::rest_check::{fonts_and_strings, package};
+        use crate::pad_bindings::{CTRL_LEFT, CTRL_RIGHT};
+        let Some((fonts, strings)) = fonts_and_strings() else {
+            return;
+        };
+        for name in ["UI_CareerCarLot.fng", "UI_CareerCarSelect.fng"] {
+            let package = package("FRONTEND/FrontB.lzc", name).expect(name);
+            assert_eq!(package.named(ARROW_1).len(), 1, "{name}");
+            assert_eq!(package.named(ARROW_2).len(), 1, "{name}");
+            for selected in 0..3 {
+                let _ = take_frame();
+                let mut changes = crate::feng::Changes::default();
+                let slots = name == "UI_CareerCarSelect.fng";
+                scroll_bar(&mut changes, &package, selected, 3, slots);
+                capture(
+                    &package,
+                    &crate::feng::quads(&package, &changes, &fonts, &strings),
+                );
+                let drawn = take_frame();
+                for (bits, shown) in [
+                    (CTRL_LEFT, slots || selected > 0),
+                    (CTRL_RIGHT, slots || selected < 2),
+                ] {
+                    let at = key_at(&drawn, bits);
+                    assert_eq!(at.is_some(), shown, "{name} {selected} {drawn:?}");
+                    if let Some(at) = at {
+                        let (_, steps) = tap(&drawn, at).expect("a tap on it");
+                        assert_eq!(steps, vec![Step::Key(bits)]);
+                    }
+                }
+            }
+        }
     }
 }

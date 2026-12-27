@@ -76,8 +76,9 @@
 //! first containing of types 0 to 3, `0x5DED10`) clears it and one of type 1
 //! gives the way instead; Region G has none. Ours: the angles by `atan2`,
 //! not the original's arcsine table (`0x43E6D0`), a few units of 65,536
-//! apart; a zone of type 2 or 3, whose recovery (`0x5FBE00`) is not built,
-//! is passed over.
+//! apart. A zone of type 3 puts the car back on its way ([`recovery`],
+//! `0x5FBE00`, N84), Bayview's PCDEMO ones placing nothing; no zone of
+//! type 2 is authored.
 
 use crate::shops::{parse_zones, Zone};
 

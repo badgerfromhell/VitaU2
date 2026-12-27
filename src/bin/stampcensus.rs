@@ -3,27 +3,29 @@
 //!
 //! `0x5B5050` stamps a car struck by a track polygon whose flags carry
 //! `0x0200` (`0x592ED0`, kind 3). The port stamps one only when the cook
-//! took the polygon itself (`original_collision`, its flags kept): the
-//! fence (`0x0400`, `original_barriers`), the solid walls (`0x1214` in group
-//! 0) and the race barriers (a group, in a race). This counts every
-//! `0x0200` polygon in the region's `0x34134` by those classes and by flags,
-//! and for the rest gathers the posts (the faces within 0.6 m in plan, a
-//! lamp post a 0.25 m hexagonal prism of flags `0x121A`) and asks the cooked
-//! physics what stands at each one's centre within 0.5 m: an original wall
-//! (stamps), only the cook's stand-in chassis walls of the drawn world (does
-//! not stamp), or nothing (the car passes through).
+//! took the polygon itself (`original_collision`, its flags kept). This
+//! counts every `0x0200` polygon in the region's `0x34134` by class (the
+//! fence `0x0400`, the race barriers of a group, the solid walls `0x1214`
+//! and the posts, the rest of group 0) and by flags, gathers the posts (the
+//! faces within 0.6 m in plan, a lamp post a 0.25 m hexagonal prism of flags
+//! `0x121A`) and asks the cooked physics what stands at each one's centre
+//! within 0.5 m: an original wall (stamps), only the cook's stand-in chassis
+//! walls of the drawn world (does not stamp), or nothing (the car passes
+//! through).
 //!
-//! Reads an existing cook; writes nothing.
+//! Reads an existing cook, or with `memory` for `<cooked-dir>` this tree's
+//! own cooked in memory (the fingerprint then anything); writes nothing.
 //!
-//! What it showed (Bayview, `cooked-v24-regiond`, 2026-12-10): of 39,487
-//! `0x0200` polygons the cook takes 21,699 fence faces, 4,156 solid walls
-//! and 12,049 race barriers, all stamping, and leaves 1,583: 370 posts. Of
-//! those, 69 have a stamping original wall within 0.5 m, 2 nothing at all
-//! (`0x121C` at -1300.4,-1396.1 and -1264.4,-1397.7), and 299 only the
-//! cook's stand-in walls of the drawn world, which do not stamp: 207 lamp
-//! posts `0x121A` (street lights, gas pumps, a gas station's supports), 77
-//! `0x1200` (park lamps, planters, obelisks, palms), 10 `0x121C` (the
-//! cement and construction trucks) and 5 `0x1201` (terrain).
+//! What it showed (Bayview): of 39,487 `0x0200` polygons 21,699 are fence
+//! faces, 12,049 race barriers, 4,156 solid walls and 1,583 the faces of
+//! 370 posts. `cooked-v24` left the posts' faces out: 70 posts had another
+//! original wall within 0.5 m, 298 only the drawn world's stand-in walls,
+//! which no car meets since 2026-12-11 (Drawn walls: No one), and two
+//! nothing at all (`0x121C`, trucks at -1300.4,-1396.1 and
+//! -1264.4,-1397.7). The posts are 207 of `0x121A` (street lights, gas
+//! pumps, a gas station's supports), 77 of `0x1200` (park lamps, planters,
+//! obelisks, palms), 10 of `0x121C` (the cement and construction trucks)
+//! and 4 of `0x1201` (terrain) among those 298. Schema 23 takes them all.
 //!
 //! Usage:
 //!   stampcensus <L4RA.BUN> <STREAML4RA.BUN> <cooked-dir> <fingerprint-hex>
@@ -36,6 +38,8 @@ mod car_light;
 mod car_materials;
 #[path = "../collision_source.rs"]
 mod collision_source;
+#[path = "../cook_driver.rs"]
+mod cook_driver;
 #[path = "../crc32.rs"]
 mod crc32;
 #[path = "../drivable_sections.rs"]
@@ -43,6 +47,8 @@ mod crc32;
 mod drivable_sections;
 #[path = "../drive_backing.rs"]
 mod drive_backing;
+#[path = "../dyno_rollers.rs"]
+mod dyno_rollers;
 #[path = "../original_barriers.rs"]
 mod original_barriers;
 #[path = "../race_barriers.rs"]
@@ -57,12 +63,18 @@ mod region_geometry;
 mod route_network;
 #[path = "../scenery_groups.rs"]
 mod scenery_groups;
+#[path = "../scenery_woosh.rs"]
+mod scenery_woosh;
 #[path = "../sky.rs"]
 mod sky;
 #[path = "../smokeables.rs"]
 mod smokeables;
 #[path = "../surface_height.rs"]
 mod surface_height;
+#[path = "../texture_anim.rs"]
+mod texture_anim;
+#[path = "../track_region.rs"]
+mod track_region;
 #[path = "../track_streamer.rs"]
 mod track_streamer;
 #[path = "../vecmath.rs"]
@@ -106,6 +118,8 @@ use std::fs;
 const USAGE: &str = "Usage: stampcensus <L4RA.BUN> <STREAML4RA.BUN> <cooked-dir> <fingerprint-hex>";
 /// The `0x0200` bit of a polygon's flags word (`0x5D3450`, `0x592ED0`).
 const STAMP_FLAG: u16 = 0x0200;
+/// The solid walls' flags: high byte `0x12`, surface 20.
+const SOLID_WALL: u16 = 0x1214;
 /// Faces within this of a post's first face, in plan, are the same post.
 const POST_JOIN: f32 = 0.6;
 /// How near a cooked chassis wall must come to a post's centre, in plan.
@@ -175,7 +189,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let l4ra = fs::read(&args[0])?;
     let directory = track_streamer::parse_track_streamer(&l4ra)?;
     let stream = fs::read(&args[1])?;
-    let fingerprint = u64::from_str_radix(&args[3], 16)?;
+    let files = cook_driver::CookedFiles::open(&args[2], &args[3], &args[0])?;
+    let fingerprint = files.fingerprint();
 
     // Every 0x0200 polygon by class, and the posts of those the cook left.
     let mut classes = BTreeMap::<(&str, u16), usize>::new();
@@ -198,15 +213,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let class = if original_barriers::is_fence(polygon) {
                 "fence, taken"
-            } else if polygon.supplies_free_roam_chassis_wall() {
-                "solid wall, taken"
             } else if polygon.surface & 0xFF != 0 {
                 "race barrier, taken in its race"
+            } else if polygon.flags == SOLID_WALL {
+                "solid wall, taken"
             } else {
-                "not taken"
+                "post"
             };
             *classes.entry((class, polygon.flags)).or_default() += 1;
-            if class != "not taken" {
+            if class != "post" {
                 continue;
             }
             let v = &polygon.vertices;
@@ -258,14 +273,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Vec<_>>();
     let mut read = 0;
     for record in 0..400usize {
-        let path = record_cook::record_path(&args[2], record, fingerprint);
-        let Ok(bytes) = fs::read(&path) else {
+        let Some(bytes) = files.record(record) else {
             continue;
         };
         let cooked = match record_cook::decode_record_wants(&bytes, fingerprint, Wants::PHYSICS) {
             Ok(cooked) => cooked,
             Err(error) => {
-                eprintln!("{path}: {error}");
+                eprintln!("record {record}: {error}");
                 continue;
             }
         };
@@ -345,7 +359,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("open post {:#06x} at {:.1},{:.1}", post.flags, c[0], c[1]);
         }
     }
-    println!("\nposts not taken: flags, posts, an original wall there, only stand-ins, open");
+    println!("\nposts: flags, posts, an original wall there, only stand-ins, open");
     for (flags, row) in &tally {
         println!(
             "  {flags:#06x} {:6} {:6} {:6} {:6}",

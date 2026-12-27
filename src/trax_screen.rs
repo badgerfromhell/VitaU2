@@ -86,6 +86,9 @@ pub const ROW: u32 = 0x8065_767B;
 pub const BAR: u32 = 0xDE63_5F7C;
 /// The order's line.
 pub const ORDER: u32 = 0xCA74_A2FA;
+/// The arrows at the ends of the order's line, and of the list's bar.
+pub const ORDER_ARROWS: [u32; 2] = [0xCF6F_0439, 0xABA9_3D3F];
+pub const SCROLL_ARROWS: [u32; 2] = [0x4449_69FD, 0x4449_69FE];
 
 /// The flags' words, Off, Menu, Racing, All: fetched by `0x54B310` with
 /// the default string where a file lacks one (`0x4FF9D0` at `0x54BAFB`,
@@ -214,6 +217,68 @@ impl Page {
                 self.grabbing = false;
                 Outcome::Done
             }
+        }
+    }
+
+    /// The front touch's targets on the screen as [`Page::changes`] drew it
+    /// (item 197), the PC's mouse (`0x565D90`): a press on a row auditions
+    /// its song, the pointer having made it current; one on the current
+    /// row's arrows steps its flag; one beside the order's line
+    /// (`+0x10C`, `+0x110`: [`ORDER_ARROWS`]) turns the order. While a row
+    /// is grabbed the pointer carries it, so a tap walks it to the row
+    /// tapped. Another row's arrows only make it current (ours: the PC's
+    /// pointer has by then), and the bar's arrows step the cursor.
+    pub fn touch_rows(
+        &self,
+        package: &crate::feng::Package,
+        quads: &[crate::feng::Quad],
+    ) -> crate::fe_touch::Rows {
+        use crate::fe_touch::{hash_targets, hashes_rect, Axis, Rows, Tap};
+        use crate::pad_bindings::MenuAction;
+        let key = |action: MenuAction| Tap::Key(action.button());
+        let mut targets = hash_targets(
+            package,
+            quads,
+            &[
+                (&[ORDER_ARROWS[0]], key(MenuAction::Previous)),
+                (&[ORDER_ARROWS[1]], key(MenuAction::Next)),
+                (&[SCROLL_ARROWS[0]], key(MenuAction::Up)),
+                (&[SCROLL_ARROWS[1]], key(MenuAction::Down)),
+            ],
+        );
+        let shown = (0..SLOTS as u32)
+            .map(|slot| (slot, self.first + slot as usize))
+            .filter(|&(_, index)| index < self.options.rows.len());
+        for (slot, index) in shown.clone() {
+            let arrow = |step| {
+                if index == self.cursor {
+                    step
+                } else {
+                    Tap::Row {
+                        index,
+                        accept: false,
+                    }
+                }
+            };
+            targets.extend(hash_targets(
+                package,
+                quads,
+                &[
+                    (&[LEFT_ARROW + slot], arrow(Tap::Left)),
+                    (&[RIGHT_ARROW + slot], arrow(Tap::Right)),
+                ],
+            ));
+        }
+        for (slot, index) in shown {
+            if let Some(rect) = hashes_rect(package, quads, &[BAR + slot]) {
+                let accept = !self.grabbing;
+                targets.push((rect, Tap::Row { index, accept }));
+            }
+        }
+        Rows {
+            targets,
+            selected: self.cursor,
+            axis: Axis::Down,
         }
     }
 

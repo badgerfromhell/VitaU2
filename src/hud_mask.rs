@@ -10,7 +10,7 @@
 //!
 //! | bits | feature |
 //! |---|---|
-//! | `0x1` | `TRACK_MAP`, the minimap (`0x4F73E0`) |
+//! | `0x1` | `TRACK_MAP`, the minimap, the GPS's search and its target's rings (`0x4F73E0`, `0x4DA640`) |
 //! | `0x4` | `RACE_OVER`: `RaceOverMessage` and its backing (`0x4F7170`) |
 //! | `0x60`, `0x1000_0000` | `GAUGES_1`, `_3`, `_4`: the tachometer and turbo (`0x4F5100`, `0x4F5A70`, the drag's `0x4F6500`) |
 //! | `0x80` | `SPLIT_TIME` (`0x4F6030`) |
@@ -23,12 +23,14 @@
 //! | `0x4_0000` | `MUSICLABEL`, the song's card |
 //! | `0x80_0000` | `LIVE_SPLIT`, the leaderboard (`0x4F6130`) |
 //! | `0x2000_0000` | the drag's heat bar (`0x4F69E0`) |
+//! | `0x8000_0000` | a drift's angle, warning, comment and running points (`0x4F6C00`) |
 //! | high `0x2` | `EVENT_INDICATOR`, the notifications' widget (`0x4F83D0`) |
 //! | high `0x4` | a task's countdown (`0x4F86D0`) |
+//! | high `0x80` | a shoot's reward (`0x4F5060`) |
 //! | high `0x40` | `GETAWAY_METER`, the outrun's bar (`0x4F87E0`) |
 //! | high `0x2_0000` | the countdown's digits (`0x4F7340`) |
 //! | high `0x4_0000` | `NITROUS` (`0x4F6A90`) |
-//! | high `0x8_0000` | the bank, its pickups' line and the GPS's search (`0x4F4F10`, `0x4DA640`) |
+//! | high `0x8_0000` | the bank and its pickups' line (`0x4F4F10`) |
 //!
 //! `0x600090`'s order:
 //!
@@ -37,15 +39,20 @@
 //!    ([`camera`]: nothing at all, the song's card too), online, a photo
 //!    shoot's Control Car (`0x5012C0(0x85EF50)`), the dyno; modes 2 to 5
 //!    leave `MUSICLABEL` alone.
-//! 1. `0x5FFF50`, the result shown ([`race_over`]): `RACE_OVER` and
+//! 1. The countdown (`0x6001B7..0x60026E`): the race at stage 3 (`0x890118`)
+//!    with one player on this machine (`0x8900BC`, a LAN race's too),
+//!    before the result, a screen and the tutorial: [`countdown`]; the
+//!    tuning's test runs' (`0x89E7E6`) their own, [`test_run`].
+//! 2. `0x5FFF50`, the result shown ([`race_over`]): `RACE_OVER` and
 //!    `MUSICLABEL` alone (`0x40004`; `0x40005` only split screen).
-//! 2. Flow 6, a screen over the game (`0x8900D8`: the pause, the World
+//! 3. Flow 6, a screen over the game (`0x8900D8`: the pause, the World
 //!    Map, the SMS screens, the status screen, every engage dialog, all
 //!    sent there by `0x5F41E0`): `MUSICLABEL` alone (the letterbox and
 //!    the wrong way online aside).
-//! 3. The career's first-night tutorial while it runs (`0x502420`):
+//! 4. The career's first-night tutorial while it runs (`0x502420`):
 //!    [`tutorial`].
-//! 4. Otherwise the ordinary mask, which the port keeps as its own gates
+//! 5. The tuning's test runs: [`test_run`] again (`0x5F34C0`).
+//! 6. Otherwise the ordinary mask, which the port keeps as its own gates
 //!    at each feature ([`Mask::Ordinary`]).
 //!
 //! Then the countdown's digits join while flow is not 6 or 7, a race runs
@@ -77,12 +84,18 @@ pub const SCORES: u64 = 0x2_0000;
 pub const MUSIC_LABEL: u64 = 0x4_0000;
 /// `LIVE_SPLIT`.
 pub const LEADERBOARD: u64 = 0x80_0000;
+/// The drag's heat bar.
+pub const HEAT: u64 = 0x2000_0000;
+/// A drift's angle readout, `SlowMessage`, comment and running points.
+pub const DRIFT: u64 = 0x8000_0000;
 /// `EVENT_INDICATOR`.
 pub const EVENT_INDICATOR: u64 = 0x2 << 32;
 /// A task's countdown.
 pub const TASK: u64 = 0x4 << 32;
 /// `GETAWAY_METER`.
 pub const GETAWAY: u64 = 0x40 << 32;
+/// A shoot's reward line, in the ordinary mask alone (`0x600414`).
+pub const SHOOT_REWARD: u64 = 0x80 << 32;
 /// The countdown's digits.
 pub const COUNTDOWN: u64 = 0x2_0000 << 32;
 /// `NITROUS`.
@@ -92,6 +105,19 @@ pub const BANK: u64 = 0x8_0000 << 32;
 
 /// `0x7A5498`: the seconds a result shows in free roam (race kind 0).
 pub const FREE_ROAM_SECONDS: f32 = 3.0;
+
+/// What a race is, as its countdown's mask asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Event {
+    #[default]
+    Race,
+    /// `0x4018F0`.
+    Drag,
+    /// `0x401910`.
+    Drift,
+    /// `0x401930`.
+    StreetX,
+}
 
 /// What the mask reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -105,9 +131,24 @@ pub struct Frame {
     pub race_over: bool,
     /// A race runs (`0x89E7B0` not 0).
     pub racing: bool,
+    /// The race's countdown while it holds the cars (stage 3), but in the
+    /// tuning's test runs.
+    pub countdown: Option<Event>,
     /// The career's tutorial while it runs (its state not 0 or 9): its
     /// state (`+0`) and its read flag (`+8`).
     pub tutorial: Option<(u32, bool)>,
+    /// One of the tuning's test runs (`0x89E7E6`).
+    pub test_run: Option<TestRun>,
+}
+
+/// What `0x5F34C0` asks of a tuning's test run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TestRun {
+    pub event: Event,
+    /// Its countdown holds the car (stage 3).
+    pub holds: bool,
+    /// The player has a result (the participant's `+0x10`).
+    pub finished: bool,
 }
 
 /// The mask: the port's own gates, or the original's few features.
@@ -131,24 +172,78 @@ impl Mask {
 
 /// `0x600090` past its early zeros, in its order.
 pub fn mask(frame: &Frame) -> Mask {
-    let countdown = if frame.racing && !frame.screen {
+    let digits = if frame.racing && !frame.screen {
         COUNTDOWN
     } else {
         0
     };
     if let Some(mask) = camera(frame.camera) {
-        return Mask::Only(mask | if mask != 0 { countdown } else { 0 });
+        return Mask::Only(mask | if mask != 0 { digits } else { 0 });
+    }
+    if let Some(run) = frame.test_run.filter(|run| run.holds) {
+        return Mask::Only(if frame.screen { 0 } else { test_run(run) });
+    }
+    if let Some(event) = frame.countdown {
+        return Mask::Only(if frame.screen {
+            MUSIC_LABEL
+        } else {
+            countdown(event) | digits
+        });
     }
     if frame.race_over {
-        return Mask::Only(RACE_OVER | MUSIC_LABEL | countdown);
+        return Mask::Only(RACE_OVER | MUSIC_LABEL | digits);
     }
     if frame.screen {
         return Mask::Only(MUSIC_LABEL);
     }
     if let Some((state, read)) = frame.tutorial {
-        return Mask::Only(tutorial(state, read) | countdown);
+        return Mask::Only(tutorial(state, read) | digits);
+    }
+    if let Some(run) = frame.test_run {
+        return Mask::Only(test_run(run));
     }
     Mask::Ordinary
+}
+
+/// A tuning's test run's mask (`0x5F34C0`), all it ever shows: the
+/// countdown's digits, the map, the gauges with the nitrous in every mode
+/// (`0x5F32A0`), the wrong way's flag and the stats panel; a drag's heat; a
+/// drift's angle and points. No song's card, mirror, place, laps, split
+/// time or board, and no style points outside a drift. Past the player's
+/// result nothing at all but in a drag, whose race-over message
+/// ([`race_over`]) comes first. The options are the port's gates at each
+/// feature.
+pub fn test_run(run: TestRun) -> u64 {
+    if run.finished && run.event != Event::Drag {
+        return 0;
+    }
+    COUNTDOWN
+        | TRACK_MAP
+        | 0x40
+        | NITROUS
+        | WRONG_WAY
+        | STATS_PANEL
+        | match run.event {
+            Event::Drag => HEAT,
+            Event::Drift => DRIFT | SCORES,
+            Event::Race | Event::StreetX => 0,
+        }
+}
+
+/// The countdown's mask (`0x6001EA..0x600268`): the song's card, the points
+/// (`0x5EA8C0`, Options > Score), the gauges (`0x5EA930`'s `0x40`, Options >
+/// Gauges), the nitrous but in a drift and on Street X, and a drag's heat.
+/// The options are the port's gates at each feature. The map, the place, the
+/// laps, the board, the mirror and a drift's angle wait for the go.
+pub fn countdown(event: Event) -> u64 {
+    let mut mask = MUSIC_LABEL | SCORES | 0x40;
+    if !matches!(event, Event::Drift | Event::StreetX) {
+        mask |= NITROUS;
+    }
+    if event == Event::Drag {
+        mask |= HEAT;
+    }
+    mask
 }
 
 /// The camera mode's mask (`0x600090`'s `+0x58` tests, `0x6000D8..` and
@@ -230,8 +325,7 @@ mod tests {
             SCORES,
             WRONG_WAY,
             REARVIEW,
-            // The drag's heat bar.
-            0x2000_0000,
+            HEAT,
             EVENT_INDICATOR,
             BANK,
         ] {
@@ -244,6 +338,127 @@ mod tests {
             ..Frame::default()
         };
         assert_eq!(super::mask(&free_roam), Mask::Only(RACE_OVER | MUSIC_LABEL));
+    }
+
+    /// The countdown shows the gauges, the points and the song alone: no
+    /// map, place, laps, board or mirror until the go.
+    #[test]
+    fn a_countdown_shows_the_gauges_and_waits_with_the_rest() {
+        let frame = |event| Frame {
+            racing: true,
+            countdown: Some(event),
+            ..Frame::default()
+        };
+        for event in [Event::Race, Event::Drag, Event::Drift, Event::StreetX] {
+            let mask = mask(&frame(event));
+            for bits in [GAUGES, SCORES, MUSIC_LABEL, COUNTDOWN] {
+                assert!(mask.shows(bits), "{event:?} {bits:#x}");
+            }
+            for bits in [
+                TRACK_MAP,
+                RACE_POSITION,
+                LAP_INFO,
+                LEADERBOARD,
+                SPLIT_TIME,
+                WRONG_WAY,
+                REARVIEW,
+                STATS_PANEL,
+                DRIFT,
+                RACE_OVER,
+                BANK,
+                EVENT_INDICATOR,
+                SHOOT_REWARD,
+            ] {
+                assert!(!mask.shows(bits), "{event:?} {bits:#x}");
+            }
+            assert_eq!(
+                mask.shows(NITROUS),
+                matches!(event, Event::Race | Event::Drag)
+            );
+            assert_eq!(mask.shows(HEAT), event == Event::Drag);
+        }
+        // A pause in it: the song's card alone.
+        let paused = Frame {
+            screen: true,
+            ..frame(Event::Race)
+        };
+        assert_eq!(super::mask(&paused), Mask::Only(MUSIC_LABEL));
+        // The camera's modes come first.
+        let jump = Frame {
+            camera: 6,
+            ..frame(Event::Race)
+        };
+        assert_eq!(super::mask(&jump), Mask::Only(0));
+        // Past the go, the ordinary mask.
+        let racing = Frame {
+            countdown: None,
+            ..frame(Event::Race)
+        };
+        assert_eq!(super::mask(&racing), Mask::Ordinary);
+    }
+
+    /// A tuning's test run shows its own few features from the countdown
+    /// on, and nothing once it is run but a drag's message.
+    #[test]
+    fn a_test_run_shows_its_panel_and_goes_with_its_finish() {
+        let frame = |event, holds, finished| Frame {
+            racing: true,
+            test_run: Some(TestRun {
+                event,
+                holds,
+                finished,
+            }),
+            ..Frame::default()
+        };
+        for event in [Event::Race, Event::Drag, Event::Drift, Event::StreetX] {
+            for holds in [true, false] {
+                let running = mask(&frame(event, holds, false));
+                for bits in [
+                    COUNTDOWN,
+                    TRACK_MAP,
+                    GAUGES,
+                    NITROUS,
+                    WRONG_WAY,
+                    STATS_PANEL,
+                ] {
+                    assert!(running.shows(bits), "{event:?} {bits:#x}");
+                }
+                for bits in [
+                    MUSIC_LABEL,
+                    REARVIEW,
+                    RACE_POSITION,
+                    LAP_INFO,
+                    SPLIT_TIME,
+                    LEADERBOARD,
+                    RACE_OVER,
+                    BANK,
+                    EVENT_INDICATOR,
+                ] {
+                    assert!(!running.shows(bits), "{event:?} {bits:#x}");
+                }
+                assert_eq!(running.shows(HEAT), event == Event::Drag);
+                assert_eq!(running.shows(DRIFT), event == Event::Drift);
+                assert_eq!(running.shows(SCORES), event == Event::Drift);
+            }
+            // Paused: the song's card, and in the countdown not even it.
+            let paused = |holds| {
+                mask(&Frame {
+                    screen: true,
+                    ..frame(event, holds, false)
+                })
+            };
+            assert_eq!(paused(false), Mask::Only(MUSIC_LABEL));
+            assert_eq!(paused(true), Mask::Only(0));
+        }
+        for event in [Event::Race, Event::Drift, Event::StreetX] {
+            assert_eq!(mask(&frame(event, false, true)), Mask::Only(0));
+        }
+        // A drag's finish is a race's (`0x5FFF50`).
+        let drag = Frame {
+            race_over: race_over(1, true, Some(0.0), false),
+            ..frame(Event::Drag, false, true)
+        };
+        assert_eq!(mask(&drag), Mask::Only(RACE_OVER | MUSIC_LABEL | COUNTDOWN));
     }
 
     #[test]
@@ -299,7 +514,9 @@ mod tests {
                 race_over: true,
                 screen: true,
                 racing: true,
+                countdown: Some(Event::Race),
                 tutorial: Some((6, false)),
+                test_run: Some(TestRun::default()),
             });
             assert_eq!(mask, Mask::Only(0), "{mode}");
             assert!(!mask.shows(MUSIC_LABEL | GAUGES | RACE_OVER | TRACK_MAP));

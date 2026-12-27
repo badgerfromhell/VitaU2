@@ -9,7 +9,7 @@ source = "git+https://github.com/bdrtr/PryHUB#5495f003c4dc6410163f677dcfaa0426ac
 
 [[package]]
 name = "nfsu2-vita"
-version = "0.91.4"
+version = "0.92.3"
 dependencies = [
  "gizmo-nfs",
  "vitasdk-sys",

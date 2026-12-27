@@ -38,6 +38,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[derive(Clone, Debug, Default)]
 pub struct Strings {
     text: HashMap<u32, String>,
+    /// The letters past ASCII the file's table gives a single byte
+    /// ([`Strings::file_bytes`]).
+    singles: Vec<char>,
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
@@ -129,6 +132,7 @@ impl Strings {
 
     fn parse_with(bytes: &[u8], wide: bool) -> Self {
         let mut text = HashMap::new();
+        let mut singles = Vec::new();
         let mut at = 0usize;
         while at + 8 <= bytes.len() {
             let (Some(id), Some(size)) = (u32_at(bytes, at), u32_at(bytes, at + 4)) else {
@@ -152,6 +156,13 @@ impl Strings {
                 let conversion: Vec<u16> = (0..entries)
                     .map_while(|k| u16_at(body, header + 4 + 2 * k))
                     .collect();
+                if wide {
+                    singles = (0x80..0x100)
+                        .filter_map(|byte| conversion.get(byte).copied())
+                        .filter(|&letter| letter >= 0x80)
+                        .filter_map(|letter| char::from_u32(u32::from(letter)))
+                        .collect();
+                }
                 for index in 0..count as usize {
                     let at = table as usize + index * 8;
                     let (Some(hash), Some(offset)) = (u32_at(body, at), u32_at(body, at + 4))
@@ -173,7 +184,7 @@ impl Strings {
             }
             at += 8 + size;
         }
-        Self { text }
+        Self { text, singles }
     }
 
     /// The text a hash names.
@@ -201,6 +212,25 @@ impl Strings {
         self.resolve(crate::car_materials::bstring_hash(label))
     }
 
+    /// A widened text's length in the file's own bytes, as `0x43DBB0`
+    /// counts it: a letter is one, one the table gives no byte of its own
+    /// two (a pair; Korean's rarer Hangul).
+    pub fn file_bytes(&self, text: &str) -> usize {
+        text.chars()
+            .map(|c| match c {
+                '\0'..='\u{FF}' => 1,
+                _ if self.singles.contains(&c) => 1,
+                _ => 2,
+            })
+            .sum()
+    }
+
+    /// Every hash with a text, for the tests over whole files.
+    #[cfg(test)]
+    pub fn hashes(&self) -> Vec<u32> {
+        self.text.keys().copied().collect()
+    }
+
     pub fn len(&self) -> usize {
         self.text.len()
     }
@@ -217,6 +247,7 @@ impl Strings {
                 .into_iter()
                 .filter_map(|hash| Some((hash, self.text.get(&hash)?.clone())))
                 .collect(),
+            singles: self.singles.clone(),
         }
     }
 
@@ -228,6 +259,7 @@ impl Strings {
                 .iter()
                 .map(|&(hash, text)| (hash, text.to_string()))
                 .collect(),
+            singles: Vec::new(),
         }
     }
 

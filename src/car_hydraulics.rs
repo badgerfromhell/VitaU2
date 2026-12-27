@@ -11,7 +11,9 @@
 //!   the pair of corners: bounce their amplitude, pressure their target.
 //! - **The lift** (`0x5A51B0`): each corner's extension slews at 0.5 a
 //!   second to `target x 0.2`, at least 0.2 on a bouncing pair; the body
-//!   stands that much taller there (`0x59E0C0`).
+//!   stands that much taller there (`0x59E0C0`). While anything touches the
+//!   body, and 0.3 s after ([`Lift::touch`]), nothing moves and nothing
+//!   pushes.
 //! - **The push**: once the pair is up, each bouncing wheel on the ground
 //!   is pushed up `(0.9 - 0.3 v_up) x amplitude x mass` (`0x7FC094`).
 //!
@@ -60,9 +62,48 @@ pub struct Controls {
     latch: i8,
     pub bounce: [f32; 4],
     pub pressure: [f32; 4],
+    /// The two buttons, Bounce and Pressure, as last held ([`Self::press`]),
+    /// and the seconds the hold is timed on.
+    was: [bool; 2],
+    clock: f32,
 }
 
 impl Controls {
+    /// The fitted part's `level`. With none nothing is held, asked for or
+    /// raised: the original's controls are the driver's and its lift the
+    /// car's, both new with a car, where the port's outlive its change.
+    pub fn fit(&mut self, level: u8, lift: &mut Lift) {
+        self.level = level;
+        if level == 0 {
+            *self = Controls {
+                was: self.was,
+                clock: self.clock,
+                ..Controls::default()
+            };
+            *lift = Lift::default();
+        }
+    }
+
+    /// The two buttons held this frame, `dt` seconds after the last, and the
+    /// stick while a pad is there (x right, y forward, as the PC's `_SEL`
+    /// axes; I): their events.
+    pub fn press(&mut self, held: [bool; 2], stick: Option<[f32; 2]>, dt: f32) {
+        self.clock += dt;
+        let now = self.clock;
+        for (k, id) in [BOUNCE, PRESSURE].into_iter().enumerate() {
+            if held[k] != self.was[k] {
+                self.event(id, u8::from(held[k]), now);
+            }
+        }
+        self.was = held;
+        if let Some([x, y]) = stick.filter(|_| held.contains(&true)) {
+            let byte = |axis: f32| (128.0 - 128.0 * axis).clamp(0.0, 255.0) as u8;
+            let (x_id, y_id) = if held[0] { (0xA9, 0xA8) } else { (0xAD, 0xAE) };
+            self.event(x_id, byte(x), now);
+            self.event(y_id, byte(y), now);
+        }
+    }
+
     /// An event (`0x4078EB`): a button pressed (`value` non-zero) or let go
     /// at `now` seconds, or an axis byte `u` (`(u - 128) x -1/128`).
     pub fn event(&mut self, id: u8, value: u8, now: f32) {
@@ -114,6 +155,11 @@ impl Controls {
 
     /// A frame (`0x407400`): the mode by the button held, and what it sets;
     /// `status` the corners' lift states ([`Lift::status`]).
+    pub fn frame(&mut self, speed_ms: f32, status: [u8; 4]) {
+        self.update(self.clock, speed_ms, status);
+    }
+
+    /// [`Self::frame`] at `now` seconds.
     pub fn update(&mut self, now: f32, speed_ms: f32, status: [u8; 4]) {
         if self.level == 0 {
             return;
@@ -190,7 +236,13 @@ pub struct Lift {
     pub extension: [f32; 4],
     /// 0 at rest, 1 up at its target, 2 rising, 3 falling.
     pub status: [u8; 4],
+    /// The seconds its body's last touch still holds it.
+    touched: f32,
 }
+
+/// How long a contact's event outlives its last touch, seconds
+/// (`0x592BD0`).
+const TOUCH_S: f32 = 0.3;
 
 /// The pair a bounce lifts (`0x5A52C0`): front, rear, or a diagonal.
 pub fn pair_mask(bounce: [f32; 4]) -> u8 {
@@ -207,9 +259,20 @@ pub fn pair_mask(bounce: [f32; 4]) -> u8 {
 }
 
 impl Lift {
+    /// The body touched the world, a prop or another car (its byte `+0x18`,
+    /// up with each contact's event, down at its end; `0x5A51C3`).
+    pub fn touch(&mut self) {
+        self.touched = TOUCH_S;
+    }
+
     /// A physics step of `dt` seconds; whether a bounce may push (the pair
-    /// set and every masked corner up at the floor).
+    /// set and every masked corner up at the floor). Held by a touch, every
+    /// corner stays where it is and none pushes.
     pub fn step(&mut self, dt: f32, bounce: [f32; 4], pressure: [f32; 4]) -> bool {
+        if self.touched > 0.0 {
+            self.touched -= dt;
+            return false;
+        }
         let mask = pair_mask(bounce);
         for corner in 0..4 {
             let mut target = pressure[corner] * TARGET_SCALE;
@@ -238,7 +301,9 @@ impl Lift {
 /// The push at each bouncing wheel (`0x5A5384..`): `ground` each wheel's
 /// ground field, `v_up` its point's speed along the ground's normal,
 /// `mass` the body's; none if any bouncing wheel's ground is under
-/// [`GROUND_MIN`], none at a wheel moving down.
+/// [`GROUND_MIN`], none at a wheel moving down or already up past 3 m/s,
+/// where the push would pull. A wheel pushed marks its corner for the
+/// frame (`+0x408..0x40B`): the bounce's sound and its style points.
 pub fn pushes(bounce: [f32; 4], ground: [f32; 4], v_up: [f32; 4], mass: f32) -> [Option<f32>; 4] {
     let bouncing = |corner: usize| bounce[corner] != 0.0;
     if (0..4).any(|corner| bouncing(corner) && ground[corner] < GROUND_MIN) {
@@ -247,19 +312,34 @@ pub fn pushes(bounce: [f32; 4], ground: [f32; 4], v_up: [f32; 4], mass: f32) -> 
     std::array::from_fn(|corner| {
         (bouncing(corner) && v_up[corner] >= 0.0)
             .then(|| (0.9 - 0.3 * v_up[corner]) * bounce[corner] * mass)
+            .filter(|&push| push > 0.0)
     })
+}
+
+/// `0x5ED290`: a corner is asked to bounce.
+pub fn bouncing(bounce: [f32; 4]) -> bool {
+    bounce.iter().any(|&amplitude| amplitude > 0.0)
+}
+
+/// `0x5ED300`: a corner stands raised (`+0x3F8..0x404`) or its pressure
+/// asks it to.
+pub fn raised(extension: [f32; 4], pressure: [f32; 4]) -> bool {
+    extension
+        .iter()
+        .chain(&pressure)
+        .any(|&corner| corner > 0.0)
 }
 
 /// The hydraulics' sounds (`CARSFX_Hydraulics`, `0x47DD40`), the player's
 /// car's, out of `SOUND/NOS/Hydraulics_00_MB.abk`: per corner
 /// `FX_Hydraulic` as its extension starts rising (IN3 1) or falling (IN3
-/// 2), let go when it settles; one `FX_Hydr_Bounce` (IN2 28,500) a push
-/// while none plays.
+/// 2), ended when it settles; one `FX_Hydr_Bounce` a push while none plays.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sounds {
     corners: [Option<u32>; 4],
     last: [u8; 4],
-    bounce: Option<u32>,
+    /// The bounce's handle and the seconds since its start.
+    bounce: Option<(u32, f32)>,
     next: u32,
 }
 
@@ -267,6 +347,9 @@ pub struct Sounds {
 pub const FX_HYDRAULIC: u16 = 0x6508;
 pub const FX_HYDR_BOUNCE: u16 = 0x6048;
 const HANDLE_BASE: u32 = 0xFFD0_0000;
+/// A bounce counts as playing this long before the sound thread's word on it
+/// does (ours: the thread starts it within a tick).
+const START_GRACE_S: f32 = 0.1;
 
 impl Sounds {
     fn handle(&mut self) -> u32 {
@@ -274,20 +357,24 @@ impl Sounds {
         HANDLE_BASE | self.next.max(1)
     }
 
-    /// A frame: the corners' lift states, whether a bounce pushed, the
-    /// effects' level and pan (IN4, IN5: started at 0 a corner is silent),
-    /// into `out`.
+    /// A frame of `dt` seconds: the corners' lift states, whether a bounce
+    /// pushed, and `gain`, channel 0's of the hydraulics' own sound object
+    /// (`0x10080`), into `out`. `0x4615E0` writes it into every sound held
+    /// each update, held to 0..0x7FFF: a corner's IN4, the bounce's IN2 (the
+    /// 28,500 of its start, `0x47DEC1`, is over before it is heard). The
+    /// pan, IN5, stays the 0 it is made with.
     pub fn update(
         &mut self,
         slot: usize,
         status: [u8; 4],
         pushed: bool,
         gain: i32,
-        pan: i32,
+        dt: f32,
         alive: &dyn Fn(u32) -> bool,
         out: &mut Vec<crate::sound_bank::Command>,
     ) {
         use crate::sound_bank::{Command, Payload};
+        let gain = gain.clamp(0, 0x7FFF);
         for corner in 0..4 {
             if let Some(handle) = self.corners[corner] {
                 if !alive(handle) && self.last[corner] < 2 {
@@ -295,24 +382,37 @@ impl Sounds {
                 }
             }
         }
-        if self.bounce.is_some_and(|handle| !alive(handle)) {
-            self.bounce = None;
+        if let Some((handle, age)) = self.bounce.as_mut() {
+            *age += dt;
+            if *age >= START_GRACE_S && !alive(*handle) {
+                self.bounce = None;
+            }
         }
-        if pushed && self.bounce.is_none() {
-            let handle = self.handle();
-            self.bounce = Some(handle);
-            out.push(Command::Start {
+        let bounce = Payload::new(&[0, 0, gain, 0]);
+        match self.bounce {
+            Some((handle, _)) => out.push(Command::Update {
                 handle,
-                slot,
-                event: FX_HYDR_BOUNCE,
-                payload: Payload::new(&[0, 0, 28_500, 0]),
-            });
+                payload: bounce,
+            }),
+            None if pushed => {
+                let handle = self.handle();
+                self.bounce = Some((handle, 0.0));
+                out.push(Command::Start {
+                    handle,
+                    slot,
+                    event: FX_HYDR_BOUNCE,
+                    payload: bounce,
+                });
+            }
+            None => {}
         }
         for corner in 0..4 {
             let now = status[corner];
             if now != self.last[corner] {
+                // Ended at once (`0x735550`): asked to stop, the event hisses
+                // on for another 0.8 s.
                 if let Some(old) = self.corners[corner].take() {
-                    out.push(Command::Stop { handle: old });
+                    out.push(Command::Kill { handle: old });
                 }
                 if now >= 2 {
                     let handle = self.handle();
@@ -321,14 +421,14 @@ impl Sounds {
                         handle,
                         slot,
                         event: FX_HYDRAULIC,
-                        payload: Payload::new(&[0, 0, 0, i32::from(now - 1), gain, pan]),
+                        payload: Payload::new(&[0, 0, 0, i32::from(now - 1), gain, 0]),
                     });
                 }
                 self.last[corner] = now;
             } else if let Some(handle) = self.corners[corner] {
                 out.push(Command::Update {
                     handle,
-                    payload: Payload::new(&[0, 0, 0, i32::from(now.max(2) - 1), gain, pan]),
+                    payload: Payload::new(&[0, 0, 0, i32::from(now.max(2) - 1), gain, 0]),
                 });
             }
         }
@@ -339,7 +439,7 @@ impl Sounds {
         for handle in self.corners.iter_mut().filter_map(Option::take) {
             out.push(crate::sound_bank::Command::Kill { handle });
         }
-        if let Some(handle) = self.bounce.take() {
+        if let Some((handle, _)) = self.bounce.take() {
             out.push(crate::sound_bank::Command::Kill { handle });
         }
         self.last = [0; 4];
@@ -755,6 +855,40 @@ mod tests {
         controls.update(held_s, 0.0, [0; 4]);
     }
 
+    /// A car raised and bouncing, the button still held, changed for one with
+    /// no hydraulics: it stands level at once and nothing is asked of it,
+    /// nor when the part comes back before the button is pressed again.
+    #[test]
+    fn no_part_leaves_nothing_raised() {
+        let mut controls = Controls::default();
+        let mut lift = Lift::default();
+        controls.fit(2, &mut lift);
+        let run = |controls: &mut Controls, lift: &mut Lift, held: [bool; 2]| {
+            for _ in 0..60 {
+                controls.press(held, Some([0.0, 1.0]), 1.0 / 60.0);
+                controls.frame(2.0, lift.status);
+                lift.step(1.0 / 60.0, controls.bounce, controls.pressure);
+            }
+        };
+        run(&mut controls, &mut lift, [false, true]);
+        assert!(controls.pressure.contains(&1.0) && raised(lift.extension, controls.pressure));
+        run(&mut controls, &mut lift, [false, false]);
+        run(&mut controls, &mut lift, [true, false]);
+        assert!(bouncing(controls.bounce));
+        controls.fit(0, &mut lift);
+        assert_eq!(lift, Lift::default());
+        assert!(!bouncing(controls.bounce) && !raised(lift.extension, controls.pressure));
+        assert_eq!(controls.mode, 0);
+        run(&mut controls, &mut lift, [true, false]);
+        assert_eq!(lift, Lift::default());
+        controls.fit(2, &mut lift);
+        run(&mut controls, &mut lift, [true, false]);
+        assert_eq!((controls.mode, lift.extension), (0, [0.0; 4]));
+        run(&mut controls, &mut lift, [false, false]);
+        run(&mut controls, &mut lift, [true, false]);
+        assert_eq!(controls.mode, 2);
+    }
+
     /// HYDRAULICS.md's tests: the level gates; 0.21 s no mode, 0.23 s the
     /// button's; the speeds; the bounce's corners.
     #[test]
@@ -871,22 +1005,58 @@ mod tests {
         );
     }
 
+    /// `0x5A51C3`: against a wall a rising corner stops where it is, still
+    /// rising by its state, a pair that is up does not push, and both go on
+    /// 0.3 s after the wall was last touched.
+    #[test]
+    fn a_touch_holds_the_lift() {
+        let bounce = [0.5, 0.5, 0.0, 0.0];
+        let mut lift = Lift::default();
+        for _ in 0..10 {
+            lift.step(0.01, bounce, [0.0; 4]);
+        }
+        let held = lift;
+        assert_eq!(held.status[2], 2);
+        // Touched for a fifth of a second, then let go.
+        for step in 0..48 {
+            if step < 20 {
+                lift.touch();
+            }
+            assert!(!lift.step(0.01, bounce, [1.0; 4]));
+            assert_eq!((lift.extension, lift.status), (held.extension, held.status));
+        }
+        for _ in 0..42 {
+            lift.step(0.01, bounce, [0.0; 4]);
+        }
+        assert!(lift.step(0.01, bounce, [0.0; 4]));
+        lift.touch();
+        assert!(!lift.step(0.01, bounce, [0.0; 4]));
+    }
+
     /// The sounds: a corner rising starts `FX_Hydraulic` with IN3 1, its
-    /// settling stops it; a fall IN3 2; a push one bounce while it plays.
+    /// settling ends it at once; a fall IN3 2; a push one bounce while it
+    /// plays, each held one at its channel's level this frame.
     #[test]
     fn each_corners_move_hisses() {
         use crate::sound_bank::Command;
         let mut sounds = Sounds::default();
         let mut out = Vec::new();
         let alive = |_: u32| true;
-        sounds.update(15, [2, 0, 0, 0], false, 20_000, 0, &alive, &mut out);
+        let dt = 1.0 / 30.0;
+        sounds.update(15, [2, 0, 0, 0], false, 20_000, dt, &alive, &mut out);
         assert!(matches!(
             out.as_slice(),
             [Command::Start { event: FX_HYDRAULIC, payload, .. }] if payload.words[3] == 1
         ));
         out.clear();
-        sounds.update(15, [1, 0, 0, 0], true, 20_000, 0, &alive, &mut out);
-        assert!(out.iter().any(|c| matches!(c, Command::Stop { .. })));
+        sounds.update(15, [2, 0, 0, 0], false, 5_000, dt, &alive, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Update { payload, .. }] if payload.words[3..6] == [1, 5_000, 0]
+        ));
+        out.clear();
+        sounds.update(15, [1, 0, 0, 0], true, 20_000, dt, &alive, &mut out);
+        assert!(out.iter().any(|c| matches!(c, Command::Kill { .. })));
         assert!(out.iter().any(|c| matches!(
             c,
             Command::Start {
@@ -894,8 +1064,15 @@ mod tests {
                 ..
             }
         )));
+        // Pushed again before the sound thread has told of the first.
         out.clear();
-        sounds.update(15, [3, 0, 0, 0], true, 20_000, 0, &alive, &mut out);
+        sounds.update(15, [1, 0, 0, 0], true, 7_000, dt, &|_| false, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Update { payload, .. }] if payload.words[..4] == [0, 0, 7_000, 0]
+        ));
+        out.clear();
+        sounds.update(15, [3, 0, 0, 0], true, 20_000, dt, &alive, &mut out);
         assert!(!out.iter().any(|c| matches!(
             c,
             Command::Start {

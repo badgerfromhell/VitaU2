@@ -41,7 +41,6 @@ pub const STAGE_FILLS: [f32; 3] = [0.0, 1.4, 1.7];
 /// The torque multipliers by stage (`0x7A1798`).
 pub const TORQUE_STAGES: [f32; 3] = [1.0, 1.4, 1.7];
 /// The grip multipliers by stage (`0x7A17A4`).
-#[allow(dead_code)]
 pub const GRIP_STAGES: [f32; 3] = [1.0, 1.4, 1.7];
 /// Firing counts as boosting over this throttle (`0x78435C`) and this speed,
 /// 5 mph (`0x7A5660`); otherwise it purges.
@@ -240,6 +239,18 @@ impl Bottle {
         }
     }
 
+    /// A LAN racer's bottle as its console sends it (`0x5F8900`: stopped,
+    /// `0x592500`, its seconds left written, fired again while its flag is
+    /// up, `0x59FAF0`): `charge` seconds, at most twice full.
+    pub fn remote(&mut self, firing: bool, charge: f32) {
+        self.charge = if charge.is_finite() {
+            charge.clamp(0.0, 2.0 * self.setup.capacity.max(0.0))
+        } else {
+            0.0
+        };
+        self.firing = firing && self.charge > 0.0;
+    }
+
     /// 0 when not firing, else 1 to 3 by the fill (`0x59FA30`).
     pub fn stage(&self) -> usize {
         if !self.firing {
@@ -258,9 +269,8 @@ impl Bottle {
         }
     }
 
-    /// The wheels' grip multiplier, 1 unless the bottle is overfilled, which
-    /// free roam never does: nothing drives with it yet.
-    #[allow(dead_code)]
+    /// The wheels' grip multiplier (`0x5A4D80`), 1 unless a bottle filled
+    /// past 1.4 of its size, which the style points' refill does, fires.
     pub fn grip_scale(&self) -> f32 {
         match self.stage() {
             0 => 1.0,
@@ -286,9 +296,38 @@ impl Bottle {
 /// 0.2857, and the car's sound request 9 (its bank not traced). Not in
 /// neutral the arming is kept, as the original's `+0x924` is. The flag at
 /// `+0x10 -> +0x328` that adds 0.5 to the level is not read, taken as clear.
+///
+/// And a gear change's, on the same turbo with the same flame and request
+/// ([`Backfire::change`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Backfire {
     armed: bool,
+    change: Option<LastChange>,
+}
+
+/// What a car's last update left for its gear change's flame: its gear
+/// (`+0x4D0`), its clutch (`+0x4D4`) and the seconds since its gear last
+/// changed (`+0x9D8`, the original's a stamp of the game's clock).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LastChange {
+    gear: i32,
+    clutch: bool,
+    since: f32,
+}
+
+/// What a gear change's flame reads of a car each frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChangeReading {
+    /// `car+0x434`: 0 reverse, 1 neutral, 2 first.
+    pub gear: i32,
+    /// The clutch in (`car+0x448`, `DriveTrain::clutched`) on full physics
+    /// (`car+0x28` 1); none on another mover, which keeps it in
+    /// (`0x5A2B60` writes 1).
+    pub clutch: Option<bool>,
+    /// Held in neutral before the go. The original's gearbox is built in
+    /// neutral and stays there until then; the port's is built in first, so
+    /// its change into the hold's neutral is no change of the original's.
+    pub held: bool,
 }
 
 /// `0x7844C0`, `0x7A5630`, `0x7A562C`, `0x7A5D34`.
@@ -296,6 +335,9 @@ pub const BACKFIRE_LEVEL: f32 = 2.0;
 pub const BACKFIRE_ARM: f32 = 0.5;
 pub const BACKFIRE_FIRE: f32 = 0.75;
 pub const BACKFIRE_INTENSITY: f32 = 0.285_714_3;
+/// `0x7A5618`: off full physics, the seconds past which a change after the
+/// last flames.
+pub const BACKFIRE_CHANGE_SECONDS: f32 = 0.5;
 
 impl Backfire {
     /// One frame: the flame's intensity when it fires.
@@ -320,6 +362,39 @@ impl Backfire {
             return Some(turbo_level * BACKFIRE_INTENSITY);
         }
         None
+    }
+
+    /// A gear change's flame (`0x5EBE00`, once in each car's update): the
+    /// flame's intensity when it fires, the start line's on the same turbo.
+    /// On full physics a change into reverse, neutral or first fires as the
+    /// gear changes, and in second or higher the clutch coming in again
+    /// does, so there it is the change's end that pops (a stall's too, when
+    /// the car pulls away). On another mover the gear's change fires, more
+    /// than half a second after its last. No distance and no race's end
+    /// gates it, where the start line's has both (`0x609CE0`).
+    ///
+    /// The first reading is taken as it is (ours): the original's car is
+    /// built in neutral.
+    pub fn change(&mut self, now: ChangeReading, turbo_level: f32, dt: f32) -> Option<f32> {
+        let clutch = now.clutch.unwrap_or(true);
+        let last = self.change.get_or_insert(LastChange {
+            gear: now.gear,
+            clutch,
+            since: f32::INFINITY,
+        });
+        last.since += dt.max(0.0);
+        let mut fires = false;
+        if now.gear != last.gear {
+            fires = now.clutch.is_some() || last.since > BACKFIRE_CHANGE_SECONDS;
+            last.gear = now.gear;
+            last.since = 0.0;
+        }
+        if now.clutch.is_some() && now.gear > 2 {
+            fires = clutch && !last.clutch;
+        }
+        last.clutch = clutch;
+        (fires && !now.held && turbo_level >= BACKFIRE_LEVEL)
+            .then_some(turbo_level * BACKFIRE_INTENSITY)
     }
 }
 
@@ -350,6 +425,62 @@ mod backfire_tests {
         let mut in_gear = Backfire::default();
         assert_eq!(in_gear.step(false, 3.0, 900.0, 800.0, 8_500.0), None);
         assert_eq!(in_gear.step(false, 3.0, 7_000.0, 800.0, 8_500.0), None);
+    }
+
+    /// `0x5EBE00` on full physics: into first the gear itself, into second
+    /// the clutch's return and not the gear, 0.57 Pro and 0.86 Extreme; none
+    /// under Pro, in the countdown's hold or at the first reading.
+    #[test]
+    fn a_full_cars_change_pops_as_it_completes() {
+        let dt = 1.0 / 60.0;
+        let read = |gear: i32, clutch: bool| ChangeReading {
+            gear,
+            clutch: Some(clutch),
+            held: false,
+        };
+        let mut car = Backfire::default();
+        assert_eq!(car.change(read(2, false), 3.0, dt), None, "the first");
+        assert_eq!(car.change(read(2, true), 3.0, dt), None, "first's lock");
+        assert_eq!(car.change(read(2, false), 3.0, dt), None, "out");
+        assert_eq!(car.change(read(3, false), 3.0, dt), None, "the ratio");
+        let pop = car.change(read(3, true), 3.0, dt).expect("the lock");
+        assert!((pop - 0.857).abs() < 1e-3, "{pop}");
+        assert_eq!(car.change(read(3, true), 3.0, dt), None);
+        // Down to first, neutral, reverse and first: each as it changes.
+        for gear in [2, 1, 0, 2] {
+            let pop = car.change(read(gear, false), 2.0, dt);
+            assert!((pop.expect("the gear") - 0.571).abs() < 1e-3);
+            assert_eq!(car.change(read(gear, true), 2.0, dt), None, "{gear}");
+        }
+        // A Street turbo's change is followed and pops nothing.
+        assert_eq!(car.change(read(3, false), 1.0, dt), None);
+        assert_eq!(car.change(read(3, true), 1.0, dt), None);
+        assert_eq!(car.change(read(3, true), 3.0, dt), None);
+        // The countdown's neutral pops nothing; the go's first does.
+        let hold = ChangeReading {
+            held: true,
+            ..read(1, true)
+        };
+        assert_eq!(car.change(hold, 3.0, dt), None);
+        assert!(car.change(read(2, false), 3.0, dt).is_some());
+    }
+
+    /// `0x5EBE00` on another mover: the gear's change, past half a second
+    /// from the last, each change restarting it.
+    #[test]
+    fn a_movers_change_waits_half_a_second() {
+        let read = |gear: i32| ChangeReading {
+            gear,
+            clutch: None,
+            held: false,
+        };
+        let mut car = Backfire::default();
+        assert_eq!(car.change(read(2), 2.0, 0.1), None);
+        assert!(car.change(read(3), 2.0, 0.1).is_some(), "the first change");
+        assert_eq!(car.change(read(2), 2.0, 0.4), None, "0.4 s after");
+        assert_eq!(car.change(read(3), 2.0, 0.4), None, "0.4 s after that");
+        assert_eq!(car.change(read(3), 2.0, 0.4), None);
+        assert!(car.change(read(4), 2.0, 0.2).is_some(), "0.6 s after");
     }
 }
 

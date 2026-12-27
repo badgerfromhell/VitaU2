@@ -79,6 +79,11 @@ mod car_suspension;
 mod car_trunk_audio;
 #[path = "../car_vinyls.rs"]
 mod car_vinyls;
+#[path = "../geometry_pieces.rs"]
+mod geometry_pieces;
+#[allow(dead_code)]
+#[path = "../language.rs"]
+mod language;
 #[path = "../player_car.rs"]
 mod player_car;
 #[path = "../shop_prices.rs"]

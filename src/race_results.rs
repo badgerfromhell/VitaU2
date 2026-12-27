@@ -78,9 +78,8 @@ pub struct Row {
     /// The finish time, race ticks, as the record keeps it (`R+0xC`); 0
     /// for none yet, and a Lap KO's knocked out (`0x516104`).
     pub ticks: i64,
-    /// A drift's points, shown in the time's place (item 182, ours: the
-    /// original's column reads the participant's `+0xC`, `0x4D7400`, whose
-    /// drift value is unread; run 0176: a drift is a point system).
+    /// A drift's points, printed in the time's place (`0x4BF290`: `"%$d"`
+    /// of the score of the participant's laps, `+0x198 + 4 laps`).
     pub points: Option<f64>,
     pub local: bool,
     /// The racer, 0 the player (the roster's order, `0x500D90`).
@@ -122,13 +121,25 @@ pub fn drift_place(points: &[f64]) -> u32 {
         .map_or(points.len().max(1) as u32, |at| at as u32 + 1)
 }
 
+/// `HEADER_TEXT_3`, the results' time column's header; its two labels,
+/// "Finish Time", the package's own, and "Time Behind" (`0x4BF0A0`,
+/// [`TimeColumn`]); and a drift's "Score" in it (`0x4A3FF2`, offline and
+/// online alike).
+const TIME_HEADER: &str = "HEADER_TEXT_3";
+pub const TIME_BEHIND_KEY: u32 = 0xE2F9_334D;
+pub const SCORE_KEY: u32 = 0xC03F_9F19;
+
 /// The results page's changes: each row written, the local row
-/// highlighted, the rows past the roster hidden, the online parts left at
-/// their hidden rest and the Race Stats prompt shown.
+/// highlighted, the rows past the roster hidden, a drift's column headed
+/// "Score", the online parts left at their hidden rest and the Race Stats
+/// prompt shown.
 pub fn results_changes(rows: &[Row], strings: &Strings) -> Changes {
     let mut changes = Changes::default();
     let ranked: Vec<(u32, &Row)> = rows.iter().map(|row| (row.rank, row)).collect();
     write_rows(&mut changes, &ranked, &[Column::Time]);
+    if rows.iter().any(|row| row.points.is_some()) {
+        changes.object(TIME_HEADER).text = Some(strings.resolve(SCORE_KEY).to_string());
+    }
     // The online countdown and line rest hidden (their `INIT` chains to
     // `HIDE`); only an online race shows them.
     if let Some(label) = strings.get(RACE_STATS_KEY) {
@@ -145,9 +156,67 @@ pub fn results_changes(rows: &[Row], strings: &Strings) -> Changes {
     changes
 }
 
+/// The results' time column turning between the finish times and the times
+/// behind the first (`0x4E9B5F..0x4E9BE2`): offline, but in a drift and the
+/// tuning's test runs. A page opened starts at the finish times
+/// (`0x4F3BE0`), 4.5 s, then 1.75 s of the times behind, round again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimeColumn {
+    /// `+0x68`.
+    behind: bool,
+    /// `+0x70`, seconds.
+    elapsed: f32,
+}
+
+impl TimeColumn {
+    /// `0x78DFF0` and `0x78DFEC`.
+    pub const FINISH_SECONDS: f32 = 4.5;
+    pub const BEHIND_SECONDS: f32 = 1.75;
+
+    /// One frame of the page: past its hold the column turns, else the
+    /// frame's `seconds` (`0x865154`) join.
+    pub fn step(&mut self, seconds: f32) {
+        let hold = if self.behind {
+            Self::BEHIND_SECONDS
+        } else {
+            Self::FINISH_SECONDS
+        };
+        if self.elapsed > hold {
+            self.behind = !self.behind;
+            self.elapsed = 0.0;
+        } else {
+            self.elapsed += seconds;
+        }
+    }
+
+    /// Whether the times behind show.
+    pub fn behind(&self) -> bool {
+        self.behind
+    }
+}
+
+/// The times behind over [`results_changes`] (`0x4BF0A0`, `0x4A4110`): the
+/// header "Time Behind", the first row the nil time and each other its
+/// finish less the first's, signed (`0x577240` with flag 2).
+pub fn behind_changes(changes: &mut Changes, rows: &[Row], strings: &Strings) {
+    let Some(first) = rows.first() else {
+        return;
+    };
+    if let Some(label) = strings.get(TIME_BEHIND_KEY) {
+        changes.object(TIME_HEADER).text = Some(label.to_string());
+    }
+    for (i, row) in rows.iter().take(ROWS).enumerate() {
+        changes.object(&format!("Time_Data_{}", i + 1)).text = Some(if i == 0 {
+            strings.resolve(crate::race_hud::UNSET_TIME_KEY).to_string()
+        } else {
+            crate::race_hud::time_text(row.ticks - first.ticks, 2)
+        });
+    }
+}
+
 /// What a row writes besides its rank, name, car and highlight.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Column {
+pub enum Column {
     /// The finish time, or a drift's points in its place.
     Time,
     /// `PLAYER_POINT_DATA_n`, `"%$d"` (`0x78F744`).
@@ -158,7 +227,7 @@ enum Column {
 /// its rank, name and car, `columns` and its highlight, and the rows past
 /// them hidden (`0x4A4770`). `points` gives the Points column's numbers by
 /// row.
-fn write_rows_with(
+pub fn write_rows_with(
     changes: &mut Changes,
     rows: &[(u32, &Row)],
     columns: &[Column],
@@ -465,11 +534,8 @@ pub struct Gate {
 }
 
 impl Default for Gate {
-    /// What the port feeds it: every race it runs is a career session's (the
-    /// crib's test track is entered from it), with no tournament round to
-    /// follow (it runs a race at a time), no World Map to go on to from a
-    /// race's region (the map is the free roam's pause screen) and no replay
-    /// recorder.
+    /// A career's race engaged in the world, with no tournament round to
+    /// follow and nothing recorded.
     fn default() -> Gate {
         Gate {
             session: CAREER_SESSION,
@@ -652,12 +718,14 @@ pub fn slide_target(package: &Package, at: usize) -> f32 {
 }
 
 /// A question the menu asks before a row acts (`0x4BEC20`, `0x4BECC0`,
-/// `0x4BED40` through `0x558790`): OK sends the row's message, Cancel and
+/// `0x4BED40`, `0x4BEDC0` through `0x558790`): OK sends the row's message, Cancel and
 /// Back return to the menu (`0x54C050`, `0x4F39A0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
     /// Return to Explore with a tournament's round left (`0x503080`).
     Tournament,
+    /// Return to World Map, a race engaged from the crib's.
+    WorldMap,
     Restart,
     Quit,
 }
@@ -667,6 +735,7 @@ impl Ask {
     pub fn text(self) -> u32 {
         match self {
             Ask::Tournament => 0x6C32_8734,
+            Ask::WorldMap => 0x33C4_2E03,
             Ask::Restart => 0xAA50_AA02,
             Ask::Quit => 0xE15B_558A,
         }
@@ -676,6 +745,7 @@ impl Ask {
     pub fn choice(self) -> Choice {
         match self {
             Ask::Tournament => Choice::ReturnToExplore,
+            Ask::WorldMap => Choice::WorldMap,
             Ask::Restart => Choice::Restart,
             Ask::Quit => Choice::Quit,
         }
@@ -703,8 +773,12 @@ pub enum Page {
     SponsorIntro,
     /// The sponsor contract (`UI_Sponsorship_new.fng`), its selected row.
     Sponsor(usize),
-    /// The contract's question (`0x4C14C0`) over that row.
-    Confirm(usize),
+    /// The contract's question (`0x4C14C0`) over that row, Yes or No
+    /// focused (it opens on No, as [`Page::Ask`] on Cancel).
+    Confirm {
+        at: usize,
+        yes: bool,
+    },
     /// A menu row's question over the menu on row `at`, OK or Cancel
     /// focused (it opens on Cancel, `0x52CE40` on Button2).
     Ask {
@@ -726,7 +800,9 @@ impl Page {
             Page::Stats(at) => format!("Stats {at}"),
             Page::SponsorIntro => "Sponsor intro".to_string(),
             Page::Sponsor(at) => format!("Sponsor {at}"),
-            Page::Confirm(at) => format!("Sponsor confirm {at}"),
+            Page::Confirm { at, yes } => {
+                format!("Sponsor confirm {at} {}", if yes { "Yes" } else { "No" })
+            }
             Page::Ask { ask, ok, .. } => {
                 format!("Ask {ask:?} {}", if ok { "OK" } else { "Cancel" })
             }
@@ -872,6 +948,7 @@ impl Pages {
         }
         match choice {
             Choice::ReturnToExplore if self.tournament_left => Some(Ask::Tournament),
+            Choice::WorldMap => Some(Ask::WorldMap),
             Choice::Restart => Some(Ask::Restart),
             Choice::Quit => Some(Ask::Quit),
             _ => None,
@@ -922,7 +999,7 @@ impl Pages {
             Page::Ask { .. } => DIALOG,
             Page::Stats(_) => crate::race_stats::PACKAGE,
             Page::SponsorIntro => crate::sponsor_pages::INTRO,
-            Page::Sponsor(_) | Page::Confirm(_) => crate::sponsor_pages::CONTRACT,
+            Page::Sponsor(_) | Page::Confirm { .. } => crate::sponsor_pages::CONTRACT,
         }
     }
 
@@ -968,7 +1045,7 @@ impl Pages {
             Page::Sponsor(at) => {
                 screen::icon_scroller(press, true, at == 0, at + 1 >= before.sponsors, false)
             }
-            Page::Ask { .. } | Page::Confirm(_) => screen::dialog(press, 2, true),
+            Page::Ask { .. } | Page::Confirm { .. } => screen::dialog(press, 2, true),
             Page::Stats(_) => screen::race_stats(press, self.page != before.page),
             _ => None,
         }
@@ -1018,15 +1095,24 @@ impl Pages {
             (Page::Sponsor(_), Press::Down) => {
                 self.terms_first = (self.terms_first + 1).min(self.terms_most)
             }
-            (Page::Sponsor(at), Press::Accept) => self.page = Page::Confirm(at),
+            (Page::Sponsor(at), Press::Accept) => self.page = Page::Confirm { at, yes: false },
             (Page::Sponsor(_), Press::Back) => self.page = Page::SponsorIntro,
-            // Yes signs and the queue moves on (`0x4C1340`); No or Back
-            // leaves the contract as it was.
-            (Page::Confirm(at), Press::Accept) => {
+            // The question's two buttons (`0x54C050`), left and right with
+            // no wrap: Yes signs and the queue moves on (`0x4C1340`); No or
+            // Back leaves the contract as it was.
+            (Page::Confirm { at, .. }, Press::Left) => {
+                self.page = Page::Confirm { at, yes: true };
+            }
+            (Page::Confirm { at, .. }, Press::Right) => {
+                self.page = Page::Confirm { at, yes: false };
+            }
+            (Page::Confirm { at, yes: true }, Press::Accept) => {
                 self.signed = Some(at);
                 self.page = Page::Menu(0);
             }
-            (Page::Confirm(at), Press::Back) => self.page = Page::Sponsor(at),
+            (Page::Confirm { at, .. }, Press::Accept | Press::Back) => {
+                self.page = Page::Sponsor(at);
+            }
             (Page::Reward, Press::Back) => self.page = self.results_page(),
             (Page::Menu(_), Press::Back) => {
                 self.page = if self.reward {
@@ -1138,6 +1224,39 @@ mod tests {
         );
     }
 
+    /// A race engaged from the crib's World Map (`0x85BA67`) has Return to
+    /// World Map under Return to Explore, which asks first and posts the
+    /// race (`0x4BEDC0`, `0x4A3DC0`).
+    #[test]
+    fn a_race_from_the_cribs_map_goes_back_to_it() {
+        let mut pages = Pages::new(false).with_menu(rows(&Gate {
+            world_map: true,
+            ..Gate::default()
+        }));
+        assert_eq!(
+            pages.menu.as_slice(),
+            [
+                Choice::ReturnToExplore,
+                Choice::WorldMap,
+                Choice::Restart,
+                Choice::Stats,
+                Choice::Quit
+            ]
+        );
+        pages.page = Page::Menu(1);
+        assert_eq!(pages.press(Press::Accept), None);
+        assert_eq!(
+            pages.page,
+            Page::Ask {
+                at: 1,
+                ask: Ask::WorldMap,
+                ok: false
+            }
+        );
+        pages.press(Press::Left);
+        assert_eq!(pages.press(Press::Accept), Some(Choice::WorldMap));
+    }
+
     /// Restart and Quit ask first, on Cancel; Cancel or Back is the menu
     /// again, Left then Accept the row; Return to Explore asks only with a
     /// tournament's round left; without the dialog nothing asks.
@@ -1209,7 +1328,7 @@ mod tests {
             return;
         };
         let strings = Strings::parse(&english);
-        for ask in [Ask::Tournament, Ask::Restart, Ask::Quit] {
+        for ask in [Ask::Tournament, Ask::WorldMap, Ask::Restart, Ask::Quit] {
             for ok in [false, true] {
                 let changes = dialog_changes(ask, ok, 0.0, &strings);
                 let at = |hash: u32| changes.by_hash.get(&hash).unwrap();
@@ -1345,11 +1464,19 @@ mod tests {
         pages.press(Press::Right);
         assert_eq!((pages.page, pages.terms_first), (Page::Sponsor(1), 0));
         pages.press(Press::Accept);
-        assert_eq!(pages.page, Page::Confirm(1));
+        assert_eq!(pages.page, Page::Confirm { at: 1, yes: false });
         assert_eq!(pages.package(), crate::sponsor_pages::CONTRACT);
         pages.press(Press::Back);
         assert_eq!((pages.page, pages.signed), (Page::Sponsor(1), None));
+        // It opens on No, which signs nothing; LEFT to Yes, which does.
         pages.press(Press::Accept);
+        pages.press(Press::Accept);
+        assert_eq!((pages.page, pages.signed), (Page::Sponsor(1), None));
+        pages.press(Press::Accept);
+        pages.press(Press::Left);
+        pages.press(Press::Right);
+        pages.press(Press::Left);
+        assert_eq!(pages.page, Page::Confirm { at: 1, yes: true });
         pages.press(Press::Accept);
         assert_eq!((pages.page, pages.signed), (Page::Menu(0), Some(1)));
         pages.press(Press::Back);
@@ -1371,6 +1498,7 @@ mod tests {
             Ask::Tournament => {
                 "Are you sure you want to return to explore mode?^Your tournament progress will be lost."
             }
+            Ask::WorldMap => "Back to the World Map?",
             Ask::Restart => "Restart race?^All unsaved race progress will be lost.",
             Ask::Quit => "Quit to Main Menu?^All unsaved race progress will be lost.",
         }
@@ -1533,6 +1661,62 @@ mod tests {
         assert_eq!(
             reward.objects[only(&reward, "PLAYER_NAME")].text.trim_end(),
             "Little Timmy"
+        );
+    }
+
+    #[test]
+    fn the_times_behind_are_the_first_s() {
+        let strings = Strings::from_pairs(&[
+            (TIME_BEHIND_KEY, "Time Behind"),
+            (crate::race_hud::UNSET_TIME_KEY, "--:--.--"),
+        ]);
+        let row = |rank, ticks, points| Row {
+            rank,
+            ticks,
+            points,
+            ..Row::default()
+        };
+        let rows = [
+            row(1, 4_000 * 33, None),
+            row(2, 4_000 * 33 + 640, None),
+            row(3, 4_000 * 95, None),
+            // A Lap KO's knocked out: no time, so less than the first's.
+            row(4, 0, None),
+        ];
+        let mut changes = results_changes(&rows, &strings);
+        let text = |changes: &Changes, name: &str| {
+            changes
+                .by_hash
+                .get(&feng_hash(name))
+                .and_then(|object| object.text.clone())
+        };
+        assert_eq!(text(&changes, "HEADER_TEXT_3"), None);
+        assert_eq!(
+            text(&changes, "Time_Data_1"),
+            Some(crate::race_hud::time_text(4_000 * 33, 0))
+        );
+        behind_changes(&mut changes, &rows, &strings);
+        assert_eq!(
+            text(&changes, "HEADER_TEXT_3").as_deref(),
+            Some("Time Behind")
+        );
+        assert_eq!(text(&changes, "Time_Data_1").as_deref(), Some("--:--.--"));
+        let behind = |n: &str| text(&changes, n).unwrap();
+        assert_eq!(behind("Time_Data_2"), crate::race_hud::time_text(640, 2));
+        assert!(
+            behind("Time_Data_2").starts_with('+'),
+            "{:?}",
+            behind("Time_Data_2")
+        );
+        assert!(
+            behind("Time_Data_3").contains("1:02"),
+            "{:?}",
+            behind("Time_Data_3")
+        );
+        assert!(
+            behind("Time_Data_4").starts_with('-'),
+            "{:?}",
+            behind("Time_Data_4")
         );
     }
 

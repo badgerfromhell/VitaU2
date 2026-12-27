@@ -31,6 +31,9 @@ mod car_suspension;
 mod car_vinyls;
 #[path = "../crc32.rs"]
 mod crc32;
+#[allow(dead_code)]
+#[path = "../language.rs"]
+mod language;
 #[path = "../shop_prices.rs"]
 mod shop_prices;
 
@@ -212,8 +215,12 @@ fn main() {
         mean_of(&white, &blue_covered)
     );
     // The rim's own faces and their materials, by run.
-    let bundle = read(root, &format!("CARS/WHEELS/GEOMETRY_{}.BIN", rim.brand));
-    if let Some(alone) = car_rims::best_lod(&bundle, &rim.model) {
+    let wheels = std::path::Path::new(root).join("CARS/WHEELS");
+    let bundle = car_rims::Bundle::open(&wheels, rim.brand).expect("the brand's bundle");
+    if let Some(alone) = bundle
+        .best_lod(&rim.model)
+        .and_then(|hash| bundle.solid(hash).ok())
+    {
         if let Ok(parts) = gizmo_nfs::parse_geometry(&alone) {
             for part in &parts {
                 println!("  solid {}:", part.name);

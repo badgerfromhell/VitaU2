@@ -10,6 +10,9 @@
 #[path = "../car_materials.rs"]
 mod car_materials;
 #[allow(dead_code)]
+#[path = "../cash_hud.rs"]
+mod cash_hud;
+#[allow(dead_code)]
 #[path = "../crc32.rs"]
 mod crc32;
 #[path = "../fe_touch.rs"]
@@ -21,6 +24,9 @@ mod feng;
 #[allow(dead_code)]
 #[path = "../g_meter.rs"]
 mod g_meter;
+#[allow(dead_code)]
+#[path = "../help_bar.rs"]
+mod help_bar;
 #[allow(dead_code)]
 #[path = "../language.rs"]
 mod language;

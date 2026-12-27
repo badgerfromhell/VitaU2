@@ -47,6 +47,13 @@
 //!   `0x55BDF0`'s compare, which then finds a change: the question at
 //!   Customize's way back follows, as the original's.
 //!
+//! **The pause menu's garage** (ours: free roam's garage row, with no door
+//! and so no leave to compare at): each purchase or install asks for a save
+//! point itself, run once that garage is left ([`garage_left`]) or before a
+//! start made out of it. **START in a shop** (ours: the original's shops
+//! read no `PAD_START`, `0xB5AF2461`) leaves it unasked, compared as its
+//! question's Yes ([`leave_of`]).
+//!
 //! What a save point does is `MC_Main`'s (`0x4A3100`'s `0x40` kind,
 //! `0x4E8D30`): Autosave (`0x844AD9`) saves, Prompt asks
 //! (`SAVELOAD_CONFIRM_SAVE_THE_PROFILE`, state 5); Off keeps no state, so
@@ -117,6 +124,37 @@ pub enum Leave {
     /// Customize's car screen back to the main menu (`0x4B22C0`): the
     /// latch alone, no compare.
     CustomizeCars,
+}
+
+/// How the shop whose first page was `page` is left: the crib, and its
+/// garage, by the crib's compare, every other by its door's.
+pub fn leave_of(page: Option<Page>) -> Leave {
+    match page {
+        Some(Page::Crib | Page::Garage) => Leave::Crib,
+        _ => Leave::Door,
+    }
+}
+
+/// Whether the pause menu's garage is left (ours): the menu closed, or on a
+/// page that is neither the garage nor one of its shops'. A save point a
+/// purchase there asked for waits for it, as a shop's waits for its leave,
+/// and does not wait for the menu to close: Quit to Main Menu is on the page
+/// above. The tuning's pages are no shop's.
+pub fn garage_left(menu_open: bool, page: Page) -> bool {
+    if !menu_open {
+        return true;
+    }
+    let mut page = page;
+    // At most every page: Unique Choice and Unique Skip are each other's
+    // parent.
+    for _ in 0..Page::ALL.len() {
+        match page {
+            Page::Garage => return false,
+            Page::Root | Page::TuneModes => return true,
+            _ => page = page.parent(),
+        }
+    }
+    true
 }
 
 /// What follows a leave.
@@ -242,6 +280,66 @@ mod tests {
         assert!(snapshot.keep(true, || "crib".to_string()));
         snapshot.let_go();
         assert!(!snapshot.kept());
+    }
+
+    /// A purchase in the pause menu's garage is saved as that garage is
+    /// left: on the pause's first page, where Quit is, not only once the
+    /// menu closes; never over a shop's own pages.
+    #[test]
+    fn the_pause_menus_garage_saves_as_it_is_left() {
+        for page in [
+            Page::Garage,
+            Page::CarSelect,
+            Page::BodyShop,
+            Page::BodyParts,
+            Page::RimBrands,
+            Page::Rims,
+            Page::Performance,
+            Page::PerfPackage,
+            Page::PerfParts,
+            Page::GraphicsShop,
+            Page::Paint,
+            Page::Vinyls,
+            Page::VinylColours,
+            Page::Decals,
+            Page::Specialties,
+            Page::Neon,
+            Page::TrunkSlots,
+        ] {
+            assert!(!garage_left(true, page), "{page:?}");
+            assert!(garage_left(false, page), "{page:?}, the menu closed");
+        }
+        for page in [
+            Page::Root,
+            Page::Options,
+            Page::Races,
+            Page::WorldMap,
+            Page::TuneModes,
+            Page::TuneMain,
+            Page::TuneSliders,
+        ] {
+            assert!(garage_left(true, page), "{page:?}");
+        }
+        // Two pages that are each other's parent answer too.
+        assert!(garage_left(true, Page::UniqueChoice));
+        assert!(garage_left(true, Page::RaceMenu));
+    }
+
+    /// START leaves a shop as its question's Yes does: the crib's compare
+    /// for the crib and its garage, the door's for the rest.
+    #[test]
+    fn a_shop_is_left_by_the_page_it_opened_on() {
+        assert_eq!(leave_of(Some(Page::Crib)), Leave::Crib);
+        assert_eq!(leave_of(Some(Page::Garage)), Leave::Crib);
+        for screen in [
+            Page::Performance,
+            Page::BodyShop,
+            Page::GraphicsShop,
+            Page::Specialties,
+        ] {
+            assert_eq!(leave_of(Some(screen)), Leave::Door);
+        }
+        assert_eq!(leave_of(None), Leave::Door);
     }
 
     /// `0x55E520` on Yes (`0x34DC1BEC`): the compare, changed the save

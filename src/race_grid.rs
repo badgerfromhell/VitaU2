@@ -78,6 +78,17 @@ pub fn roles(order: Option<Order>, cars: usize, state: u32, previous: u8) -> Vec
     roles
 }
 
+/// An online race's roles (`0x601EB0`): each player's its number in the game
+/// plus one, whatever the race's mode; `you` the player's own, `others` the
+/// opponents' in turn. The number is the network slot, so every console puts
+/// each car on the same slot (a slot left empty stays so).
+pub fn online_roles(you: u8, others: &[u8]) -> Vec<u8> {
+    std::iter::once(you)
+        .chain(others.iter().copied())
+        .map(|number| number.saturating_add(1))
+        .collect()
+}
+
 /// The track slot of car `car` (0 the player): its role less one; a car
 /// with no role (free roam's racers) its own index.
 pub fn slot(roles: &[u8], car: usize) -> usize {
@@ -108,6 +119,20 @@ pub fn tournament_rank(
 mod tests {
     use super::*;
     use crate::career_tournament::Tournament;
+
+    /// Every console of an online race has each player on the same slot.
+    #[test]
+    fn an_online_grid_is_the_same_on_every_console() {
+        let players = [0u8, 1, 3];
+        for you in players {
+            let others: Vec<u8> = players.into_iter().filter(|&p| p != you).collect();
+            let roles = online_roles(you, &others);
+            assert_eq!(slot(&roles, 0), usize::from(you));
+            for (index, &other) in others.iter().enumerate() {
+                assert_eq!(slot(&roles, index + 1), usize::from(other));
+            }
+        }
+    }
 
     #[test]
     fn the_race_types_ask_for_the_originals_orders() {

@@ -203,7 +203,9 @@ impl Mover {
     pub fn camera(&self, lift: f32) -> ([f32; 3], [f32; 3], f32) {
         let current = self.current(lift);
         let mut eye = current.eye;
-        eye[1] = (eye[1] + self.zoom).clamp(EYE_Y_RANGE[0], EYE_Y_RANGE[1]);
+        // Every view of the original's stands behind the range's near end; the
+        // windshield's decal view (ours, `decal_view`) stands past it.
+        eye[1] = (eye[1] + self.zoom).clamp(EYE_Y_RANGE[0], EYE_Y_RANGE[1].max(eye[1]));
         (eye, current.look, current.fov)
     }
 }

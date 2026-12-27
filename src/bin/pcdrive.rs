@@ -1,4 +1,6 @@
 #![allow(dead_code, unused_parens)]
+// The allocation error hook, as `main.rs` sets it (`worker_guard`'s test).
+#![feature(alloc_error_hook)]
 
 // Vita-runtime module. Included here only so its regression tests run on the
 // host: main.rs builds for armv7-sony-vita and cannot be tested directly.
@@ -130,6 +132,9 @@ mod controls_menu;
 #[path = "../credits.rs"]
 #[allow(dead_code)]
 mod credits;
+#[path = "../decal_view.rs"]
+#[allow(dead_code)]
+mod decal_view;
 #[path = "../dev_list.rs"]
 #[allow(dead_code)]
 mod dev_list;
@@ -160,6 +165,9 @@ mod free_run;
 #[path = "../front_end.rs"]
 #[allow(dead_code)]
 mod front_end;
+#[path = "../front_end_icons.rs"]
+#[allow(dead_code)]
+mod front_end_icons;
 #[path = "../front_end_menu.rs"]
 #[allow(dead_code)]
 mod front_end_menu;
@@ -244,6 +252,9 @@ mod showroom;
 #[cfg(test)]
 #[path = "../spec_json.rs"]
 mod spec_json;
+#[path = "../start_fault.rs"]
+#[allow(dead_code)]
+mod start_fault;
 #[path = "../trax_screen.rs"]
 #[allow(dead_code)]
 mod trax_screen;
@@ -299,18 +310,52 @@ mod fe_sounds;
 #[path = "../generic_dialog.rs"]
 #[allow(dead_code)]
 mod generic_dialog;
+#[path = "../geometry_pieces.rs"]
+mod geometry_pieces;
+#[path = "../heap_room.rs"]
+#[allow(dead_code)]
+mod heap_room;
+#[path = "../hud_lines.rs"]
+#[allow(dead_code)]
+mod hud_lines;
 #[path = "../lamp_trail.rs"]
 #[allow(dead_code)]
 mod lamp_trail;
 #[path = "../lan_bridge.rs"]
 #[allow(dead_code)]
 mod lan_bridge;
+#[cfg(test)]
+#[path = "../lan_contact_tests.rs"]
+mod lan_contact_tests;
+#[path = "../lan_cost.rs"]
+#[allow(dead_code)]
+mod lan_cost;
+#[path = "../lan_hud.rs"]
+#[allow(dead_code)]
+mod lan_hud;
+#[path = "../lan_outrun.rs"]
+mod lan_outrun;
+#[path = "../lan_race.rs"]
+#[allow(dead_code)]
+mod lan_race;
 #[path = "../lan_screens.rs"]
 #[allow(dead_code)]
 mod lan_screens;
+#[path = "../lan_touch.rs"]
+#[allow(dead_code)]
+mod lan_touch;
+#[path = "../light_trails.rs"]
+#[allow(dead_code)]
+mod light_trails;
 #[path = "../magazine_task.rs"]
 #[allow(dead_code)]
 mod magazine_task;
+#[cfg(test)]
+#[path = "../mem_move.rs"]
+mod mem_move;
+#[cfg(test)]
+#[path = "../merge_reference.rs"]
+mod merge_reference;
 #[path = "../microtalk.rs"]
 mod microtalk;
 #[path = "../minimap.rs"]
@@ -318,6 +363,9 @@ mod minimap;
 #[path = "../net_clock.rs"]
 #[allow(dead_code)]
 mod net_clock;
+#[cfg(test)]
+#[path = "../net_fuzz.rs"]
+mod net_fuzz;
 #[path = "../net_link.rs"]
 #[allow(dead_code)]
 mod net_link;
@@ -345,6 +393,12 @@ mod nis_stream;
 #[path = "../panorama_hold.rs"]
 #[allow(dead_code)]
 mod panorama_hold;
+#[cfg(test)]
+#[path = "../rim_light_tests.rs"]
+mod rim_light_tests;
+#[path = "../shop_purge.rs"]
+#[allow(dead_code)]
+mod shop_purge;
 #[path = "../unique_task.rs"]
 #[allow(dead_code)]
 mod unique_task;
@@ -392,8 +446,14 @@ mod options_canon;
 mod original_ground;
 #[path = "../outrun_hud.rs"]
 mod outrun_hud;
+#[cfg(test)]
+#[path = "../outrun_sweep.rs"]
+mod outrun_sweep;
 #[path = "../overturn_reset.rs"]
 mod overturn_reset;
+#[path = "../owed.rs"]
+#[allow(dead_code)]
+mod owed;
 #[path = "../pass_cost.rs"]
 #[allow(dead_code)]
 mod pass_cost;
@@ -420,8 +480,16 @@ mod player_sweep;
 #[path = "../player_tracker.rs"]
 mod player_tracker;
 #[cfg(test)]
+#[path = "../race_sweep.rs"]
+mod race_sweep;
+#[cfg(test)]
 #[path = "../racer_sweep.rs"]
 mod racer_sweep;
+// The sweeps' cook in memory (`SWEEP_COOK=memory`).
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../cook_driver.rs"]
+mod cook_driver;
 #[path = "../region_geometry.rs"]
 mod region_geometry;
 #[path = "../region_scenes.rs"]
@@ -433,9 +501,15 @@ mod test_list;
 #[cfg(test)]
 #[path = "../traffic_sweep.rs"]
 mod traffic_sweep;
+#[cfg(test)]
+#[path = "../upright_sweep.rs"]
+mod upright_sweep;
 #[path = "../world_map.rs"]
 #[allow(dead_code)]
 mod world_map;
+#[cfg(test)]
+#[path = "../world_sweep.rs"]
+mod world_sweep;
 
 #[path = "../ai_belt.rs"]
 #[allow(dead_code)]
@@ -759,12 +833,21 @@ mod record_cull;
 mod record_residency;
 #[path = "../region_cook.rs"]
 mod region_cook;
+#[path = "../render_cell.rs"]
+#[allow(dead_code)]
+mod render_cell;
 #[path = "../replay.rs"]
 #[allow(dead_code)]
 mod replay;
+#[path = "../replay_director.rs"]
+#[allow(dead_code)]
+mod replay_director;
 #[path = "../replay_pause.rs"]
 #[allow(dead_code)]
 mod replay_pause;
+#[path = "../replay_shots.rs"]
+#[allow(dead_code)]
+mod replay_shots;
 #[path = "../replay_snapshots.rs"]
 #[allow(dead_code)]
 mod replay_snapshots;
@@ -787,6 +870,9 @@ mod route_speeds;
 #[allow(dead_code)]
 #[path = "../scenery_groups.rs"]
 mod scenery_groups;
+#[path = "../scenery_woosh.rs"]
+#[allow(dead_code)]
+mod scenery_woosh;
 #[allow(dead_code)]
 #[allow(dead_code)]
 #[path = "../screen_contrast.rs"]
@@ -885,6 +971,9 @@ mod traffic_horn;
 mod traffic_junction;
 #[path = "../traffic_lanes.rs"]
 mod traffic_lanes;
+#[path = "../traffic_look.rs"]
+#[allow(dead_code)]
+mod traffic_look;
 #[path = "../traffic_models.rs"]
 mod traffic_models;
 #[path = "../traffic_race.rs"]
@@ -895,8 +984,14 @@ mod traffic_struck;
 #[path = "../tuning_menu.rs"]
 #[allow(dead_code)]
 mod tuning_menu;
+#[path = "../tuning_screens.rs"]
+#[allow(dead_code)]
+mod tuning_screens;
 #[path = "../vita_residency.rs"]
 mod vita_residency;
+#[path = "../worker_guard.rs"]
+#[allow(dead_code)]
+mod worker_guard;
 #[path = "../world_anim.rs"]
 mod world_anim;
 #[path = "../world_effects.rs"]
@@ -935,6 +1030,9 @@ mod dyno_run;
 #[allow(dead_code)]
 #[path = "../dyno_scene.rs"]
 mod dyno_scene;
+#[allow(dead_code)]
+#[path = "../dyno_screens.rs"]
+mod dyno_screens;
 #[allow(dead_code)]
 #[path = "../dyno_setup.rs"]
 mod dyno_setup;
@@ -1017,12 +1115,17 @@ mod world_texture_decode;
 mod world_topology;
 #[path = "../world_tpk.rs"]
 mod world_tpk;
+#[path = "../zone_map.rs"]
+mod zone_map;
 // The rain (N7): the weather and the regional resources it reads.
 #[path = "../ealayer3.rs"]
 mod ealayer3;
 #[allow(dead_code)]
 #[path = "../effect_expr.rs"]
 mod effect_expr;
+#[allow(dead_code)]
+#[path = "../horizon_fog.rs"]
+mod horizon_fog;
 #[path = "../mp3.rs"]
 mod mp3;
 #[path = "../mp3_tables.rs"]
@@ -1031,6 +1134,8 @@ mod mp3_tables;
 mod music_decode;
 #[path = "../music_map.rs"]
 mod music_map;
+#[path = "../music_pages.rs"]
+mod music_pages;
 #[path = "../music_playlist.rs"]
 mod music_playlist;
 #[path = "../music_runtime.rs"]
@@ -1041,6 +1146,9 @@ mod music_tap;
 #[path = "../native_math.rs"]
 mod native_math;
 #[allow(dead_code)]
+#[path = "../racer_colour.rs"]
+#[allow(dead_code)]
+mod racer_colour;
 #[path = "../racer_dress.rs"]
 mod racer_dress;
 #[allow(dead_code)]
@@ -1048,6 +1156,9 @@ mod racer_dress;
 mod racer_look;
 #[path = "../racer_look_back.rs"]
 mod racer_look_back;
+#[path = "../racer_props.rs"]
+#[allow(dead_code)]
+mod racer_props;
 #[allow(dead_code)]
 #[path = "../rain.rs"]
 mod rain;
@@ -2879,6 +2990,459 @@ mod tests {
             assert_eq!((allocs, frees), (0, 0), "a warmed pass");
             assert!(out.iter().all(|colours| !colours.changed.is_empty()));
         }
+    }
+
+    /// Run 0401's fault at a race's ending: its soundtrack, a file and a
+    /// lane a channel, asked for 8.4 MB in three pieces. Every ending's now
+    /// has one lane and a step of its file at once, and a heap without them
+    /// refuses the stream.
+    #[test]
+    fn an_endings_soundtrack_asks_for_one_lane() {
+        let archive = "../nfsu2/SDATA/sdat.viv";
+        let Ok(effects) = nis_audio::Effects::open(archive, nis_audio::History::new(1)) else {
+            return;
+        };
+        let mut longest = 0;
+        for candidate in effects.scene_streams() {
+            let mut lane = 0;
+            let peak = alloc_count::peak_within(usize::MAX, || {
+                let (_, stream) = nis_audio::read_stream(archive, candidate).expect("a stream");
+                lane = stream.samples.capacity() * 2;
+            });
+            // The lane, the file's step, a block and what is asked for to
+            // see that the heap has more.
+            let beside = lane.min(2 * 1024 * 1024) + 128 * 1024 + 16 * 1024;
+            assert!(peak <= lane + beside, "{candidate:?}: {peak} over {lane}");
+            longest = longest.max(lane);
+            // Refused at the file, at the lane, and beside it: an answer
+            // each time.
+            for limit in [60 * 1024, 200 * 1024, lane, lane + 150 * 1024] {
+                let mut error = String::new();
+                alloc_count::peak_within(limit, || {
+                    error = nis_audio::read_stream(archive, candidate)
+                        .err()
+                        .expect("refused");
+                });
+                assert!(error.contains("no room in memory for"), "{limit}: {error}");
+            }
+        }
+        assert!((3_200_000..3_600_000).contains(&longest), "{longest}");
+    }
+
+    /// What a shop asks of the heap at its door (item 193): its set parsed
+    /// with each texture let go as it goes up, then its faces laid out for
+    /// the GPU, the set's files held already. `heap_room::SHOP_SET` covers
+    /// every set, and the textures are the ones kept whole.
+    #[test]
+    fn a_shops_set_takes_the_room_it_asks_for() {
+        let root = "../nfsu2";
+        let Ok(globalb) = std::fs::read(format!("{root}/GLOBAL/GLOBALB.BUN")) else {
+            return;
+        };
+        let global = region_cook::slice_tpk_containers(&globalb);
+        assert_eq!(
+            region_cook::tpk_containers(&globalb).collect::<Vec<_>>(),
+            global.iter().map(Vec::as_slice).collect::<Vec<_>>()
+        );
+        let mut worst = (0, String::new());
+        let mut sets = 0;
+        for entry in std::fs::read_dir(format!("{root}/FRONTEND/PLATFORMS")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let bytes = std::fs::read(&path).unwrap();
+            let lender = shop_set::borrows(&name)
+                .map(|lender| std::fs::read(format!("{root}/FRONTEND/PLATFORMS/{lender}.BIN")))
+                .and_then(Result::ok);
+            let Ok(whole) =
+                shop_set::ShopSet::parse(&name, &bytes, lender.as_deref(), &global, None)
+            else {
+                println!("{name}: no set");
+                continue;
+            };
+            let file = shop_set::SetFile::read(&path, true).unwrap();
+            let lent = shop_set::borrows(&name).map(|lender| {
+                let path = format!("{root}/FRONTEND/PLATFORMS/{lender}.BIN");
+                shop_set::SetFile::read(path, false).unwrap()
+            });
+            for side in [64, 128] {
+                assert_eq!(file.cube(side), car_light::cube_from_pack(&bytes, side));
+            }
+            let mut hashes = Vec::with_capacity(256);
+            let peak = alloc_count::peak_within(usize::MAX, || {
+                let mut set = shop_set::ShopSet::parse_with(
+                    &name,
+                    &file,
+                    lent.as_ref(),
+                    &global,
+                    None,
+                    &mut |texture| {
+                        hashes.push(texture.hash);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                // Read in its parts, the set is the one read whole.
+                assert_eq!(set.triangles.len(), whole.triangles.len(), "{name}");
+                assert_eq!(set.floor_triangles.len(), whole.floor_triangles.len());
+                assert_eq!(set.platform_base.len(), whole.platform_base.len());
+                assert_eq!(set.missing, whole.missing);
+                assert!(set
+                    .triangles
+                    .iter()
+                    .chain(&set.floor_triangles)
+                    .zip(whole.triangles.iter().chain(&whole.floor_triangles))
+                    .all(|(a, b)| a.p == b.p && a.texture == b.texture));
+                drop(region_cook::prepare_retained_world(&set.triangles));
+                set.triangles = Vec::new();
+                drop(region_cook::prepare_retained_world(&set.floor_triangles));
+            });
+            let kept: Vec<u32> = whole.textures.iter().map(|texture| texture.hash).collect();
+            assert_eq!(hashes, kept, "{name}");
+            let before = alloc_count::peak_within(usize::MAX, || {
+                drop(shop_set::ShopSet::parse(
+                    &name,
+                    &bytes,
+                    lender.as_deref(),
+                    &global,
+                    None,
+                ));
+            });
+            println!(
+                "{name}: {} KiB at its most, {} KiB with its textures kept, {} textures, {} faces",
+                peak / 1024,
+                before / 1024,
+                kept.len(),
+                whole.triangles.len() + whole.floor_triangles.len()
+            );
+            if peak > worst.0 {
+                worst = (peak, name.clone());
+            }
+            sets += 1;
+            // A texture that cannot go up ends the set with its reason.
+            let refused = shop_set::ShopSet::parse_with(
+                &name,
+                &file,
+                lent.as_ref(),
+                &global,
+                None,
+                &mut |_| Err("no room on the GPU".to_string()),
+            );
+            assert!(refused.is_err_and(|error| error.contains("no room on the GPU")));
+        }
+        assert!(sets >= 7, "{sets}");
+        assert!(worst.0 <= heap_room::SHOP_SET, "{worst:?}");
+    }
+
+    /// A player's car read, dressed and built, then a spinner tried on after
+    /// another, with what each asks of the heap in blocks of 256 KiB and
+    /// more (item 193: run 0449 died in the eighth spinner's build with 35
+    /// MiB free in 2,406 pieces). A measurement, to be read:
+    /// `cargo test --release --bin pcdrive -- --ignored --nocapture large_pieces`.
+    #[test]
+    #[ignore = "a measurement, printed"]
+    fn a_cars_build_in_large_pieces() {
+        let root = "../nfsu2";
+        let from = 256 * 1024;
+        let globalb = std::fs::read(format!("{root}/GLOBAL/GLOBALB.BUN")).unwrap();
+        let car = std::env::var("CAR").unwrap_or_else(|_| "MIATA".to_string());
+        let mut source = None;
+        println!(
+            "read: {}",
+            alloc_count::large(from, || {
+                source = player_car::CarSource::read(
+                    &format!("{root}/CARS/{car}/GEOMETRY.BIN"),
+                    &format!("{root}/CARS/{car}/TEXTURES.BIN"),
+                    &globalb,
+                    &car,
+                )
+                .ok();
+            })
+        );
+        let mut source = source.unwrap();
+        println!(
+            "openings: {}",
+            alloc_count::large(from, || {
+                source.set_openings(&globalb);
+            })
+        );
+        // Dressed: the last option of each slot that is not a wide body, a
+        // vinyl in two layers and the brakes and engine at level 3.
+        let mut body = car_body::Fitted::default();
+        for slot in car_body::BodySlot::ALL {
+            if slot == car_body::BodySlot::Widebody {
+                continue;
+            }
+            let options = source.catalogue.options(slot).len();
+            if options > 1 {
+                body.choice[slot.index()] = options - 1;
+            }
+        }
+        source.set_looks(3, 3);
+        let mut asset = None;
+        println!(
+            "dressed build: {}",
+            alloc_count::large(from, || asset = source.build(&body).ok())
+        );
+        let first = asset.unwrap();
+        let spinners: Vec<u32> = source
+            .rim_styles(car_rims::SPINNER_BRAND)
+            .iter()
+            .flat_map(|style| style.rims.iter().map(|rim| rim.hash))
+            .collect();
+        let mut worn = first;
+        for (index, &rim) in spinners.iter().enumerate().take(4) {
+            source.set_rim(Some(rim));
+            let mut next = None;
+            println!(
+                "spinner {index}: {}",
+                alloc_count::large(from, || next = source.build(&body).ok())
+            );
+            worn = next.unwrap();
+        }
+        let faces = worn.body_model.len();
+        println!(
+            "{car}: {} textures, {} KiB of texels; body {faces} faces, {} bytes each, {} as the \
+             world's",
+            worn.textures.len(),
+            worn.textures.iter().map(|t| t.rgba.len()).sum::<usize>() / 1024,
+            std::mem::size_of::<player_car::CarTriangle>(),
+            std::mem::size_of::<region_geometry::SourceTri>(),
+        );
+        // What stays once the car is worn: what the GPU has let go, then the
+        // previews' files, then the source.
+        let mut held = Some((worn, source));
+        println!(
+            "worn, on the GPU: {}",
+            alloc_count::large(from, || held.as_mut().unwrap().0.let_go_uploaded())
+        );
+        println!(
+            "the shop left: {}",
+            alloc_count::large(from, || {
+                held.as_mut().unwrap().1.release_caches();
+            })
+        );
+        println!(
+            "with its source: {}",
+            alloc_count::large(from, || drop(held.take()))
+        );
+    }
+
+    /// A free roam racer's car, read, built with its three levels and let go
+    /// of what it was read from: every car's peak, in its stock body and in
+    /// the last option of every slot with a spinner, against what the racers' worker asks
+    /// the heap for (`heap_room::RACER`), and the worst's large blocks.
+    #[test]
+    #[ignore = "a measurement, printed"]
+    fn a_racers_build_in_large_pieces() {
+        let root = "../nfsu2";
+        let globalb = std::fs::read(format!("{root}/GLOBAL/GLOBALB.BUN")).unwrap();
+        let mut worst = (0, String::new());
+        let mut cars = 0;
+        for entry in std::fs::read_dir(format!("{root}/CARS")).unwrap() {
+            let car = entry.unwrap().file_name().to_string_lossy().into_owned();
+            let read = || {
+                player_car::CarSource::read(
+                    &format!("{root}/CARS/{car}/GEOMETRY.BIN"),
+                    &format!("{root}/CARS/{car}/TEXTURES.BIN"),
+                    &globalb,
+                    &car,
+                )
+            };
+            // Read once before, for the block every car is read through.
+            let Ok(source) = read() else {
+                continue;
+            };
+            cars += 1;
+            let mut dressed = car_body::Fitted::default();
+            for slot in car_body::BodySlot::ALL {
+                let options = source.catalogue.options(slot).len();
+                if options > 1 && slot != car_body::BodySlot::Widebody {
+                    dressed.choice[slot.index()] = options - 1;
+                }
+            }
+            let spinner = source
+                .rim_styles(car_rims::SPINNER_BRAND)
+                .last()
+                .and_then(|style| style.rims.last())
+                .map(|rim| rim.hash);
+            // Two of the car's vinyls, as the career's opponents wear.
+            let vinyls: Vec<_> = source
+                .vinyls()
+                .0
+                .vinyls
+                .iter()
+                .step_by(7)
+                .take(2)
+                .map(|vinyl| (vinyl.hash, [None; 3]))
+                .collect();
+            drop(source);
+            let looks = [
+                ("stock", car_body::Fitted::default(), None),
+                ("dressed", dressed, spinner),
+            ];
+            for (look, body, rim) in looks {
+                let mut made = None;
+                let load = alloc_count::large(256 * 1024, || {
+                    let mut source = read().unwrap();
+                    source.set_levels(&globalb);
+                    source.set_rim(rim);
+                    if rim.is_some() {
+                        source.set_vinyls(&vinyls);
+                    }
+                    let asset = source.build(&body).unwrap();
+                    source.release_caches();
+                    made = Some((source, asset));
+                });
+                drop(made);
+                println!("{car} {look}: {} KiB at most", load.peak / 1024);
+                if load.peak > worst.0 {
+                    worst = (load.peak, format!("{car} {look}: {load}"));
+                }
+            }
+        }
+        println!("{cars} cars, the worst {}", worst.1);
+    }
+
+    /// Each shop's set, read and parsed as the door has it, a texture at a
+    /// time and let go once it is on the GPU, in the same terms.
+    #[test]
+    #[ignore = "a measurement, printed"]
+    fn a_shops_set_in_large_pieces() {
+        let from = 256 * 1024;
+        let root = "../nfsu2";
+        let globalb =
+            std::sync::Arc::new(std::fs::read(format!("{root}/GLOBAL/GLOBALB.BUN")).unwrap());
+        let (packs, _) = region_cook::global_texture_packs(
+            root,
+            &[(
+                region_cook::GLOBAL_TEXTURE_PACK_NAMES[0],
+                Some(region_cook::Held::Kept(&globalb)),
+            )],
+        );
+        let read = |name: &str, solids: bool| {
+            let path = format!("{root}/FRONTEND/PLATFORMS/{name}.BIN");
+            shop_set::SetFile::read(path, solids).unwrap()
+        };
+        for name in [
+            "AudioShop01",
+            "CarLot01",
+            "Crib01",
+            "PaintShop01",
+            "PartsShop01",
+            "PerfShop01",
+            "Showroom",
+        ] {
+            let mut kept = None;
+            println!(
+                "{name}: {}",
+                alloc_count::large(from, || {
+                    let file = read(name, true);
+                    let borrowed = shop_set::borrows(name).map(|lender| read(lender, false));
+                    let set = shop_set::ShopSet::parse_with(
+                        name,
+                        &file,
+                        borrowed.as_ref(),
+                        &packs,
+                        None,
+                        &mut |_| Ok(()),
+                    )
+                    .unwrap();
+                    kept = Some(set);
+                })
+            );
+            let set = kept.unwrap();
+            println!(
+                "{name}: {} faces, {} floor, {} base",
+                set.triangles.len(),
+                set.floor_triangles.len(),
+                set.platform_base.len()
+            );
+        }
+    }
+
+    /// What a start of the city reads and keeps for the run, its bundle's
+    /// parsed lists, its shared packs and the front end's file, in the same
+    /// terms.
+    #[test]
+    #[ignore = "a measurement, printed"]
+    fn a_starts_tenants_in_large_pieces() {
+        let from = 256 * 1024;
+        let root = "../nfsu2";
+        let stream = format!("{root}/TRACKS/STREAML4RA.BUN");
+        let bundle = std::fs::read(format!("{root}/TRACKS/L4RA.BUN")).unwrap();
+        let globalb =
+            std::sync::Arc::new(std::fs::read(format!("{root}/GLOBAL/GLOBALB.BUN")).unwrap());
+        println!("GLOBALB.BUN {} KiB", globalb.len() / 1024);
+        let mut directory = None;
+        macro_rules! tenant {
+            ($name:expr, $made:expr) => {{
+                let mut kept = None;
+                let load = alloc_count::large(from, || kept = Some($made));
+                println!("{}: {load}", $name);
+                kept.unwrap()
+            }};
+        }
+        let _groups = tenant!(
+            "scenery groups",
+            scenery_groups::SceneryGroups::parse(&bundle).unwrap()
+        );
+        let _scene = tenant!("world animation", world_anim::Scene::parse(&bundle));
+        let _sections = tenant!(
+            "drivable sections",
+            drivable_sections::DrivableSections::parse(&bundle)
+        );
+        println!(
+            "directory: {}",
+            alloc_count::large(from, || {
+                directory = track_streamer::parse_track_streamer(&bundle).ok();
+            })
+        );
+        let directory = directory.unwrap();
+        let y0 = tenant!("Y0", region_cook::read_y0(&directory, &stream).unwrap());
+        let textures = |bytes: &[u8]| {
+            region_cook::tpk_containers(bytes)
+                .map(<[u8]>::len)
+                .sum::<usize>()
+        };
+        println!("Y0 {} bytes, {} in textures", y0.len(), textures(&y0));
+        let banks = tenant!(
+            "auxiliary banks",
+            region_cook::read_auxiliary_banks(&directory, &stream).unwrap()
+        );
+        for record in directory.records.iter().take(26) {
+            println!("  {} {} bytes", record.name, record.stream_span);
+        }
+        for bank in &banks {
+            println!(
+                "  a bank of {} bytes, {} in textures",
+                bank.len(),
+                textures(bank)
+            );
+        }
+        let _held = tenant!(
+            "auxiliary banks, every record cooked",
+            region_cook::AuxiliaryBanks::read(&directory, &stream)
+                .unwrap()
+                .textures()
+        );
+        let (packs, _) = tenant!(
+            "global packs",
+            region_cook::global_texture_packs(
+                root,
+                &[(
+                    region_cook::GLOBAL_TEXTURE_PACK_NAMES[0],
+                    Some(region_cook::Held::Kept(&globalb))
+                )]
+            )
+        );
+        for pack in &packs {
+            println!("  a pack of {} bytes", pack.len());
+        }
+        let routes = std::fs::read(format!("{root}/TRACKS/ROUTESL4RA/RoutesFreeRoam.bin")).unwrap();
+        let _network = tenant!(
+            "free roam's routes",
+            route_network::parse_route_network(&routes).unwrap()
+        );
     }
 
     /// The push's group 34: the sound thread's tick allocates and frees

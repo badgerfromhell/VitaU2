@@ -159,9 +159,10 @@ pub mod notice {
         }
     }
 
-    /// Every icon a notification can take, for the texture load.
+    /// Every icon a notification can take, for the texture load; not the
+    /// SMS's, which no pack holds and its own handler never draws.
     pub fn icons() -> Vec<u32> {
-        let mut icons: Vec<u32> = (1..=0x13).map(icon).filter(|&h| h != 0).collect();
+        let mut icons: Vec<u32> = (1..SMS).map(icon).filter(|&h| h != 0).collect();
         icons.sort_unstable();
         icons.dedup();
         icons
@@ -664,7 +665,8 @@ mod tests {
         assert_eq!(notice::icon(5), notice::icon(6));
         assert_eq!(notice::icon(0), 0);
         assert_eq!(notice::icon(0x14), 0);
-        assert_eq!(notice::icons().len(), 17);
+        assert_eq!(notice::icons().len(), 16);
+        assert!(!notice::icons().contains(&notice::icon(notice::SMS)));
         assert_eq!(notice::icon(notice::SHOWCASE), 0xD1D9_D8A4);
         assert_eq!(notice::icon(notice::WORLD_CHALLENGE), 0xB0C0_DCB5);
         let shops: Vec<u8> = (0..=6).map(notice::shop_kind).collect();

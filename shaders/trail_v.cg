@@ -1,0 +1,20 @@
+// A corona into the light trails' target (item 215, src/light_trails.rs):
+// the world's corners as the direct draw has them, the corona's colour in
+// aLight.rgb and its depth's code in aLight.a. vPlace is the clip space's
+// place again, for the fragment program to find its pixel in the frame by.
+void main(
+    float3 aPosition,
+    float2 aTexcoord,
+    float4 aLight,
+    uniform float4x4 wvp,
+    float4 out vPosition : POSITION,
+    float2 out vTexcoord : TEXCOORD0,
+    float4 out vLight : TEXCOORD1,
+    float4 out vPlace : TEXCOORD2)
+{
+    float4 position = mul(float4(aPosition, 1.f), wvp);
+    vPosition = position;
+    vTexcoord = aTexcoord;
+    vLight = aLight;
+    vPlace = position;
+}

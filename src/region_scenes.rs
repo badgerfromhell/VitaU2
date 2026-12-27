@@ -119,6 +119,91 @@ pub fn apply(
     set
 }
 
+/// How far from its collision rectangle a record's own camera section may
+/// reach before the record is wanted from there too ([`apply_own`]), metres:
+/// the default view distance (`main`'s `CAMERA_FAR_DEFAULT`). Nearer, the
+/// cone of a car anywhere in the section can still touch the rectangle.
+pub const OWN_SECTION_REACH: f32 = 300.0;
+
+/// The box round `rect` and the boundaries of the camera sections that are a
+/// record's own scenes, and how far those reach from `rect` at most: Bayview's
+/// `B26` (record 50) carries scene 206, camera section `B6`'s own. `None` with
+/// no such boundary or an empty `rect`.
+pub fn own_box(
+    visible: &DrivableSections,
+    scenes: &[i32],
+    rect: ([f32; 2], [f32; 2]),
+) -> Option<(([f32; 2], [f32; 2]), f32)> {
+    let (mut low, mut high) = rect;
+    if low[0] > high[0] || low[1] > high[1] {
+        return None;
+    }
+    let mut reach = None::<f32>;
+    for boundary in visible
+        .drivable
+        .iter()
+        .filter(|boundary| scenes.contains(&i32::from(boundary.section)))
+    {
+        let past = |axis: usize| {
+            (rect.0[axis] - boundary.min[axis])
+                .max(boundary.max[axis] - rect.1[axis])
+                .max(0.0)
+        };
+        reach = Some(reach.unwrap_or(0.0).max(past(0).hypot(past(1))));
+        for axis in 0..2 {
+            low[axis] = low[axis].min(boundary.min[axis]);
+            high[axis] = high[axis].max(boundary.max[axis]);
+        }
+    }
+    reach.map(|reach| ((low, high), reach))
+}
+
+/// Wants a Bayview record from its own camera section too where that reaches
+/// more than [`OWN_SECTION_REACH`] past its collision rectangle, and returns
+/// how many it moved. The original draws what the camera section's list
+/// names, its own scenes first of all, and knows no rectangle; the port keeps
+/// a record by its collision rectangle, and record 50's is a 94 m strip at the
+/// foot of `B6`, whose amphitheatre stands up to 370 m north of it: its dome
+/// was drawn from no route point the original draws it from (`bigscenery`).
+///
+/// Not every record's: the 27 this moves cost 0.09 records more wanted at a
+/// time (6.31 over the free-roam route points), all 238 of them 0.9.
+pub fn apply_own(index: &mut VitaResidencyIndex, visible: &DrivableSections) -> usize {
+    let records: Vec<usize> = index.records().collect();
+    let mut set = 0;
+    for record in records {
+        let Some(section) = index.section(record) else {
+            continue;
+        };
+        let wide = own_box(visible, index.scenes(record), section.bounds())
+            .filter(|&(_, reach)| reach > OWN_SECTION_REACH);
+        if let Some(((low, high), _)) = wide {
+            if index.set_footprint(record, low, high) {
+                set += 1;
+            }
+        }
+    }
+    set
+}
+
+/// The records loaded before the first frame: those round the start's own
+/// record. A region of `scene_footprints` has records with no rectangle, so
+/// its set goes by the footprints; elsewhere by the collision rectangles, so
+/// that what [`apply_own`] widens streams in after the start rather than
+/// lengthening it (the default spawn's 10 records would be 12).
+pub fn start_records(
+    index: &VitaResidencyIndex,
+    scene_footprints: bool,
+    record: usize,
+    margin: f32,
+) -> Result<Vec<usize>, String> {
+    if scene_footprints {
+        index.overlap_footprints_with_margin(record, margin)
+    } else {
+        index.overlap_record_indices_with_margin(record, margin)
+    }
+}
+
 /// The directory records the streamer asks for with the camera in `camera`
 /// (`0x5E5110`, [`DrivableSections::requested`]): each record whose own
 /// number the request names, in its order, once. The globals every camera
@@ -288,5 +373,96 @@ mod tests {
             assert!(index.section(record).unwrap().bounds().0[0] > 1.0e30);
         }
         assert_eq!(index.target_record_at_position([-343.0, -180.5]), Some(6));
+    }
+
+    #[test]
+    fn a_records_own_box_is_its_sections_and_its_rectangle() {
+        let boundary =
+            |section: u16, min: [f32; 2], max: [f32; 2]| crate::drivable_sections::Boundary {
+                section,
+                min,
+                max,
+                points: Vec::new(),
+            };
+        let visible = DrivableSections {
+            offset: 20,
+            drivable: vec![
+                boundary(206, [0.0, 0.0], [100.0, 500.0]),
+                boundary(207, [-900.0, 0.0], [0.0, 10.0]),
+            ],
+            ..Default::default()
+        };
+        let rect = ([10.0, -20.0], [90.0, 100.0]);
+        assert_eq!(
+            own_box(&visible, &[226, 206], rect),
+            Some((([0.0, -20.0], [100.0, 500.0]), 10.0f32.hypot(400.0)))
+        );
+        // No camera section is the scene, and an empty collision owner.
+        assert_eq!(own_box(&visible, &[226], rect), None);
+        assert_eq!(own_box(&visible, &[206], ([1.0e30; 2], [-1.0e30; 2])), None);
+    }
+
+    /// Bayview's `B26` is wanted from all of `B6`: the car where the
+    /// original shows the amphitheatre's dome (a free-roam route point, the
+    /// dome ahead) has the record in its cone, which the collision rectangle
+    /// kept out of it. The record under a point does not change.
+    #[test]
+    fn bayviews_amphitheatre_is_wanted_from_its_own_section() {
+        const STREAM: &str = "../nfsu2/TRACKS/STREAML4RA.BUN";
+        let Ok(bytes) = std::fs::read("../nfsu2/TRACKS/L4RA.BUN") else {
+            eprintln!("skipped: no Bayview files");
+            return;
+        };
+        let directory = crate::track_streamer::parse_track_streamer(&bytes).expect("directory");
+        let visible = DrivableSections::parse(&bytes).expect("sections");
+        let mut index = VitaResidencyIndex::build_range(
+            &directory,
+            STREAM,
+            crate::track_region::BAYVIEW.primary.clone(),
+        )
+        .expect("index");
+        let at = [-2108.0, 1424.0];
+        let cone = |index: &VitaResidencyIndex| {
+            let records = index
+                .records()
+                .map(|record| {
+                    let (min, max) = index.section(record).unwrap().footprint();
+                    crate::residency_policy::RecordRect { record, min, max }
+                })
+                .collect::<Vec<_>>();
+            crate::residency_policy::plan(&crate::residency_policy::PolicyInput {
+                position: at,
+                velocity: [0.0; 2],
+                heading: 27.0f32.to_radians(),
+                speed: 0.0,
+                view_distance: 300.0,
+                ready_est_s: 0.5,
+                now_s: 0.0,
+                records: &records,
+                resident: &[],
+                budgets: Default::default(),
+                incoming_gpu_bytes: 0,
+            })
+            .cone
+        };
+        let before = cone(&index);
+        assert!(!before.contains(&50), "{before:?}");
+        let under = index.target_record_at_position(at);
+        let starts = |index: &VitaResidencyIndex| {
+            index
+                .records()
+                .map(|record| start_records(index, false, record, 64.0).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let started = starts(&index);
+        assert_eq!(apply_own(&mut index, &visible), 27);
+        let after = cone(&index);
+        assert!(after.contains(&50), "{after:?}");
+        assert!(before.iter().all(|record| after.contains(record)));
+        assert_eq!(index.target_record_at_position(at), under);
+        assert_eq!(index.section(50).unwrap().bounds().1, [-1697.0, 1189.5]);
+        // No start loads more than it did, whichever record it is in.
+        assert_eq!(starts(&index), started);
+        assert_eq!(started[243 - 26].len(), 10);
     }
 }

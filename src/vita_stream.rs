@@ -121,6 +121,15 @@ pub fn read_stream_record(
     stream_path: &str,
     record: &TrackStreamerRecord,
 ) -> Result<Vec<u8>, String> {
+    read_stream_head(stream_path, record, usize::MAX)
+}
+
+/// The record's first `most` bytes, or all of them where it is shorter.
+pub fn read_stream_head(
+    stream_path: &str,
+    record: &TrackStreamerRecord,
+    most: usize,
+) -> Result<Vec<u8>, String> {
     let mut file = open(stream_path)?;
 
     file.seek(SeekFrom::Start(record.stream_offset as u64))
@@ -131,12 +140,14 @@ pub fn read_stream_record(
             )
         })?;
 
-    let mut bytes = vec![0u8; record.stream_span as usize];
+    let mut bytes = vec![0u8; most.min(record.stream_span as usize)];
 
     file.read_exact(&mut bytes).map_err(|e| {
         format!(
             "read {} bytes @ 0x{:08X}: {}",
-            record.stream_span, record.stream_offset, e
+            bytes.len(),
+            record.stream_offset,
+            e
         )
     })?;
 
@@ -150,7 +161,8 @@ pub fn read_stream_record(
 // A region's stream (`STREAML4RA.BUN`) is read at every load for what the
 // cooked records do not carry: the shared texture pool (Y0), the auxiliary
 // banks, the boot's two indices' chunks, the records the texture animations
-// read beside Y0 and the dyno's roller. The cook writes those bytes, as the
+// read beside Y0, the dyno's roller and the ends of the records holding the
+// scenery's wooshes. The cook writes those bytes, as the
 // stream holds them, beside its records (`STREAML4RA.vsx`), so a card with
 // the cook needs no stream. The original file, where it is, is always read
 // first; a read the excerpt does not hold is an error naming its offset.
@@ -503,6 +515,11 @@ mod tests {
             out.push(roller.rgba);
             out.push(vec![roller.triangles.len() as u8, roller.vertices as u8]);
         }
+        // The scenery's wooshes, read while driving.
+        for row in crate::scenery_woosh::rows(directory) {
+            let list = crate::scenery_woosh::read(stream, row)?;
+            out.push(vec![list.map_or(0, |list| list.spheres.len() as u8)]);
+        }
         Ok(out)
     }
 
@@ -545,9 +562,20 @@ mod tests {
                 "{}: the excerpt reads otherwise",
                 region.name
             );
-            let whole = directory
-                .record(*region.primary.start())
-                .expect("a primary");
+            // A primary past what the excerpt holds: the wooshes' tails take
+            // a short record whole (Region C's first).
+            let whole = region
+                .primary
+                .clone()
+                .filter_map(|record| directory.record(record))
+                .find(|record| {
+                    let start = u64::from(record.stream_offset);
+                    let end = start + u64::from(record.stream_span);
+                    !ranges
+                        .iter()
+                        .any(|&(at, bytes)| at <= start && end <= at + bytes)
+                })
+                .expect("a primary not held");
             let missed = read_stream_record(&absent, whole).expect_err("a record not held");
             assert!(missed.contains("is not in"), "{missed}");
             assert!(attach_excerpt(&absent, out.to_str().unwrap(), b"another").is_err());

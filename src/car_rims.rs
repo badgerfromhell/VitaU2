@@ -38,10 +38,16 @@
 //! spinners and brakes, tops inward, at the nearer levels of detail
 //! (`0x6270A2..0x627102`); the light renderer, traffic's, does not.
 //!
-//! The brand bundles run to 11.7 MB (the spinners' 1,438 solids), so a rim's
-//! two solids are lifted out whole ([`solid_alone`]) and parsed on their own.
+//! The brand bundles run to 11.7 MB (the spinners' 1,438 solids), a block
+//! the device's heap refuses once it is in pieces: run 0449 read no spinner,
+//! and every one tried on left the car on its stock wheels. So neither they
+//! nor the 3.8 MB texture pack is read whole: [`Bundle`] keeps a bundle's own
+//! table of its solids (`0x00134004`) and [`WheelPack`] the pack's
+//! directory, and each reads one solid or one texture at a time.
 
 use std::f32::consts::TAU;
+use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use crate::car_parts_db::{attr, bstring_hash, Part, PartsDatabase};
 
@@ -309,78 +315,190 @@ pub fn find(db: &PartsDatabase, hash: u32) -> Option<Rim> {
     rim_of(db, db.find(hash)?)
 }
 
-/// The geometry's solid chunk and its header chunk.
+/// The geometry's root chunk, its list of solids and that list's table: a
+/// row a solid, 24 bytes, the full name's hash, the solid chunk's place in
+/// the file, its size with its own header, the same size again (compressed
+/// files differ there; no wheel's does) and two zeroes.
 const CHUNK_ROOT: u32 = 0x8013_4000;
-const CHUNK_SOLID: u32 = 0x8013_4010;
-const CHUNK_SOLID_HEADER: u32 = 0x0013_4011;
-/// Where the full name's hash sits in a solid header (`car_markers`).
-const HEADER_HASH_AT: usize = 0x10;
+const CHUNK_SOLID_LIST: u32 = 0x8013_4001;
+const CHUNK_SOLID_TABLE: u32 = 0x0013_4004;
+const SOLID_ROW_BYTES: usize = 24;
+/// A texture pack's root, its header list and its descriptors.
+const CHUNK_PACK: u32 = 0xB330_0000;
+const CHUNK_PACK_HEADERS: u32 = 0xB331_0000;
+const CHUNK_PACK_DESCRIPTORS: u32 = 0x3331_0003;
 
 fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// The solid whose header hashes to `hash`, as a geometry bundle of its own:
-/// the root chunk around a copy of the solid's chunk, which
-/// `gizmo_nfs::parse_geometry` and `car_markers::parse_markers` read as they
-/// read the whole file.
-pub fn solid_alone(bytes: &[u8], hash: u32) -> Option<Vec<u8>> {
-    fn walk(
-        bytes: &[u8],
-        start: usize,
-        end: usize,
-        depth: u32,
-        hash: u32,
-    ) -> Option<(usize, usize)> {
-        if depth > 6 {
-            return None;
-        }
-        let mut at = start;
-        while at + 8 <= end {
-            let id = le_u32(bytes, at)?;
-            let size = le_u32(bytes, at + 4)? as usize;
-            let payload = at + 8;
-            if payload + size > end {
-                return None;
-            }
-            if id == CHUNK_SOLID {
-                // Its header is the solid's first child.
-                let mut child = payload;
-                while child + 8 <= payload + size {
-                    let child_id = le_u32(bytes, child)?;
-                    let child_size = le_u32(bytes, child + 4)? as usize;
-                    if child_id == CHUNK_SOLID_HEADER {
-                        if le_u32(bytes, child + 8 + HEADER_HASH_AT) == Some(hash) {
-                            return Some((at, payload + size));
-                        }
-                        break;
-                    }
-                    child += 8 + child_size;
-                }
-            } else if id & 0x8000_0000 != 0 && size != 0 {
-                if let Some(found) = walk(bytes, payload, payload + size, depth + 1, hash) {
-                    return Some(found);
-                }
-            }
-            at = payload + size;
-        }
-        None
-    }
-    let (start, end) = walk(bytes, 0, bytes.len(), 0, hash)?;
-    let solid = &bytes[start..end];
-    let mut out = Vec::with_capacity(solid.len() + 8);
-    out.extend_from_slice(&CHUNK_ROOT.to_le_bytes());
-    out.extend_from_slice(&(solid.len() as u32).to_le_bytes());
-    out.extend_from_slice(solid);
-    Some(out)
+fn malformed(what: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, what.to_string())
 }
 
-/// The first of a part's levels of detail the bundle holds, as a bundle of
-/// its own.
-pub fn best_lod(bytes: &[u8], lods: &[u32; 4]) -> Option<Vec<u8>> {
-    lods.iter()
-        .filter(|hash| **hash != 0)
-        .find_map(|hash| solid_alone(bytes, *hash))
+/// `size` bytes of `file` from `at`, after `lead` bytes of the caller's, or
+/// an error where the heap has no room for them.
+fn read_span<F: Read + Seek>(
+    file: &mut F,
+    at: u64,
+    size: usize,
+    lead: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(lead.len() + size).map_err(|_| {
+        Error::new(
+            ErrorKind::OutOfMemory,
+            format!("no room in memory for {size} bytes"),
+        )
+    })?;
+    out.extend_from_slice(lead);
+    out.resize(lead.len() + size, 0);
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(&mut out[lead.len()..])?;
+    Ok(out)
+}
+
+/// Where the last chunk of `path` is, each the child of the one before:
+/// its payload's place and size, read a chunk header at a time.
+fn chunk_at<F: Read + Seek>(file: &mut F, path: &[u32]) -> std::io::Result<(u64, usize)> {
+    let mut at = 0u64;
+    let mut end = file.seek(SeekFrom::End(0))?;
+    let mut found = None;
+    for &wanted in path {
+        found = None;
+        while at + 8 <= end {
+            let mut header = [0u8; 8];
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut header)?;
+            let id = le_u32(&header, 0).unwrap_or(0);
+            let size = u64::from(le_u32(&header, 4).unwrap_or(0));
+            if at + 8 + size > end {
+                break;
+            }
+            if id == wanted {
+                found = Some((at + 8, size as usize));
+                break;
+            }
+            at += 8 + size;
+        }
+        let (payload, size) = found.ok_or_else(|| malformed("a chunk is missing"))?;
+        at = payload;
+        end = payload + size as u64;
+    }
+    found.ok_or_else(|| malformed("no chunk asked for"))
+}
+
+/// A brand's `CARS/WHEELS/GEOMETRY_<BRAND>.BIN`, read a solid at a time: the
+/// file's own table of them is what is kept, 17 KB for the spinners.
+#[derive(Clone, Debug)]
+pub struct Bundle {
+    pub brand: &'static str,
+    path: PathBuf,
+    /// Each solid's hash, place and size, in the hash's order.
+    rows: Vec<(u32, u32, u32)>,
+}
+
+impl Bundle {
+    /// Reads the brand's table out of the wheels' folder.
+    pub fn open(wheels: &Path, brand: &'static str) -> std::io::Result<Self> {
+        let path = wheels.join(format!("GEOMETRY_{brand}.BIN"));
+        let mut file = std::fs::File::open(&path)?;
+        let (at, size) = chunk_at(
+            &mut file,
+            &[CHUNK_ROOT, CHUNK_SOLID_LIST, CHUNK_SOLID_TABLE],
+        )?;
+        let table = read_span(&mut file, at, size, &[])?;
+        let mut rows = table
+            .chunks_exact(SOLID_ROW_BYTES)
+            .filter_map(|row| Some((le_u32(row, 0)?, le_u32(row, 4)?, le_u32(row, 8)?)))
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        Ok(Self { brand, path, rows })
+    }
+
+    /// Whether the brand has the solid.
+    pub fn holds(&self, hash: u32) -> bool {
+        self.row(hash).is_some()
+    }
+
+    fn row(&self, hash: u32) -> Option<(u32, u32)> {
+        let at = self.rows.partition_point(|row| row.0 < hash);
+        self.rows
+            .get(at)
+            .filter(|row| row.0 == hash)
+            .map(|row| (row.1, row.2))
+    }
+
+    /// The solid of `hash` as a geometry bundle of its own: the root chunk
+    /// around its chunk, which `gizmo_nfs::parse_geometry` and
+    /// `car_markers::parse_markers` read as they read a whole file.
+    pub fn solid(&self, hash: u32) -> std::io::Result<Vec<u8>> {
+        let (at, size) = self
+            .row(hash)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, format!("no solid {hash:08X}")))?;
+        let mut lead = [0u8; 8];
+        lead[..4].copy_from_slice(&CHUNK_ROOT.to_le_bytes());
+        lead[4..].copy_from_slice(&size.to_le_bytes());
+        let mut file = std::fs::File::open(&self.path)?;
+        read_span(&mut file, u64::from(at), size as usize, &lead)
+    }
+
+    /// The first of a part's levels of detail the brand has, by its hash.
+    pub fn best_lod(&self, lods: &[u32; 4]) -> Option<u32> {
+        lods.iter()
+            .copied()
+            .find(|&hash| hash != 0 && self.holds(hash))
+    }
+
+    /// What it keeps, in bytes.
+    pub fn kept_bytes(&self) -> usize {
+        std::mem::size_of_val(self.rows.as_slice())
+    }
+}
+
+/// `CARS/WHEELS/TEXTURES.BIN`, read a texture at a time: its directory is
+/// what is kept.
+#[derive(Clone, Debug)]
+pub struct WheelPack {
+    path: PathBuf,
+    pub directory: Vec<gizmo_nfs::TpkEntry>,
+}
+
+impl WheelPack {
+    /// Reads the pack's directory out of the wheels' folder.
+    pub fn open(wheels: &Path) -> std::io::Result<Self> {
+        let path = wheels.join("TEXTURES.BIN");
+        let mut file = std::fs::File::open(&path)?;
+        let (at, size) = chunk_at(
+            &mut file,
+            &[CHUNK_PACK, CHUNK_PACK_HEADERS, CHUNK_PACK_DESCRIPTORS],
+        )?;
+        // The descriptors' chunk alone, which the pack reader takes as it
+        // takes one inside a whole file.
+        let chunk = read_span(&mut file, at - 8, size + 8, &[])?;
+        let directory =
+            gizmo_nfs::Tpk::directory(&chunk).map_err(|error| malformed(&error.to_string()))?;
+        Ok(Self { path, directory })
+    }
+
+    /// An entry's compressed bytes, with the entry placed at their start,
+    /// which is what decoding it takes.
+    pub fn read(
+        &self,
+        entry: &gizmo_nfs::TpkEntry,
+    ) -> std::io::Result<(Vec<u8>, gizmo_nfs::TpkEntry)> {
+        let mut file = std::fs::File::open(&self.path)?;
+        let at = u64::from(entry.abs_offset);
+        let bytes = read_span(&mut file, at, entry.size as usize, &[])?;
+        let mut alone = *entry;
+        alone.abs_offset = 0;
+        Ok((bytes, alone))
+    }
+
+    /// What it keeps, in bytes.
+    pub fn kept_bytes(&self) -> usize {
+        std::mem::size_of_val(self.directory.as_slice())
+    }
 }
 
 /// A spinner's own turn in the game (`0x5ECAC0`, N75): its speed `s`
@@ -543,6 +661,21 @@ pub fn cambered(point: [f32; 3], pivot: [f32; 3], units: i32) -> [f32; 3] {
 mod tests {
     use super::*;
 
+    /// A read the heap has no room for is refused in words the car's build
+    /// knows, so the rim is owed and not left stock (`rebuild_player_model`).
+    #[test]
+    fn a_read_with_no_room_is_known_as_one() {
+        let mut empty = std::io::Cursor::new(Vec::new());
+        let refused = read_span(&mut empty, 0, isize::MAX as usize, &[]).unwrap_err();
+        assert!(crate::stream_errors::is_allocation_failure(
+            &refused.to_string()
+        ));
+        let short = read_span(&mut empty, 0, 8, &[]).unwrap_err();
+        assert!(!crate::stream_errors::is_allocation_failure(
+            &short.to_string()
+        ));
+    }
+
     fn globalb() -> Option<Vec<u8>> {
         std::fs::read("../nfsu2/GLOBAL/GLOBALB.BUN").ok()
     }
@@ -628,17 +761,21 @@ mod tests {
         assert_eq!(cursor(&[], Some(1)), (0, 0));
     }
 
-    /// A solid lifted out on its own parses as it does in the whole bundle.
+    const WHEELS: &str = "../nfsu2/CARS/WHEELS";
+
+    /// A solid read on its own parses as it does in the whole bundle.
     #[test]
     fn a_solid_alone_parses_as_in_its_bundle() {
-        let Ok(bundle) = std::fs::read("../nfsu2/CARS/WHEELS/GEOMETRY_5ZIGEN.BIN") else {
+        let Ok(whole) = std::fs::read(format!("{WHEELS}/GEOMETRY_5ZIGEN.BIN")) else {
             return;
         };
+        let bundle = Bundle::open(Path::new(WHEELS), "5ZIGEN").expect("the table");
         let hash = bstring_hash("5ZIGEN_STYLE01_18_24_A");
-        let alone = solid_alone(&bundle, hash).expect("the solid");
+        let alone = bundle.solid(hash).expect("the solid");
         let parts = gizmo_nfs::parse_geometry(&alone).expect("parse");
         assert_eq!(parts.len(), 1);
-        let whole = gizmo_nfs::parse_geometry(&bundle).expect("parse");
+        let whole = gizmo_nfs::parse_geometry(&whole).expect("parse");
+        assert_eq!(whole.len(), bundle.rows.len());
         let same = whole
             .iter()
             .find(|part| part.name == parts[0].name)
@@ -653,7 +790,84 @@ mod tests {
         assert!(markers
             .iter()
             .any(|marker| marker.hash == crate::car_markers::marker_hash("MARKER_BRAKE")));
-        assert!(solid_alone(&bundle, 0x1234_5678).is_none());
+        assert!(!bundle.holds(0x1234_5678));
+        assert_eq!(
+            bundle.solid(0x1234_5678).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    /// Every rim of every brand a car or an SUV is offered, in every size:
+    /// its model reads out of the brand's bundle as the solid it names with
+    /// faces in it, a spinner's disc with it, and every texture either
+    /// wants, and the masks they are painted through at the same size, is in
+    /// the wheels' pack. No read asks for more than 256 KB: the spinners'
+    /// 11.7 MB in one block is what the device refused (run 0449).
+    #[test]
+    fn every_rim_reads_a_part_at_a_time() {
+        let Ok(globalb) = std::fs::read("../nfsu2/GLOBAL/GLOBALB.BUN") else {
+            return;
+        };
+        let db = PartsDatabase::parse(&globalb).expect("the database");
+        let pack = WheelPack::open(Path::new(WHEELS)).expect("the pack");
+        let mut sizes = std::collections::BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut spinners = 0;
+        for brand in ALL_BRANDS {
+            let bundle = Bundle::open(Path::new(WHEELS), brand).expect(brand);
+            assert!(bundle.kept_bytes() < 20_000, "{brand}");
+            assert!(bundle.rows.iter().all(|row| row.2 < 256 << 10), "{brand}");
+            let rims = (0..=255u8)
+                .flat_map(|class| styles(&db, brand, class))
+                .flat_map(|style| style.rims);
+            for rim in rims {
+                if !seen.insert(rim.hash) {
+                    continue;
+                }
+                let part = |lods: &[u32; 4]| {
+                    let hash = bundle.best_lod(lods)?;
+                    let alone = bundle.solid(hash).expect("the solid");
+                    let part = gizmo_nfs::parse_geometry(&alone).expect("parse").remove(0);
+                    // Its own header's hash, of the full name; the name is
+                    // clipped.
+                    assert_eq!(le_u32(&alone, 0x28), Some(hash), "{}", part.name);
+                    assert!(part.triangle_count() > 0, "{}", part.name);
+                    Some(part)
+                };
+                assert!(part(&rim.model).is_some(), "{brand} {}", rim.label());
+                assert_eq!(rim.spinner_texture.is_some(), brand == SPINNER_BRAND);
+                let mut wanted = vec![(
+                    rim.wheel_texture(),
+                    continue_hash(rim.texture_name, "_WHEEL_INNER_MASK"),
+                )];
+                if let Some(texture) = rim.spinner_texture {
+                    assert!(part(&rim.spinner).is_some(), "{brand} {}", rim.label());
+                    wanted.push((texture, continue_hash(texture, "_MASK")));
+                    spinners += 1;
+                }
+                for (texture, mask) in wanted {
+                    let mut size = |hash: u32| {
+                        *sizes.entry(hash).or_insert_with(|| {
+                            let entry = pack
+                                .directory
+                                .iter()
+                                .find(|entry| entry.hash.0 == hash)
+                                .unwrap_or_else(|| panic!("{brand} {} {hash:08X}", rim.label()));
+                            let (bytes, alone) = pack.read(entry).expect("the texture");
+                            let texture =
+                                gizmo_nfs::Tpk::decode_one(&bytes, &alone).expect("decode");
+                            (texture.width, texture.height)
+                        })
+                    };
+                    assert_eq!(size(texture), size(mask), "{brand} {}", rim.label());
+                }
+            }
+        }
+        assert!(
+            seen.len() > 1_000 && spinners > 200,
+            "{} {spinners}",
+            seen.len()
+        );
     }
 
     /// `0x5ECAC0`'s one step (`n75_spinner.py`'s `spinner_step` and

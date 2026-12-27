@@ -555,8 +555,8 @@ pub fn lap_mark_admitted(remaining_ticks: i32, marks_before: usize) -> bool {
     marks_before == 0 || f64::from(remaining_ticks) * f64::from(TICK) >= 20.0
 }
 
-/// The camera table (`0x802130`): the POV each index selects; index 0 keeps
-/// the camera as it is.
+/// The camera table (`0x802130`): the POV each index selects; index 0 leaves
+/// the camera to the director (`replay_director`).
 pub const CAMERA_POVS: [Option<u16>; 6] = [None, Some(2), Some(4), Some(1), Some(0), Some(5)];
 /// The table's POV for the bumper view.
 pub const POV_BUMPER: u16 = 2;
@@ -625,6 +625,8 @@ pub struct Screen {
     pub clock_ms: f32,
     /// The bottom band shown ([`BAND`]).
     pub band: bool,
+    /// The pressed icons' blinks, on the scripts' clock.
+    pub blinks: Blinks,
 }
 
 /// The transport's icons as `0x4A4E80` and `0x4A4FB0` leave them: paused,
@@ -645,6 +647,69 @@ pub fn icon_scripts(transport: &Transport) -> [(&'static str, &'static str); 3] 
     ]
 }
 
+/// How long a press's blink runs, ms: `BLINK_TO_SHOW` white for 300 and
+/// back to the icon's colour, `BLINK_TO_HIDE` white and larger for 300 and
+/// out, both 600 in the package.
+pub const BLINK_MS: f32 = 600.0;
+
+/// The icons that blink as their buttons are pressed: the camera's
+/// (`0x4A5090`) and the skips' (`0x4A4CA0`, `0x4A4DD0`) at every press; Play,
+/// Pause and Slow only with the controls hidden (`0x4A4E80`, `0x4A4FB0`),
+/// where they are up their scripts say the state ([`icon_scripts`]). With
+/// the controls up each runs `BLINK_TO_SHOW`; hidden, `BLINK_TO_HIDE`, the
+/// one thing then on the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Blinks([Option<(&'static str, f32)>; 6]);
+
+impl Blinks {
+    /// `icon`'s button pressed at `now` ms.
+    pub fn press(&mut self, icon: &'static str, now: f32) {
+        let at = self
+            .0
+            .iter()
+            .position(|blink| blink.is_some_and(|(own, _)| own == icon))
+            .or_else(|| self.0.iter().position(Option::is_none));
+        if let Some(at) = at {
+            self.0[at] = Some((icon, now));
+        }
+    }
+
+    /// Play and Pause's button pressed (`0x4A4E80`), `transport` as it left
+    /// it: with the controls hidden, the icon of what it now does.
+    pub fn play_pause(&mut self, transport: &Transport, now: f32) {
+        if transport.hidden {
+            let icon = if transport.pause {
+                "REPLAY_PAUSE"
+            } else {
+                "REPLAY_PLAY"
+            };
+            self.press(icon, now);
+        }
+    }
+
+    /// Slow's button pressed (`0x4A4FB0`), with the controls hidden.
+    pub fn slow(&mut self, transport: &Transport, now: f32) {
+        if transport.hidden {
+            self.press("REPLAY_SLOW", now);
+        }
+    }
+
+    /// The controls shown or hidden (`0x4A5200`): their `SHOW` or `HIDE`
+    /// takes every icon's script.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The icons still blinking at `now` ms, each with its script's time.
+    pub fn running(&self, now: f32) -> impl Iterator<Item = (&'static str, f32)> + '_ {
+        self.0
+            .iter()
+            .flatten()
+            .map(move |&(icon, since)| (icon, now - since))
+            .filter(|&(_, age)| (0.0..BLINK_MS).contains(&age))
+    }
+}
+
 /// The controls' show (`0x89BD6A34`): the Event Handler's `SHOW` script
 /// sends it to the package (its `HIDE`, `0x79639A7B`, the reverse), and it
 /// runs `SHOW` on the bar, its fill, cursor and marks and the transport's
@@ -653,8 +718,9 @@ pub const SHOW_CONTROLS: u32 = 0x89BD_6A34;
 
 /// The screen's changes: the controls shown, the icons, the bar's fill and
 /// cursor, the marks, the lap and the time (`0x577240`, flags 4); the
-/// bottom band while a seek shows it, alone when the controls are hidden
-/// (`+0x74`: the Event Handler's `HIDE` does not reach it).
+/// bottom band while a seek shows it and the pressed icons' blinks, alone
+/// when the controls are hidden (`+0x74`: the Event Handler's `HIDE` does
+/// not reach the band).
 pub fn screen_changes(package: &crate::feng::Package, screen: &Screen) -> crate::feng::Changes {
     use crate::feng::{feng_hash, float, Changes};
     let mut changes = Changes::default();
@@ -662,7 +728,14 @@ pub fn screen_changes(package: &crate::feng::Package, screen: &Screen) -> crate:
         changes.by_hash.entry(BAND).or_default().script = Some((feng_hash("SHOW"), 0.0));
     }
     if screen.transport.hidden {
-        changes.only = Some([BAND].into_iter().collect());
+        changes.only = Some(
+            screen
+                .blinks
+                .running(screen.clock_ms)
+                .map(|(icon, _)| feng_hash(icon))
+                .chain(screen.band.then_some(BAND))
+                .collect(),
+        );
     }
     // The controls as the Event Handler's `SHOW` leaves them: run when a
     // seek ends with the controls up (`0x4C10B0`) and when they come back
@@ -672,6 +745,14 @@ pub fn screen_changes(package: &crate::feng::Package, screen: &Screen) -> crate:
     crate::feng::deliver_held(&mut changes, package, SHOW_CONTROLS);
     for (object, script) in icon_scripts(&screen.transport) {
         changes.object(object).script = Some((feng_hash(script), screen.clock_ms));
+    }
+    let blink = feng_hash(if screen.transport.hidden {
+        "BLINK_TO_HIDE"
+    } else {
+        "BLINK_TO_SHOW"
+    });
+    for (icon, age) in screen.blinks.running(screen.clock_ms) {
+        changes.object(icon).script = Some((blink, age));
     }
     let state = |name: &str| {
         package
@@ -727,6 +808,47 @@ pub fn screen_changes(package: &crate::feng::Package, screen: &Screen) -> crate:
     changes
 }
 
+/// The controls the PC's mouse presses (`0x4D7BD0`'s `0x9803F6E2`, through
+/// `0x4D7B30`): skip back (`0x4A4CA0`), slow (`0x4A4FB0`), skip forward
+/// (`0x4A4DD0`), the camera (`0x4A5090`), exit (`0x4C1220`) and the word
+/// HIDE (`0x4A5200`); Play and Pause, the package's own buttons on one
+/// place, send Accept (`0x0C407210`, `0x4A4E80`).
+pub const TOUCHED: [(u32, u32); 8] = {
+    use crate::pad_bindings::{
+        CTRL_CIRCLE, CTRL_CROSS, CTRL_LTRIGGER, CTRL_RTRIGGER, CTRL_SELECT, CTRL_SQUARE,
+        CTRL_TRIANGLE,
+    };
+    [
+        (0xAC6B_DBC6, CTRL_LTRIGGER),
+        (0x8A0F_21A1, CTRL_CROSS),
+        (0xCBED_A229, CTRL_CROSS),
+        (0x8A10_C890, CTRL_TRIANGLE),
+        (0xA6B6_DD4A, CTRL_RTRIGGER),
+        (0x9C0A_E9AA, CTRL_SQUARE),
+        (0x8A09_4D85, CTRL_CIRCLE),
+        (0x8A0A_B225, CTRL_SELECT),
+    ]
+};
+
+/// The replay screen for the front touch (`fe_touch`), each control its
+/// button on the replay's pad ([`TOUCHED`]). With the controls hidden a
+/// press anywhere shows them again, as the PC's does (`+0x74`, `0x4A5200`),
+/// and does nothing else. Called before the screen is built.
+pub fn lay_out_touch(package: &crate::feng::Package, transport: &Transport) {
+    use crate::fe_touch::{hash_keys, push_rows, Rows, Tap};
+    use crate::feng::touch_layout;
+    if transport.hidden {
+        push_rows(Rows::everywhere(Tap::Key(crate::pad_bindings::CTRL_SELECT)));
+        return;
+    }
+    touch_layout::set(
+        package,
+        touch_layout::Rows::Keys {
+            keys: hash_keys(package, &TOUCHED),
+        },
+    );
+}
+
 /// The port's driving controls as controller events (ours: the original's
 /// ids are its controller table's): controller 0, these ids.
 pub mod control {
@@ -742,6 +864,12 @@ pub mod control {
     /// Look Back held (the original's event `0x7E`): the racer's camera
     /// shows only in the replay (`racer_look_back`).
     pub const LOOK_BACK: u8 = 7;
+    /// The hydraulics' Bounce and Pressure held (`0xA5`, `0xAA`), and the
+    /// stick's forward byte while either is; its sideways one is
+    /// [`STEER`]'s. A recording made without them plays with none held.
+    pub const HYDRAULIC_BOUNCE: u8 = 8;
+    pub const HYDRAULIC_PRESSURE: u8 = 9;
+    pub const LEAN: u8 = 10;
 }
 
 /// The reset's values on [`control::RESET`] (item 195, ours): the
@@ -767,6 +895,10 @@ pub struct Controls {
     pub handbrake: bool,
     pub nitrous: bool,
     pub look_back: bool,
+    /// The hydraulics' Bounce and Pressure (`car_hydraulics`), and the
+    /// stick's forward byte while either is held.
+    pub hydraulics: [bool; 2],
+    pub lean: u8,
     /// 0, 1 up or 2 down, this frame only.
     pub shift: u8,
     /// 0, or a reset asked this frame only ([`reset`]).
@@ -783,6 +915,8 @@ impl Default for Controls {
             handbrake: false,
             nitrous: false,
             look_back: false,
+            hydraulics: [false; 2],
+            lean: 0x80,
             shift: 0,
             reset: 0,
         }
@@ -821,6 +955,17 @@ impl Controls {
             u8::from(self.look_back),
             u8::from(before.look_back),
         );
+        for (k, id) in [control::HYDRAULIC_BOUNCE, control::HYDRAULIC_PRESSURE]
+            .into_iter()
+            .enumerate()
+        {
+            put(
+                id,
+                u8::from(self.hydraulics[k]),
+                u8::from(before.hydraulics[k]),
+            );
+        }
+        put(control::LEAN, self.lean, before.lean);
         if self.shift != 0 {
             words.push(event_word(0, control::SHIFT, self.shift));
         }
@@ -847,6 +992,9 @@ impl Controls {
                 control::HANDBRAKE => self.handbrake = value != 0,
                 control::NITROUS => self.nitrous = value != 0,
                 control::LOOK_BACK => self.look_back = value != 0,
+                control::HYDRAULIC_BOUNCE => self.hydraulics[0] = value != 0,
+                control::HYDRAULIC_PRESSURE => self.hydraulics[1] = value != 0,
+                control::LEAN => self.lean = value,
                 control::SHIFT => self.shift = value,
                 control::RESET => self.reset = value,
                 _ => {}
@@ -996,6 +1144,8 @@ pub struct Playback {
     pub camera: usize,
     /// The simulated seconds since the start, for the screen.
     pub seconds: f32,
+    /// The pressed icons' blinks.
+    pub blinks: Blinks,
 }
 
 /// What one real frame of playback does.
@@ -1549,6 +1699,68 @@ mod tests {
         assert_eq!(icon_scripts(&t(false, false))[0], ("REPLAY_PLAY", "HIDE"));
     }
 
+    /// A pressed icon turns white and comes back in 0.6 s with the controls
+    /// up; hidden, it alone shows, white, and fades.
+    #[test]
+    fn a_pressed_icon_blinks() {
+        use crate::feng::quads;
+        use crate::feng::rest_check::{fonts_and_strings, package};
+        let (Some((fonts, strings)), Some(package)) =
+            (fonts_and_strings(), package("GLOBAL/GLOBALB.BUN", PACKAGE))
+        else {
+            return;
+        };
+        for icon in ["REPLAY_MOVE_CAMERA", "SKIP_BACK", "SKIP_FORWARD"] {
+            let at = package.named(icon)[0];
+            let colours = |hidden: bool, now: f32| {
+                let mut screen = Screen {
+                    transport: Transport {
+                        hidden,
+                        ..Transport::default()
+                    },
+                    length: 60.0,
+                    clock_ms: now,
+                    ..Screen::default()
+                };
+                screen.blinks.press(icon, 1000.0);
+                let changes = screen_changes(&package, &screen);
+                let drawn = quads(&package, &changes, &fonts, &strings);
+                let seen = drawn.iter().filter(|quad| quad.colours[0][3] > 0);
+                let own = seen.clone().find(|quad| quad.object == at);
+                (own.map(|quad| quad.colours[0]), seen.count())
+            };
+            let (rest, _) = colours(false, 5000.0);
+            let rest = rest.expect("the icon shown");
+            let (lit, _) = colours(false, 1100.0);
+            let lit = lit.expect("the icon lit");
+            assert!(lit[0] > rest[0] && lit[2] > rest[2], "{lit:?} {rest:?}");
+            assert_eq!(colours(true, 1100.0).1, 1, "{icon} alone");
+            let fading = colours(true, 1500.0).0.expect("fading");
+            assert!(fading[3] < lit[3], "{fading:?}");
+            assert_eq!(colours(true, 1700.0).1, 0, "{icon} gone");
+        }
+    }
+
+    /// Play and Pause blink only while the controls are hidden, the
+    /// controls' own `HIDE` ends a blink, and a second press starts it over.
+    #[test]
+    fn the_blinks_follow_the_presses() {
+        let mut blinks = Blinks::default();
+        let mut transport = Transport::default();
+        transport.play_pause(1);
+        blinks.play_pause(&transport, 0.0);
+        assert_eq!(blinks.running(1.0).count(), 0);
+        transport.hide();
+        blinks.play_pause(&transport, 0.0);
+        assert_eq!(blinks.running(1.0).next(), Some(("REPLAY_PAUSE", 1.0)));
+        blinks.press("REPLAY_PAUSE", 500.0);
+        assert_eq!(blinks.running(700.0).next(), Some(("REPLAY_PAUSE", 200.0)));
+        assert_eq!(blinks.running(1100.0).count(), 0);
+        blinks.press("SKIP_BACK", 1200.0);
+        blinks.clear();
+        assert_eq!(blinks.running(1201.0).count(), 0);
+    }
+
     /// The camera cycle's eighteen vectors.
     #[test]
     fn the_camera_cycles_as_the_original() {
@@ -1591,6 +1803,49 @@ mod tests {
     /// A recording played back gives its controls and durations again, and
     /// the replay pauses on its last frame.
     #[test]
+    fn a_recording_plays_the_hydraulics_back() {
+        use crate::car_hydraulics::{Controls as Hydraulics, Lift};
+        let mut recording = Recording::new(STREAM_BYTES);
+        let drive = |car: &mut (Hydraulics, Lift), controls: &Controls| {
+            let stick =
+                [controls.steer, controls.lean].map(|byte| (f32::from(byte) - 128.0) / 128.0);
+            car.0.fit(3, &mut car.1);
+            car.0
+                .press(controls.hydraulics, Some([stick[0], -stick[1]]), 1.0 / 60.0);
+            car.0.frame(2.0, car.1.status);
+            car.1.step(1.0 / 60.0, car.0.bounce, car.0.pressure);
+            (car.0.clone(), car.1)
+        };
+        let mut raced = (Hydraulics::default(), Lift::default());
+        let mut frames = Vec::new();
+        for frame in 0..600u32 {
+            let held = [frame % 150 > 100, frame % 90 > 50 && frame % 150 < 95];
+            let controls = Controls {
+                steer: (frame * 7 % 256) as u8,
+                hydraulics: held,
+                lean: if held.contains(&true) {
+                    (frame / 40 * 90 % 256) as u8
+                } else {
+                    0x80
+                },
+                ..Controls::default()
+            };
+            assert!(recording.record(&controls, 30));
+            frames.push(drive(&mut raced, &controls));
+        }
+        assert!(frames.iter().any(|(_, lift)| lift.extension[0] > 0.1));
+        assert!(frames.iter().any(|(controls, _)| controls.mode == 2));
+        let mut playback = Playback::start(&mut recording);
+        let mut replayed = (Hydraulics::default(), Lift::default());
+        for (frame, raced) in frames.iter().enumerate() {
+            let Step::Play { controls, .. } = playback.step(&mut recording) else {
+                panic!("frame {frame} not played");
+            };
+            assert_eq!(&drive(&mut replayed, &controls), raced, "frame {frame}");
+        }
+    }
+
+    #[test]
     fn a_recording_plays_back_its_frames() {
         let mut recording = Recording::new(STREAM_BYTES);
         let mut frames = Vec::new();
@@ -1602,6 +1857,8 @@ mod tests {
                 handbrake: i % 200 == 3,
                 nitrous: i % 120 > 100,
                 look_back: i % 70 > 60,
+                hydraulics: [i % 60 > 40, i % 110 > 90],
+                lean: (i / 3 * 11 % 256) as u8,
                 shift: [0, 0, 0, 1, 0, 2][(i % 6) as usize] * u8::from(i % 37 == 0),
                 // A reset some frames, a press or the hold (item 195).
                 reset: [0, reset::PRESS, 0, reset::HOLD][(i % 4) as usize] * u8::from(i % 53 == 0),
@@ -1658,11 +1915,11 @@ mod tests {
     }
 
     /// The package's first object (guid `0x000E6741`), a 6 by 16 piece of
-    /// the frame at x 333 of the centre, is drawn at rest and lies wholly
-    /// off the original's 640 by 480 (run 0278's white mark at the
-    /// replay's right edge); every other quad drawn is on it.
+    /// the frame at x 333 of the centre (run 0278's white mark at the
+    /// replay's right edge), is shelved at a depth under 0 and not drawn;
+    /// every other quad but a label's is on the original's 640 by 480.
     #[test]
-    fn only_the_parked_piece_is_off_the_canvas() {
+    fn the_parked_piece_is_not_drawn() {
         use crate::feng::rest_check::{fonts_and_strings, package};
         use crate::feng::{canvas, quads};
         let (Some((fonts, strings)), Some(package)) =
@@ -1684,6 +1941,7 @@ mod tests {
             laps: 2,
             clock_ms: 500.0,
             band: false,
+            blinks: Blinks::default(),
         };
         let drawn = quads(
             &package,
@@ -1699,19 +1957,14 @@ mod tests {
         off.sort_unstable();
         off.dedup();
         // The "Event Handler" label stands above the screen, off it on the
-        // Vita too; the parked piece is in the right-hand bar.
+        // Vita too.
         let handler = package
             .objects
             .iter()
             .position(|object| object.guid == 0x000D_E69D)
             .expect("the Event Handler");
-        assert_eq!(off, [parked, handler], "quads off the canvas");
-        let screen = [960.0, 544.0];
-        let piece = drawn.iter().find(|quad| quad.object == parked).unwrap();
-        for corner in piece.corners {
-            let [x, y] = canvas::to_screen(corner, screen, canvas::Anchor::Centre);
-            assert!(x > 842.0 && x < 960.0 && y > 0.0 && y < 544.0, "{x} {y}");
-        }
+        assert_eq!(off, [handler], "quads off the canvas");
+        assert!(drawn.iter().all(|quad| quad.object != parked));
     }
 
     /// The controls as the Event Handler's `SHOW` leaves them
@@ -1763,6 +2016,7 @@ mod tests {
                 laps: 2,
                 clock_ms: 500.0,
                 band: false,
+                blinks: Blinks::default(),
             };
             let changes = screen_changes(&package, &screen);
             let fixes = shows.iter().copied().collect::<Vec<_>>();
@@ -1824,6 +2078,7 @@ mod tests {
                 laps: 2,
                 clock_ms: 900.0,
                 band: seek,
+                blinks: Blinks::default(),
             };
             quads(
                 &package,
@@ -1866,5 +2121,64 @@ mod tests {
             "alone"
         );
         assert!(draw(hidden, false).is_empty());
+    }
+
+    /// The replay's controls under a finger, each its key as the PC's mouse
+    /// presses it, Play and Pause on one place; with the controls hidden a
+    /// tap anywhere shows them and presses nothing else.
+    #[test]
+    fn the_controls_take_their_taps() {
+        use crate::fe_touch::{capture, key_at, take_frame, tap, Step};
+        use crate::feng::rest_check::{fonts_and_strings, package};
+        use crate::pad_bindings::CTRL_SELECT;
+        let Some((fonts, strings)) = fonts_and_strings() else {
+            return;
+        };
+        let package = package("GLOBAL/GLOBALB.BUN", PACKAGE).expect(PACKAGE);
+        let _ = take_frame();
+        for pause in [false, true] {
+            let transport = Transport {
+                pause,
+                ..Transport::default()
+            };
+            lay_out_touch(&package, &transport);
+            let screen = Screen {
+                transport,
+                seconds: 10.0,
+                length: 60.0,
+                lap: 1,
+                laps: 2,
+                clock_ms: 900.0,
+                ..Screen::default()
+            };
+            capture(
+                &package,
+                &crate::feng::quads(
+                    &package,
+                    &screen_changes(&package, &screen),
+                    &fonts,
+                    &strings,
+                ),
+            );
+            let drawn = take_frame();
+            for (hash, bits) in TOUCHED {
+                let at = key_at(&drawn, bits)
+                    .unwrap_or_else(|| panic!("{hash:08X} paused {pause}: {drawn:?}"));
+                let (_, steps) = tap(&drawn, at).expect("a tap on it");
+                assert_eq!(steps, vec![Step::Key(bits)], "{hash:08X}");
+            }
+        }
+        lay_out_touch(
+            &package,
+            &Transport {
+                hidden: true,
+                ..Transport::default()
+            },
+        );
+        let drawn = take_frame();
+        for at in [[-80.0, 5.0], [320.0, 240.0], [700.0, 470.0]] {
+            let (_, steps) = tap(&drawn, at).expect("anywhere");
+            assert_eq!(steps, vec![Step::Key(CTRL_SELECT)]);
+        }
     }
 }

@@ -33,11 +33,26 @@
 //!   start (`0x46A52C`, the virtual `+0x2C`, `0x4596E0`), and nothing makes
 //!   it later (`0x459770` only feeds one made); a prop's control
 //!   (`0x47A960`, vtable `0x78BB08`) never runs `0x481F10`.
+//! - The hits asked for in a frame start together (`0x481BD0`,
+//!   `0x481850`): while they and the patterns still playing (`+0x132`) are
+//!   five or fewer (`0x7ECBC8`) every one, else only those that take the
+//!   place of one playing ([`mix_wiring::schedule`]): a player's car's in
+//!   its pair before one without, then the nearest to a player. One that
+//!   found no place asks again at its contact's next impulse.
 //! - A hit takes the first free of the six collision receivers (`0x464350`,
-//!   `0x46A540`) and keeps it while the event lives; with none free it
-//!   plays nothing. The receiver's object hears it on its first update
-//!   (`0x461B60`: the strength times 255, the trigger by the kind, the
-//!   level by the distance to the nearest player).
+//!   `0x46A540`) and keeps it while the event lives and past it while its
+//!   pattern plays (`0x481C6A`); with none free it plays nothing. The
+//!   receiver's object hears it on its first update (`0x461B60`: the
+//!   strength times 255, the trigger by the kind, the level by the distance
+//!   to the nearest player), at the place the contact was when it started.
+//! - A loose prop's contacts with the ground, a wall and another prop are
+//!   events too, request 8 ([`Pair::Loose`]): the strength of the first
+//!   impulse alone (`0x46A1F0`), heard from 10, about 0.6 m/s off the
+//!   prop, and not over a pattern the same prop still plays (`0x46A670`).
+//!   So a heap at rest is quiet, and a barrel rolling is one event.
+//! - Nothing further than 100 m from a player asks for a hit (`0x5A98BB`,
+//!   `0x7A1828`), and an event made while ten or more hits wait has no
+//!   control (`0x481D4B`): it stays silent.
 //! - Every car's contacts are events, with no test of who drives (S13 step
 //!   5 Task 4: `0x5AE220`, `0x5A9B10`, `0x5AF0E0`): the world's and two
 //!   cars' heard by the slide alone, a prop's with no player in its pair
@@ -51,15 +66,21 @@
 //! **Ours**: unwired (the mix maps off), a contact with no player in its
 //! pair is not heard, as the racers' other sounds have no level without the
 //! maps (wired, the receiver's level by the nearest player silences one 40 m
-//! off); a car always in a prop's pair here (its request 7); the refusal of
-//! a second car's event on a prop whose pattern still plays (`0x46A670`'s
-//! walk) is not made, because the port does not know when a hit's pattern
-//! ends (`+0x132`, which [`Source::new_hit`] stands for by the hit's first
-//! frame); the strength's raise by 60 when the
-//! car's player reads state 6 (`0x47A781`, not traced) not made; the event's
-//! pattern started the frame after its hit, once the mix has heard the
-//! receiver (as the wooshes'); a scrape's fade on release left to its bank.
+//! off); more hits than places left take those first, by the same ranking,
+//! and only a pattern still playing gives its place up (the original looks
+//! at its silent controls too and counts a pattern less for each it passes,
+//! so that six at once with none playing start fewer than five, and its
+//! count drifts); one event for all of the ground, or of the walls, that a
+//! prop meets (the original's is a polygon's); the strength's raise by 60
+//! when the car's player reads state 6 (`0x47A781`, not traced) not made;
+//! the event's pattern started the frame after its hit, once the mix has
+//! heard the receiver (as the wooshes'); a scrape's fade on release left to
+//! its bank.
+//!
+//! [`mix_wiring::schedule`]: crate::mix_wiring::schedule
 
+use crate::mix_wiring::{collision_bind, ranked, schedule};
+use crate::props::Against;
 use crate::sound_tables::{COLLISION_BASES, COLLISION_CURVE};
 
 /// `0x7884F4`: each request's scale, 0 to 8.
@@ -85,10 +106,29 @@ pub const LYING: f32 = -0.1;
 pub const SWIPE: f32 = 0.8;
 /// `0x592BD0`: an event lives while its last contact is under this old.
 pub const LIFE: f32 = 0.3;
+/// `0x7ECBC8`: patterns playing at once.
+pub const BUDGET: usize = 5;
+/// `0x481D4B`: with this many hits waiting a new event has no control.
+const WAITING_MOST: usize = 10;
+/// `0x7A1828`: past this many metres from a player a contact asks for none.
+pub const REACH: f32 = 100.0;
+/// Seconds a pattern may play on after its contact's end before it is taken
+/// as over: ours, for a caller that never says so ([`ContactSounds::
+/// finished`]); the longest is under three.
+const PATTERN_MOST: f32 = 10.0;
 /// The collision receivers (`0x48576F`'s family 5).
 pub const RECEIVERS: usize = 6;
 /// `0x461CC8`: the collision object's trigger by the kind; 3 none.
 pub const TRIGGER: [u8; 9] = [0, 0, 3, 3, 1, 1, 3, 2, 2];
+
+/// `0x46AE20`: the category whose first hit also splashes, `WATER_DRUM`.
+pub const SPLASH_CATEGORY: usize = 5;
+/// `0x788494..0x7884A0`: the splash's share of its level by the car's miles
+/// an hour, 16,002 at 15 and under to 32,767 at 60 (`0x48202F`'s fader), and
+/// `0x78426C`, a metre a second in them.
+const SPLASH_SHARE: (f32, f32) = (16_002.0, 32_767.0);
+const SPLASH_MPH: (f32, f32) = (15.0, 60.0);
+const MPH: f32 = 2.237;
 
 /// `0x7FC808`: the 19 collision materials' names' hashes, by category.
 pub const MATERIALS: [u32; 19] = [
@@ -129,6 +169,17 @@ pub fn category(material: u32) -> usize {
         .iter()
         .position(|&hash| hash == material)
         .unwrap_or(0)
+}
+
+/// `0x4599E0` on the splash's fader (`0x82BCD0`): its share of the level,
+/// of 32,768, for a car at `speed` metres a second when the contact began
+/// (`+0x11C`).
+pub fn splash_share(speed: f32) -> i32 {
+    let mph = d(speed) * d(MPH);
+    let (low, high) = SPLASH_MPH;
+    let ratio = ((mph - d(low)) / (d(high) - d(low))).clamp(0.0, 1.0);
+    let (from, to) = SPLASH_SHARE;
+    trunc((d(to) - d(from)) * ratio + d(from))
 }
 
 /// A control's class (`0x459680`).
@@ -178,6 +229,8 @@ impl Pose {
 pub type CarKey = u32;
 /// The player's car.
 pub const PLAYER: CarKey = 0;
+/// No car in the pair: a loose prop's own contact ([`Pair::Loose`]).
+pub const NO_CAR: CarKey = u32::MAX;
 /// Traffic's keys, from here.
 pub const TRAFFIC: CarKey = 0x1_0000;
 
@@ -197,6 +250,7 @@ pub fn traffic_index(car: CarKey) -> Option<usize> {
 pub fn key_name(car: CarKey) -> String {
     match (car, traffic_index(car)) {
         (PLAYER, _) => "player".to_string(),
+        (NO_CAR, _) => "none".to_string(),
         (_, Some(k)) => format!("traffic {k}"),
         _ => format!("racer {car}"),
     }
@@ -393,6 +447,12 @@ pub enum Pair {
     },
     /// Another car, by the runtime's own key.
     Car(u32),
+    /// A loose prop and what is no car.
+    Loose {
+        record: usize,
+        prop: usize,
+        against: Against,
+    },
 }
 
 impl Pair {
@@ -400,7 +460,15 @@ impl Pair {
         match self {
             Pair::World => Class::World,
             Pair::Car(_) => Class::Cars,
-            Pair::Prop { .. } => Class::Prop,
+            Pair::Prop { .. } | Pair::Loose { .. } => Class::Prop,
+        }
+    }
+
+    /// `0x592D80`: the pair's prop, the first of two.
+    pub fn prop(self) -> Option<(usize, usize)> {
+        match self {
+            Pair::Prop { record, prop } | Pair::Loose { record, prop, .. } => Some((record, prop)),
+            Pair::World | Pair::Car(_) => None,
         }
     }
 }
@@ -439,10 +507,40 @@ pub struct Contact {
     pub other: Option<Pose>,
 }
 
+impl Contact {
+    /// A loose prop's with the ground, a wall or another prop.
+    pub fn of_loose(touch: &crate::props::Touch) -> Contact {
+        Contact {
+            car: NO_CAR,
+            pose: Pose {
+                position: touch.point,
+                forward: [1.0, 0.0, 0.0],
+                up_z: 1.0,
+            },
+            human: false,
+            pair: Pair::Loose {
+                record: touch.record,
+                prop: touch.prop,
+                against: touch.against,
+            },
+            quantity: touch.change,
+            slide: touch.slide,
+            normal: touch.normal,
+            point: touch.point,
+            material: touch.material,
+            surface: 0,
+            velocity: [0.0; 3],
+            other: None,
+        }
+    }
+}
+
 /// A hit to play: its pattern in list 0 and what the collision object
 /// reads of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
+    /// Its control's, for [`ContactSounds::sounding`] and its like.
+    pub id: u32,
     pub car: CarKey,
     pub pair: Pair,
     pub class: Class,
@@ -452,6 +550,10 @@ pub struct Hit {
     pub ordinal: usize,
     pub receiver: Option<usize>,
     pub point: [f32; 3],
+    /// A water barrel's splash with it (`0x46AE00`, category 5), its share
+    /// of the level ([`splash_share`]); once a body, which the caller keeps
+    /// (`props::PropWorld::take_splash`).
+    pub splash: Option<i32>,
 }
 
 /// What a bound receiver's source shows the mix (`0x461B60`).
@@ -469,12 +571,32 @@ pub struct Source {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
-    /// No hit yet (a world's or cars' event with no slide so far).
+    /// No hit yet: a world's or cars' event with no slide so far, a prop's
+    /// whose last pattern still plays, one that found no place.
     Waiting,
-    /// Hit; its pattern waiting for the mix when `queued`.
-    Hit { hit: Hit, queued: bool },
-    /// A prop refused (`0x46A670`): silent for its life.
+    /// Hit, its pattern waiting for the mix.
+    Queued(Hit),
+    /// Its pattern playing (`+0x132`).
+    Playing(Hit),
+    /// Its pattern over, or stopped for another's.
+    Over(Hit),
+    /// A prop refused (`0x46A670`), or no receiver for it: silent for its
+    /// life.
     Refused,
+}
+
+impl State {
+    /// `+0x132`.
+    fn sounding(&self) -> bool {
+        matches!(self, State::Queued(_) | State::Playing(_))
+    }
+
+    fn hit(&self) -> Option<&Hit> {
+        match self {
+            State::Queued(hit) | State::Playing(hit) | State::Over(hit) => Some(hit),
+            State::Waiting | State::Refused => None,
+        }
+    }
 }
 
 /// One scrape (`FX_Scrape`, `0x46A460` -> `0x4596E0`): a world's event
@@ -494,6 +616,7 @@ pub struct Scrape {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Event {
+    id: u32,
     car: CarKey,
     pose: Pose,
     human: bool,
@@ -504,10 +627,21 @@ struct Event {
     quantity: f32,
     slide: f32,
     material: u32,
+    /// The car's speed when it began (`+0x11C`, read once by `0x46A1F0`).
+    speed: f32,
     other: Option<Pose>,
+    begun: u32,
     last_tick: u32,
     state: State,
     first: bool,
+    /// Its request and strength as it first asked (`0x46A1F0`), and how far
+    /// from the player it began then (`+0xA8`).
+    asked: Option<(i32, i32, f32)>,
+    receiver: Option<usize>,
+    /// The world's, scraping since it first asked (`+0x134`).
+    scraping: bool,
+    /// Let go (`0x46A1A0`): its last contact 0.3 s old, or no receiver.
+    over: bool,
 }
 
 /// Every car's contact events and the collision receivers they share.
@@ -516,9 +650,14 @@ pub struct ContactSounds {
     events: Vec<Event>,
     pub selectors: Selectors,
     receivers: [bool; RECEIVERS],
-    /// Hits refused for want of a receiver, and props refused, since the
-    /// last [`Self::take_counts`].
+    /// Where the player's car is (`0x5F1160`, the nearest human's).
+    pub player: [f32; 3],
+    /// Hits refused for want of a receiver or a place, and props refused,
+    /// since the last [`Self::take_counts`].
     refused: u32,
+    made: u32,
+    /// The hits asked for this step, by their events: kept for its room.
+    waiting: Vec<usize>,
 }
 
 /// Seconds as the contact clock's 4 kHz ticks are compared (`0x592BD0`).
@@ -528,12 +667,12 @@ fn retained(last_tick: u32, now: u32) -> bool {
 }
 
 impl ContactSounds {
-    /// One step at `now` (4 kHz ticks): every car's contacts into their
-    /// events (one a car and pair), new events' hits decided by their own
-    /// car's pose, old events ended. Wired, a hit takes the first free of
-    /// the receivers all the cars share and waits for the mix to hear it;
-    /// unwired it is returned at once, and a contact with no player in its
-    /// pair is dropped (ours, the module's note).
+    /// One step at `now` (4 kHz ticks): every contact into its event (one a
+    /// car and pair), the hits they ask for decided by their own car's pose
+    /// and started as the original's scheduler has it, old events ended.
+    /// Wired, a hit takes the first free of the receivers all share and waits
+    /// for the mix to hear it; unwired it is returned at once, and a contact
+    /// with no player in its pair is dropped (ours, the module's note).
     pub fn step(&mut self, now: u32, contacts: &[Contact], wired: bool) -> Vec<Hit> {
         for contact in contacts.iter().filter(|c| wired || c.human) {
             let live = self.events.iter_mut().find(|e| {
@@ -541,7 +680,10 @@ impl ContactSounds {
             });
             match live {
                 Some(event) => {
-                    event.quantity = (d(event.quantity) + d(contact.quantity)) as f32;
+                    // A prop's strength is its first contact's.
+                    if event.pair.class() != Class::Prop || event.begun == now {
+                        event.quantity = (d(event.quantity) + d(contact.quantity)) as f32;
+                    }
                     event.slide = contact.slide;
                     event.point = contact.point;
                     event.normal = contact.normal;
@@ -551,138 +693,249 @@ impl ContactSounds {
                         event.other = contact.other;
                     }
                 }
-                None => self.events.push(Event {
-                    car: contact.car,
-                    pose: contact.pose,
-                    human: contact.human,
-                    pair: contact.pair,
-                    first_point: contact.point,
-                    point: contact.point,
-                    normal: contact.normal,
-                    quantity: contact.quantity,
-                    slide: contact.slide,
-                    material: contact.material,
-                    other: contact.other,
-                    last_tick: now,
-                    state: State::Waiting,
-                    first: false,
-                }),
+                None => {
+                    self.made = self.made.wrapping_add(1);
+                    self.events.push(Event {
+                        id: self.made,
+                        car: contact.car,
+                        pose: contact.pose,
+                        human: contact.human,
+                        pair: contact.pair,
+                        first_point: contact.point,
+                        point: contact.point,
+                        normal: contact.normal,
+                        quantity: contact.quantity,
+                        slide: contact.slide,
+                        material: contact.material,
+                        speed: dot(contact.velocity, contact.velocity).sqrt() as f32,
+                        other: contact.other,
+                        begun: now,
+                        last_tick: now,
+                        state: State::Waiting,
+                        first: false,
+                        asked: None,
+                        receiver: None,
+                        scraping: false,
+                        over: false,
+                    });
+                }
+            }
+        }
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.clear();
+        for index in 0..self.events.len() {
+            if self.events[index].state == State::Waiting && self.events[index].last_tick == now {
+                if self.events[index].begun == now && waiting.len() >= WAITING_MOST {
+                    self.refuse(index);
+                } else if self.asks(index) {
+                    waiting.push(index);
+                }
             }
         }
         let mut out = Vec::new();
-        for index in 0..self.events.len() {
-            let event = self.events[index];
-            if event.state != State::Waiting || event.last_tick != now {
-                continue;
-            }
-            let class = event.pair.class();
-            let (kind, strength, due) = match class {
-                Class::World => {
-                    let kind = world_request(event.normal, Some(&event.pose));
-                    (
-                        kind,
-                        strength(event.quantity, kind),
-                        event.slide > OTHER_SLIDE.0,
-                    )
-                }
-                Class::Cars => {
-                    let kind = event.other.map_or(0, |other| {
-                        cars_request(&event.pose, &other, event.first_point)
-                    });
-                    (
-                        kind,
-                        strength(event.quantity, kind),
-                        event.slide > OTHER_SLIDE.0,
-                    )
-                }
-                Class::Prop => {
-                    // A car in the pair, any car's (`0x459600`'s bit 4,
-                    // `0x592C90`): request 7. A player's car in it
-                    // (`0x592D00`): heard at any strength; else from 10.
-                    let kind = prop_request(true);
-                    let strength = strength(event.quantity, kind);
-                    let admitted = event.human || strength >= PROP_ADMISSION;
-                    if !admitted {
-                        self.events[index].state = State::Refused;
-                        self.refused += 1;
-                        continue;
-                    }
-                    (kind, strength, true)
-                }
-            };
-            if !due {
-                continue;
-            }
-            let receiver = if wired {
-                match crate::mix_wiring::collision_bind(&mut self.receivers, None).0 {
-                    Some(receiver) => Some(receiver),
-                    None => {
-                        self.events[index].state = State::Refused;
-                        self.refused += 1;
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            let ordinal = match class {
-                Class::World => self.selectors.world(kind, strength),
-                Class::Cars => self.selectors.cars(kind, strength),
-                Class::Prop => self
-                    .selectors
-                    .prop(kind, category(event.material), strength),
-            };
-            let hit = Hit {
-                car: event.car,
-                pair: event.pair,
-                class,
-                kind,
-                strength,
-                ordinal,
-                receiver,
-                point: event.point,
-            };
-            self.events[index].state = State::Hit { hit, queued: wired };
-            self.events[index].first = wired;
-            if !wired {
-                out.push(hit);
-            }
-        }
-        // Ended: their receivers free.
+        self.start(&waiting, wired, &mut out);
+        self.waiting = waiting;
+        // Ended: their receivers free once their patterns are over too.
         let receivers = &mut self.receivers;
-        self.events.retain(|event| {
-            let keep = retained(event.last_tick, now);
-            if !keep {
-                if let State::Hit {
-                    hit: Hit {
-                        receiver: Some(r), ..
-                    },
-                    ..
-                } = event.state
-                {
-                    receivers[r] = false;
-                }
+        self.events.retain_mut(|event| {
+            let live = retained(event.last_tick, now);
+            event.over |= !live;
+            let age = f64::from(now.wrapping_sub(event.last_tick) as i32);
+            let keep = live
+                || event.state.sounding() && age * d(crate::car_contact::TICK) < d(PATTERN_MOST);
+            if let Some(r) = event.receiver.filter(|_| !keep) {
+                receivers[r] = false;
             }
             keep
         });
         out
     }
 
+    fn refuse(&mut self, index: usize) {
+        self.events[index].state = State::Refused;
+        self.refused += 1;
+    }
+
+    /// `0x5A98BB`, `0x4797B0`: whether a waiting event asks for a hit now,
+    /// its request and strength those of the first time.
+    fn asks(&mut self, index: usize) -> bool {
+        let event = self.events[index];
+        let class = event.pair.class();
+        if class != Class::Prop && event.slide <= OTHER_SLIDE.0 {
+            return false;
+        }
+        let (_, strength, _) = match event.asked {
+            Some(asked) => asked,
+            None => {
+                let to: [f32; 3] = std::array::from_fn(|k| event.first_point[k] - self.player[k]);
+                let away = dot(to, to).sqrt() as f32;
+                if away >= REACH {
+                    return false;
+                }
+                let kind = match class {
+                    Class::World => world_request(event.normal, Some(&event.pose)),
+                    Class::Cars => event.other.map_or(0, |other| {
+                        cars_request(&event.pose, &other, event.first_point)
+                    }),
+                    // A car in the pair, any car's (`0x459600`'s bit 4,
+                    // `0x592C90`): request 7.
+                    Class::Prop => prop_request(event.car != NO_CAR),
+                };
+                let asked = (kind, strength(event.quantity, kind), away);
+                self.events[index].asked = Some(asked);
+                asked
+            }
+        };
+        if class != Class::Prop {
+            return true;
+        }
+        // A player's car in it (`0x592D00`): heard at any strength; else
+        // from 10.
+        if !event.human && strength < PROP_ADMISSION {
+            self.refuse(index);
+            return false;
+        }
+        !self.prop_busy(event.pair.prop())
+    }
+
+    /// `0x46A687`: whether a pattern of the same prop still plays, looked
+    /// for in the events' order as far as the first with no prop in its pair,
+    /// as the original looks.
+    fn prop_busy(&self, prop: Option<(usize, usize)>) -> bool {
+        self.events
+            .iter()
+            .filter(|event| !event.over)
+            .take_while(|event| event.pair.prop().is_some())
+            .any(|event| event.pair.prop() == prop && event.state.sounding())
+    }
+
+    /// `0x481850`: the waiting hits that start, those that give their place
+    /// up for them stopped; then the world's scrapes, with a hit or without
+    /// (`0x481F30`).
+    fn start(&mut self, waiting: &[usize], wired: bool, out: &mut Vec<Hit>) {
+        if waiting.is_empty() {
+            return;
+        }
+        let playing = self.events.iter().filter(|e| e.state.sounding()).count();
+        let free = BUDGET.saturating_sub(playing);
+        if waiting.len() <= free {
+            for &index in waiting {
+                self.start_one(index, wired, out);
+            }
+        } else {
+            let sounding: Vec<usize> = (0..self.events.len())
+                .filter(|&index| self.events[index].state.sounding())
+                .collect();
+            let claims = |list: &[usize]| -> Vec<(bool, f32)> {
+                let claim = |&index: &usize| {
+                    let event = &self.events[index];
+                    (event.human, event.asked.map_or(0.0, |(_, _, away)| away))
+                };
+                list.iter().map(claim).collect()
+            };
+            let order: Vec<usize> = ranked(&claims(waiting))
+                .into_iter()
+                .map(|k| waiting[k])
+                .collect();
+            let (placed, left) = order.split_at(free);
+            let taken = schedule(&claims(left), &claims(&sounding), BUDGET, BUDGET);
+            for &index in placed {
+                self.start_one(index, wired, out);
+            }
+            for (starts, stops) in taken {
+                if let Some(stopped) = stops.map(|k| &mut self.events[sounding[k]]) {
+                    if let Some(&hit) = stopped.state.hit() {
+                        stopped.state = State::Over(hit);
+                    }
+                }
+                self.start_one(left[starts], wired, out);
+            }
+        }
+        for &index in waiting {
+            let event = &self.events[index];
+            if event.pair.class() == Class::World && !event.over && !event.scraping {
+                self.events[index].scraping = event.receiver.is_some() || self.bind(index, wired);
+            }
+            let event = &self.events[index];
+            if event.state == State::Waiting && event.begun == event.last_tick {
+                self.refused += 1;
+            }
+        }
+    }
+
+    /// `0x46A5EF`: the event's receiver, the first free; with none it is let
+    /// go. Unwired there are none to take.
+    fn bind(&mut self, index: usize, wired: bool) -> bool {
+        if !wired {
+            return true;
+        }
+        let event = &mut self.events[index];
+        let (receiver, new) = collision_bind(&mut self.receivers, event.receiver);
+        event.receiver = receiver;
+        event.first |= new;
+        if receiver.is_none() {
+            event.over = true;
+            self.refuse(index);
+            return false;
+        }
+        true
+    }
+
+    /// `0x46A540`: a hit's receiver and its pattern.
+    fn start_one(&mut self, index: usize, wired: bool, out: &mut Vec<Hit>) {
+        if !self.bind(index, wired) {
+            return;
+        }
+        let event = self.events[index];
+        let class = event.pair.class();
+        let (kind, strength, _) = event.asked.unwrap_or_default();
+        let ordinal = match class {
+            Class::World => self.selectors.world(kind, strength),
+            Class::Cars => self.selectors.cars(kind, strength),
+            Class::Prop => self
+                .selectors
+                .prop(kind, category(event.material), strength),
+        };
+        let hit = Hit {
+            id: event.id,
+            car: event.car,
+            pair: event.pair,
+            class,
+            kind,
+            strength,
+            ordinal,
+            receiver: event.receiver,
+            point: event.point,
+            splash: (class == Class::Prop && category(event.material) == SPLASH_CATEGORY)
+                .then(|| splash_share(event.speed)),
+        };
+        self.events[index].state = if wired {
+            State::Queued(hit)
+        } else {
+            out.push(hit);
+            State::Playing(hit)
+        };
+    }
+
     /// Each receiver's source this frame, for the mix.
     pub fn sources(&self) -> [Option<Source>; RECEIVERS] {
         let mut out = [None; RECEIVERS];
         for event in &self.events {
-            if let State::Hit { hit, queued } = event.state {
-                if let Some(r) = hit.receiver {
-                    out[r] = Some(Source {
-                        first: event.first,
-                        new_hit: queued || event.first,
-                        strength: hit.strength,
-                        kind: hit.kind,
-                        point: event.point,
-                    });
-                }
-            }
+            let Some(r) = event.receiver else {
+                continue;
+            };
+            let (kind, strength, _) = event.asked.unwrap_or_default();
+            out[r] = Some(Source {
+                first: event.first,
+                new_hit: event.state.sounding(),
+                strength,
+                kind,
+                // `0x479970`: the scrape's follows its contact.
+                point: match event.state.hit() {
+                    Some(hit) if !event.scraping => hit.point,
+                    _ => event.point,
+                },
+            });
         }
         out
     }
@@ -692,34 +945,53 @@ impl ContactSounds {
     pub fn heard(&mut self) -> Vec<Hit> {
         let mut out = Vec::new();
         for event in &mut self.events {
-            if let State::Hit { hit, queued } = &mut event.state {
-                if *queued {
-                    *queued = false;
-                    out.push(*hit);
-                }
+            if let State::Queued(hit) = event.state {
+                event.state = State::Playing(hit);
+                out.push(hit);
             }
             event.first = false;
         }
         out
     }
 
-    /// The scrapes this frame: one for each world's event that has hit, any
-    /// car's, in the events' order (two cars' make none, `0x46A4E7`'s return
-    /// for class 1; a prop's none, its control never reaching `0x46A460`).
-    /// Wired, each holds its hit's receiver.
+    /// Whether hit `id`'s pattern plays on: not once another took its place.
+    pub fn sounding(&self, id: u32) -> bool {
+        self.event(id).is_some_and(|event| event.state.sounding())
+    }
+
+    /// Whether hit `id`'s control lives (`0x481C6A`): while its contact or
+    /// its pattern does.
+    pub fn holds(&self, id: u32) -> bool {
+        self.event(id).is_some()
+    }
+
+    /// `0x46A3AB`: hit `id`'s pattern has ended.
+    pub fn finished(&mut self, id: u32) {
+        for event in self.events.iter_mut().filter(|event| event.id == id) {
+            if let State::Playing(hit) = event.state {
+                event.state = State::Over(hit);
+            }
+        }
+    }
+
+    fn event(&self, id: u32) -> Option<&Event> {
+        self.events.iter().find(|event| event.id == id)
+    }
+
+    /// The scrapes this frame: one for each world's event that has asked for
+    /// its hit, any car's, in the events' order (two cars' make none,
+    /// `0x46A4E7`'s return for class 1; a prop's none, its control never
+    /// reaching `0x46A460`). Wired, each holds its hit's receiver.
     pub fn scrapes(&self) -> Vec<Scrape> {
         self.events
             .iter()
-            .filter(|e| e.pair.class() == Class::World)
-            .filter_map(|e| match e.state {
-                State::Hit { hit, .. } => Some(Scrape {
-                    car: e.car,
-                    pair: e.pair,
-                    receiver: hit.receiver,
-                    slide: e.slide,
-                    pitch: pitch(e.slide, false),
-                }),
-                _ => None,
+            .filter(|e| e.scraping && !e.over)
+            .map(|e| Scrape {
+                car: e.car,
+                pair: e.pair,
+                receiver: e.receiver,
+                slide: e.slide,
+                pitch: pitch(e.slide, false),
             })
             .collect()
     }
@@ -738,6 +1010,7 @@ impl ContactSounds {
     pub fn clear(&mut self) {
         *self = ContactSounds {
             selectors: self.selectors.clone(),
+            made: self.made,
             ..ContactSounds::default()
         };
     }
@@ -877,9 +1150,17 @@ mod tests {
         assert_eq!(hits[0].strength, 21);
     }
 
+    /// Every pattern playing has ended.
+    fn end_all(sounds: &mut ContactSounds) {
+        let ids: Vec<u32> = sounds.events.iter().map(|event| event.id).collect();
+        for id in ids {
+            sounds.finished(id);
+        }
+    }
+
     /// Wired: a hit takes the first free receiver, waits for the mix's
-    /// first update, and frees it when its event ends; with six bound, a
-    /// seventh plays nothing.
+    /// first update, and frees it when its event and its pattern have both
+    /// ended; with five playing (`0x7ECBC8`), a sixth plays nothing.
     #[test]
     fn receivers() {
         let mut sounds = ContactSounds::default();
@@ -901,21 +1182,31 @@ mod tests {
             .collect();
         assert!(sounds.step(0, &contacts, true).is_empty());
         let sources = sounds.sources();
-        assert!(sources
+        assert!(sources[..5]
             .iter()
             .all(|s| s.is_some_and(|s| s.first && s.new_hit)));
         let source = sources[0].unwrap();
         // A cone (category 4) at 3 m/s: strength 50, request 7.
         assert_eq!((source.kind, source.strength), (7, 50));
         let (_, bound, refused) = sounds.take_counts();
-        assert_eq!((bound, refused), (6, 1));
+        assert_eq!((bound, refused), (5, 2));
         let hits = sounds.heard();
-        assert_eq!(hits.len(), 6);
+        assert_eq!(hits.len(), 5);
         assert_eq!(hits[0].receiver, Some(0));
-        assert!(sounds.sources()[0].is_some_and(|s| !s.first && !s.new_hit));
+        assert!(sounds.sources()[0].is_some_and(|s| !s.first && s.new_hit));
         assert!(sounds.heard().is_empty());
         contacts.clear();
+        // Their contacts over, their patterns not.
         sounds.step(1_200, &contacts, true);
+        assert_eq!(sounds.take_counts(), (5, 5, 0));
+        assert!(hits.iter().all(|hit| sounds.sounding(hit.id)));
+        sounds.finished(hits[0].id);
+        assert!(!sounds.sounding(hits[0].id) && sounds.holds(hits[0].id));
+        sounds.step(1_266, &contacts, true);
+        assert!(!sounds.holds(hits[0].id));
+        assert_eq!(sounds.take_counts(), (4, 4, 0));
+        // One nobody ever says has ended goes in ten seconds.
+        sounds.step(40_100, &contacts, true);
         assert_eq!(sounds.take_counts(), (0, 0, 0));
     }
 
@@ -990,13 +1281,16 @@ mod tests {
         };
         sounds.step(0, &[player, pair], true);
         assert_eq!(sounds.take_counts().0, 2);
-        // Seven new events, traffic's and the player's: six receivers.
+        // Seven new events, traffic's and the player's: five patterns, a
+        // sixth receiver for a scrape with none.
         let mut sounds = ContactSounds::default();
         let mut seven = vec![player];
         seven.extend((1..7).map(|k| racer(traffic(k), UPRIGHT, Pair::World, 30.0, 1.0)));
         sounds.step(0, &seven, true);
+        assert_eq!(sounds.scrapes().len(), 5);
         let (_, bound, refused) = sounds.take_counts();
-        assert_eq!((bound, refused), (6, 1));
+        assert_eq!((bound, refused), (6, 2));
+        assert_eq!(sounds.heard().len(), BUDGET);
     }
 
     /// Every car's world contact is its own event, its request by its own
@@ -1049,15 +1343,17 @@ mod tests {
     }
 
     /// The six receivers are the cars' together: the player and five racers
-    /// bind them all, a sixth racer's hit plays nothing, and so does the
-    /// player's next one until a receiver frees.
+    /// bind them all, the fifth for its scrape alone, a sixth racer's hit
+    /// plays nothing, and so does the player's next one until a receiver
+    /// frees.
     #[test]
     fn the_receivers_are_shared() {
         let mut sounds = ContactSounds::default();
         let mut contacts = vec![wall(1.0, 30.0)];
         contacts.extend((1..=6).map(|slot| racer(slot, UPRIGHT, Pair::World, 30.0, 1.0)));
         sounds.step(0, &contacts, true);
-        assert_eq!(sounds.take_counts(), (7, 6, 1));
+        assert_eq!(sounds.take_counts(), (7, 6, 2));
+        sounds.heard();
         let traffic = Contact {
             pair: Pair::Car(0x1_0000),
             other: Some(UPRIGHT),
@@ -1065,8 +1361,9 @@ mod tests {
         };
         sounds.step(66, &[wall(1.0, 1.0), traffic], true);
         assert_eq!(sounds.take_counts(), (8, 6, 1));
-        // The racers' events end while the player's wall lives on; the
-        // player's next binds receiver 1.
+        // The racers' events and patterns end while the player's wall lives
+        // on; the player's next binds receiver 1.
+        end_all(&mut sounds);
         sounds.step(1_250, &[wall(1.0, 1.0)], true);
         let late = Contact {
             pair: Pair::Car(0x1_0001),
@@ -1136,5 +1433,231 @@ mod tests {
         let scrapes = sounds.scrapes();
         assert_eq!(scrapes.len(), 1);
         assert_eq!((scrapes[0].car, scrapes[0].pair), (PLAYER, Pair::World));
+    }
+
+    /// A loose prop's touch at `change` metres a second.
+    fn loose(prop: usize, against: Against, change: f32) -> Contact {
+        Contact::of_loose(&crate::props::Touch {
+            record: 3,
+            prop,
+            against,
+            change,
+            slide: 0.5,
+            point: [prop as f32, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            material: MATERIALS[6],
+        })
+    }
+
+    /// Item 45: an oil drum landing is heard, its request 8 and its pattern
+    /// from six past its category's first (`0x479B40`), from strength 10,
+    /// 0.6 m/s; softer than that never, whatever its contact does next.
+    #[test]
+    fn a_loose_prop_is_heard_from_strength_10() {
+        for (change, heard) in [(0.4, None), (0.58, None), (0.6, Some(10)), (3.0, Some(50))] {
+            let mut sounds = ContactSounds::default();
+            assert!(sounds
+                .step(0, &[loose(1, Against::Ground, change)], true)
+                .is_empty());
+            // Harder within the same contact: its strength is its first's.
+            sounds.step(66, &[loose(1, Against::Ground, 9.0)], true);
+            let hits = sounds.heard();
+            assert_eq!(hits.first().map(|hit| hit.strength), heard, "{change}");
+            for hit in hits {
+                assert_eq!((hit.kind, hit.class, hit.car), (8, Class::Prop, NO_CAR));
+                let base = i32::from(COLLISION_BASES[5]) + 6;
+                assert!(hit.ordinal as i32 >= base, "{}", hit.ordinal);
+            }
+            assert!(sounds.scrapes().is_empty());
+        }
+        // Unwired none, as every contact with no player in it (ours).
+        let mut sounds = ContactSounds::default();
+        let touch = loose(1, Against::Wall, 3.0);
+        assert!(sounds.step(0, &[touch], false).is_empty());
+        assert_eq!(sounds.take_counts(), (0, 0, 0));
+        // And none 100 m from the player.
+        sounds.player = [150.0, 0.0, 0.0];
+        sounds.step(0, &[touch], true);
+        assert!(sounds.heard().is_empty());
+    }
+
+    /// `0x46A670`: a prop struck off the car is not heard on the ground, nor
+    /// on a wall, while its first pattern plays; once that has ended its next
+    /// impulse is. Another prop is.
+    #[test]
+    fn one_pattern_a_prop() {
+        let mut sounds = ContactSounds::default();
+        let struck = Contact {
+            pair: Pair::Prop { record: 3, prop: 1 },
+            material: MATERIALS[6],
+            ..wall(1.0, 4.0)
+        };
+        sounds.step(0, &[struck], true);
+        let first = sounds.heard()[0];
+        let ground = loose(1, Against::Ground, 2.0);
+        sounds.step(66, &[ground, loose(1, Against::Wall, 2.0)], true);
+        assert!(sounds.heard().is_empty());
+        sounds.step(132, &[ground, loose(2, Against::Prop(3, 4), 2.0)], true);
+        let hits = sounds.heard();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pair.prop(), Some((3, 2)));
+        sounds.finished(first.id);
+        sounds.step(198, &[ground], true);
+        let hits = sounds.heard();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pair.prop(), Some((3, 1)));
+        // Once an event: it rolls on without another.
+        sounds.finished(hits[0].id);
+        sounds.step(264, &[ground], true);
+        assert!(sounds.heard().is_empty());
+    }
+
+    /// Item 45: a heap of twelve coming down at once has five patterns, the
+    /// nearest's; the player's own hit then takes the farthest's place, and a
+    /// thirteenth farther than them all takes none. A place freed, a contact
+    /// that goes on asks again.
+    #[test]
+    fn a_heap_never_has_more_than_five() {
+        let mut sounds = ContactSounds::default();
+        let heap: Vec<Contact> = (1..=9)
+            .map(|k| loose(10 - k, Against::Ground, 2.0))
+            .collect();
+        sounds.step(0, &heap, true);
+        let playing = |hits: &[Hit]| -> Vec<usize> {
+            hits.iter()
+                .filter_map(|hit| Some(hit.pair.prop()?.1))
+                .collect()
+        };
+        let mut hits = sounds.heard();
+        hits.sort_by_key(|hit| hit.pair.prop());
+        assert_eq!(playing(&hits), [1, 2, 3, 4, 5]);
+        let mine = Contact {
+            pair: Pair::Prop {
+                record: 3,
+                prop: 20,
+            },
+            material: MATERIALS[6],
+            ..wall(1.0, 4.0)
+        };
+        let far = loose(30, Against::Ground, 2.0);
+        sounds.step(66, &[mine, far], true);
+        assert_eq!(playing(&sounds.heard()), [20]);
+        assert!(!sounds.sounding(hits[4].id));
+        assert!(hits[..4].iter().all(|hit| sounds.sounding(hit.id)));
+        // A place freed, and a receiver once its contact is over too.
+        sounds.finished(hits[0].id);
+        sounds.step(1_210, &[], true);
+        sounds.step(1_220, &[far], true);
+        assert_eq!(playing(&sounds.heard()), [30]);
+        let sounding = |sounds: &ContactSounds| {
+            let events = sounds.events.iter();
+            events.filter(|event| event.state.sounding()).count()
+        };
+        assert_eq!(sounding(&sounds), BUDGET);
+        // Every pattern gone, so is every receiver.
+        end_all(&mut sounds);
+        sounds.step(4_000, &[], true);
+        assert_eq!(sounds.take_counts().0, 0);
+        assert!(sounds.receivers.iter().all(|&bound| !bound));
+    }
+
+    /// Two dozen barrels driven into a wall, frame by frame as the game does
+    /// it, each pattern half a second long: never more than five at once, and
+    /// not a sound once the heap has come to rest. Prints how many are heard
+    /// and what the touches cost a frame.
+    #[test]
+    fn a_heap_is_heard_and_then_quiet() {
+        use crate::props::{CarBody, PropWorld};
+        use crate::smokeables::PropModel;
+        let barrel = PropModel {
+            key: 1,
+            name: "ZCS_Barrel_A".into(),
+            mass: 0.1,
+            inertia: [0.0282, 0.0282, 0.022],
+            centre_of_mass: [0.0, 0.0, 0.72],
+            lifetime: 0.0,
+            anchor: 0.0,
+            restitution: 0.1,
+            friction: 0.1,
+            material: MATERIALS[6],
+            surface: 0,
+            torn_effect: 0,
+            struck_effect: 0,
+        };
+        let places: Vec<_> = (0..24)
+            .map(|k| crate::smokeables::CookedProp {
+                model_key: 1,
+                section: 0,
+                instance: 0,
+                origin: [12.0 + (k / 6) as f32 * 0.9, (k % 6) as f32 * 0.8 - 2.0, 0.0],
+                axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                local_min: [-0.35, -0.35, 0.0],
+                local_max: [0.35, 0.35, 1.2],
+            })
+            .collect();
+        let wall = [
+            [[20.0, -6.0, 0.0], [20.0, 6.0, 0.0], [20.0, 6.0, 3.0]],
+            [[20.0, -6.0, 0.0], [20.0, 6.0, 3.0], [20.0, -6.0, 3.0]],
+        ];
+        let mut props = PropWorld::new(&[barrel]);
+        props.insert_record(1, &places);
+        let mut car = CarBody {
+            centre: [9.0, 0.0, 0.7],
+            forward: [1.0, 0.0],
+            half: [2.2, 0.9, 0.6],
+            velocity: [25.0, 0.0],
+            vertical_speed: 0.0,
+            yaw_rate: 0.0,
+            mass: 1_400.0,
+            yaw_inertia: 2_400.0,
+        };
+        let mut sounds = ContactSounds::default();
+        let mut contacts = Vec::with_capacity(96);
+        let (mut playing, mut heard, mut last) = (Vec::<(u32, usize)>::new(), 0, 0);
+        let (mut most, mut touches, mut took) = (0, 0, 0.0f64);
+        for frame in 0..900usize {
+            for _ in 0..2 {
+                if frame < 15 {
+                    car.centre[0] += car.velocity[0] / 120.0;
+                    let response = props.strike(&car);
+                    car.velocity[0] += response.delta_velocity[0];
+                    car.velocity[1] += response.delta_velocity[1];
+                }
+                props.step(1.0 / 120.0, &mut |_, _| Some(0.0));
+                props.collide(1.0 / 120.0, &mut |_, _, out| out.extend(wall));
+            }
+            let started = std::time::Instant::now();
+            contacts.clear();
+            contacts.extend(props.touches().map(|touch| Contact::of_loose(&touch)));
+            sounds.step(frame as u32 * 67, &contacts, true);
+            let hits = sounds.heard();
+            took += started.elapsed().as_secs_f64();
+            touches = touches.max(contacts.len());
+            heard += hits.len();
+            if !hits.is_empty() {
+                last = frame;
+            }
+            playing.extend(hits.iter().map(|hit| (hit.id, frame + 30)));
+            playing.retain(|&(id, until)| {
+                if !sounds.sounding(id) {
+                    return false;
+                }
+                if frame >= until {
+                    sounds.finished(id);
+                }
+                frame < until
+            });
+            most = most.max(playing.len());
+        }
+        println!(
+            "{heard} heard, {most} at once, the last {:.1} s in; {touches} touches a frame at most, {:.1} us a frame",
+            last as f32 / 60.0,
+            took * 1e6 / 900.0
+        );
+        assert!(heard > 5);
+        assert!(most <= BUDGET);
+        assert!(last < 600, "{last}");
+        assert_eq!(contacts.len(), 0);
+        assert_eq!(sounds.take_counts().0, 0);
     }
 }

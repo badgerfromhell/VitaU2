@@ -29,8 +29,8 @@ pub const DISCOVERY_PORT: u16 = 9999;
 /// LAN lobby number (`.data 0x7FBE04`, 9900), on UDP here.
 pub const SERVER_PORT: u16 = 9900;
 /// The wire's version; a peer on another is refused. 2: the original's
-/// CARSPAM and the games.
-pub const PROTO: u16 = 2;
+/// CARSPAM and the games. 3: Outrun's leader and results.
+pub const PROTO: u16 = 3;
 /// The most a datagram carries (under every path's MTU).
 pub const MAX_DATAGRAM: usize = 1200;
 /// The most messages one datagram carries.
@@ -104,11 +104,11 @@ impl<'a> Reader<'a> {
         let value = f32::from_bits(self.u32()?);
         value.is_finite().then_some(value)
     }
-    /// A fixed-length name: printable ASCII, NUL-padded; anything else is
-    /// a bad datagram.
+    /// A fixed-length name: printable ASCII, NUL-padded, one NUL at the
+    /// least; anything else is a bad datagram.
     pub fn name(&mut self, len: usize) -> Option<String> {
         let raw = self.take(len)?;
-        let end = raw.iter().position(|&b| b == 0).unwrap_or(len);
+        let end = raw.iter().position(|&b| b == 0)?;
         if raw[end..].iter().any(|&b| b != 0)
             || !raw[..end].iter().all(|&b| (0x20..0x7F).contains(&b))
         {
@@ -339,6 +339,10 @@ pub const PASSWORD_LEN: usize = 16;
 /// The most games a LAN server lists: `PC_OL_Lobby.fng`'s 15 rows (ours as
 /// a cap).
 pub const MAX_GAMES: usize = 15;
+/// The last of a room's host states and phases (`net_session::host_state`,
+/// `net_session::Phase`).
+const HOST_STATE_MAX: u8 = 6;
+const PHASE_MAX: u8 = 6;
 /// A car's description: at most four fragments of 1000 bytes
 /// (`tools/research-net`, Q5's caps).
 pub const DESCRIPTION_FRAGMENT: usize = 1000;
@@ -494,6 +498,10 @@ pub struct BitReader<'a> {
 impl<'a> BitReader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
         BitReader { bytes, at: 0 }
+    }
+    /// Past `bits` already read.
+    pub fn skip(&mut self, bits: usize) {
+        self.at += bits;
     }
     pub fn get(&mut self, bits: u32) -> Option<u32> {
         if self.at + bits as usize > self.bytes.len() * 8 {
@@ -792,7 +800,7 @@ impl CarSpam {
             return None;
         }
         let mut r = BitReader::new(bytes);
-        r.get(SPAM_HEADER_BITS as u32)?;
+        r.skip(SPAM_HEADER_BITS);
         let mut spam = CarSpam {
             sim_time: header.sim_time,
             driver: header.driver,
@@ -857,7 +865,7 @@ impl CarSpam {
         }
         if header.mask & CH_CONTROLS != 0 {
             spam.controls = Some(SpamControls {
-                steering: r.get_f32()?,
+                steering: r.get_f32()?.clamp(-1.0, 1.0),
                 gas: q(&mut r, Q_CONTROL)?,
                 brake: q(&mut r, Q_CONTROL)?,
                 handbrake: q(&mut r, Q_CONTROL)?,
@@ -911,8 +919,9 @@ pub struct GameSettings {
     pub max_players: u8,
     /// COLLON (`0x85009A`): car against car on or off.
     pub collisions: bool,
-    /// CCLASS (`0x85008C`): 0 None, 1 Evenly Matched; stored, shown and
-    /// filtered, no race effect.
+    /// CCLASS (`0x85008C`): 0 None, else Evenly Matched, one past the
+    /// host's car's class (1 to 4; ours, the original's search flags name
+    /// the class); stored, shown and filtered, no race effect.
     pub class: u8,
     /// RBRKR (`0x850099`): the style points' nitrous refill.
     pub race_breaker: bool,
@@ -999,7 +1008,13 @@ pub struct RoomState {
     pub deadline_ms: Option<u32>,
     pub members: Vec<RoomMember>,
     pub results: Vec<ResultRow>,
+    /// An outrun's leader, its slot (`lan_outrun`); the last one's winner
+    /// until the next starts, `NO_LEADER` in any other race.
+    pub leader: u8,
 }
+
+/// [`RoomState::leader`] with none.
+pub const NO_LEADER: u8 = 0xFF;
 
 /// What the server tells a player about its game.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1136,6 +1151,17 @@ pub enum Message {
     RestartLoad {
         at_ms: u32,
     },
+    /// 0x0F, canon GETAWAYLEADER: the host's judge has this slot lead the
+    /// outrun, `at_ms` into the race.
+    OutrunLeads {
+        slot: u8,
+        at_ms: u32,
+    },
+    /// 0x10, canon GETAWAYLOST: ... has this slot lose it.
+    OutrunLost {
+        slot: u8,
+        at_ms: u32,
+    },
     Connect(Connect),
     /// 0x21: the server's no, with what it runs.
     Refuse {
@@ -1217,6 +1243,18 @@ fn read_opt_ms(r: &mut Reader) -> Option<Option<u32>> {
     Some((v != u32::MAX).then_some(v))
 }
 
+/// Whether each slot is under `most` and named once.
+fn distinct(slots: impl Iterator<Item = u8>, most: usize) -> bool {
+    let mut seen = 0u32;
+    for slot in slots {
+        if usize::from(slot) >= most || seen & (1 << slot) != 0 {
+            return false;
+        }
+        seen |= 1 << slot;
+    }
+    true
+}
+
 fn bool8(r: &mut Reader) -> Option<bool> {
     match r.u8()? {
         0 => Some(false),
@@ -1280,6 +1318,8 @@ impl Message {
             Message::CStateChange { .. } => 0x0C,
             Message::SStateChange { .. } => 0x0D,
             Message::RestartLoad { .. } => 0x11,
+            Message::OutrunLeads { .. } => 0x0F,
+            Message::OutrunLost { .. } => 0x10,
             Message::Connect(_) => 0x20,
             Message::Refuse { .. } => 0x21,
             Message::Room(_) => 0x22,
@@ -1377,6 +1417,10 @@ impl Message {
                 w.u32(*at_ms);
             }
             Message::RestartLoad { at_ms } => w.u32(*at_ms),
+            Message::OutrunLeads { slot, at_ms } | Message::OutrunLost { slot, at_ms } => {
+                w.u8(*slot);
+                w.u32(*at_ms);
+            }
             Message::Connect(c) => {
                 w.u16(c.proto);
                 w.u32(c.build);
@@ -1454,6 +1498,7 @@ impl Message {
                     w.i32(row.points);
                     w.u8(row.order);
                 }
+                w.u8(room.leader);
             }
             Message::GameNotice { notice, slot, name } => {
                 w.u8(*notice as u8);
@@ -1547,10 +1592,18 @@ impl Message {
             },
             0x0C => Message::CStateChange { state: r.u8()? },
             0x0D => Message::SStateChange {
-                state: r.u8()?,
+                state: r.u8().filter(|&state| state <= HOST_STATE_MAX)?,
                 at_ms: r.u32()?,
             },
             0x11 => Message::RestartLoad { at_ms: r.u32()? },
+            0x0F => Message::OutrunLeads {
+                slot: r.u8()?,
+                at_ms: r.u32()?,
+            },
+            0x10 => Message::OutrunLost {
+                slot: r.u8()?,
+                at_ms: r.u32()?,
+            },
             0x20 => Message::Connect(Connect {
                 proto: r.u16()?,
                 build: r.u32()?,
@@ -1576,6 +1629,9 @@ impl Message {
                         slot: r.u8()?,
                         name: r.name(PLAYER_NAME_LEN)?,
                     });
+                }
+                if !distinct(members.iter().map(|m| m.slot), MAX_PEERS) {
+                    return None;
                 }
                 Message::Room(members)
             }
@@ -1651,7 +1707,21 @@ impl Message {
                         order: r.u8()?,
                     });
                 }
+                // Its readers index by slot: each a slot of the six, held
+                // once, the reader's among them, in a state there is.
+                if !distinct(members.iter().map(|m| m.slot), MAX_SLOTS)
+                    || !distinct(results.iter().map(|r| r.slot), MAX_SLOTS)
+                    || !members.iter().any(|m| m.slot == you)
+                    || host_state > HOST_STATE_MAX
+                    || phase > PHASE_MAX
+                {
+                    return None;
+                }
+                let leader = r
+                    .u8()
+                    .filter(|&l| l == NO_LEADER || usize::from(l) < MAX_SLOTS)?;
                 Message::GameRoom(Box::new(RoomState {
+                    leader,
                     id,
                     settings,
                     locked,
@@ -1756,6 +1826,21 @@ pub fn encode_packet(header: &Header, messages: &[Framed], pad_to: usize) -> Vec
         w.pad_to(pad_to);
     }
     w.bytes
+}
+
+/// The session key a game datagram names, its messages unread; `None` when
+/// it is none of this protocol's. A stranger's is dropped on it alone.
+pub fn peek_key(bytes: &[u8]) -> Option<u32> {
+    let mut r = Reader::new(bytes);
+    let ours = bytes.len() <= MAX_DATAGRAM
+        && r.take(4)? == GAME_MAGIC
+        && r.u8()? == PROTO as u8
+        && r.u8()? == 0;
+    if ours {
+        r.u32()
+    } else {
+        None
+    }
 }
 
 /// Reads a datagram whole or not at all: a frame that does not read, an
@@ -1955,6 +2040,11 @@ mod tests {
                 at_ms: 70_500,
             },
             Message::RestartLoad { at_ms: 5 },
+            Message::OutrunLeads { slot: 1, at_ms: 9 },
+            Message::OutrunLost {
+                slot: 2,
+                at_ms: 61_000,
+            },
             Message::Connect(Connect {
                 proto: PROTO,
                 build: 90,
@@ -2027,6 +2117,7 @@ mod tests {
                     points: 0,
                     order: 1,
                 }],
+                leader: 1,
             })),
             Message::GameNotice {
                 notice: Notice::Disconnected,
@@ -2374,5 +2465,75 @@ mod tests {
         }
         // Single-bit flips in a body mostly still read; garbage never does.
         assert!(read > 0 && read < 1_000_000);
+    }
+
+    /// A room out of its bounds (a server's of our own making never is, a
+    /// hostile one's or a spoiled carry's may be): a slot past the six, one
+    /// seated twice, a reader who is no member, a state there is none of.
+    #[test]
+    fn a_room_out_of_its_bounds_does_not_read() {
+        let room = every_message()
+            .into_iter()
+            .find_map(|m| match m {
+                Message::GameRoom(room) => Some(*room),
+                _ => None,
+            })
+            .unwrap();
+        let reads = |change: &dyn Fn(&mut RoomState)| {
+            let mut room = room.clone();
+            change(&mut room);
+            message_of(&message_bytes(&Message::GameRoom(Box::new(room)))).is_some()
+        };
+        assert!(reads(&|_| {}));
+        assert!(!reads(&|r| {
+            r.you = 200;
+            r.members[0].slot = 200;
+        }));
+        assert!(!reads(&|r| r.you = 0));
+        assert!(!reads(&|r| r.members.clear()));
+        assert!(!reads(&|r| r.members.push(r.members[0].clone())));
+        assert!(!reads(&|r| r.results[0].slot = MAX_SLOTS as u8));
+        assert!(!reads(&|r| r.results.push(r.results[0].clone())));
+        assert!(!reads(&|r| r.host_state = 7));
+        assert!(!reads(&|r| r.phase = 7));
+        let told = |state| {
+            let message = Message::SStateChange { state, at_ms: 0 };
+            message_of(&message_bytes(&message)).is_some()
+        };
+        assert!(told(0) && told(6) && !told(7));
+        let member = |slot| Member {
+            slot,
+            name: "A".into(),
+        };
+        let list = |slots: &[u8]| {
+            let room = Message::Room(slots.iter().map(|&s| member(s)).collect());
+            message_of(&message_bytes(&room)).is_some()
+        };
+        assert!(list(&[0, 3, 15]));
+        assert!(!list(&[0, 16]));
+        assert!(!list(&[0, 3, 3]));
+    }
+
+    /// The steering word is sent raw, any float: read back it is a
+    /// steering, -1 to 1.
+    #[test]
+    fn a_steering_word_is_read_within_its_range() {
+        for (sent, read) in [(0.25, 0.25), (3.0e38, 1.0), (-7.0, -1.0)] {
+            let mut car = spam(1);
+            car.controls.as_mut().unwrap().steering = sent;
+            let raw = RawSpam::encode(&car, false).unwrap();
+            assert_eq!(raw.decode(false).unwrap().controls.unwrap().steering, read);
+        }
+    }
+
+    /// A name's field always ends in the NUL its writer leaves: one filled
+    /// to its last byte read a character longer than any name.
+    #[test]
+    fn a_name_without_its_end_is_refused() {
+        let read = |bytes: &[u8]| Reader::new(bytes).name(4);
+        assert_eq!(read(b"abc\0"), Some("abc".to_string()));
+        assert_eq!(read(b"\0\0\0\0"), Some(String::new()));
+        assert_eq!(read(b"abcd"), None);
+        assert_eq!(read(b"a\0b\0"), None);
     }
 }

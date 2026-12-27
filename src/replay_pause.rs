@@ -280,6 +280,8 @@ mod tests {
         network: crate::traffic_lanes::Network,
         traffic: crate::traffic::Traffic,
         world: HostWorld,
+        /// The racers' steps on helpers, as the runtime's (item 62).
+        pool: Option<crate::fork_join::ForkJoin>,
     }
 
     #[derive(Clone)]
@@ -327,7 +329,7 @@ mod tests {
             let markers = read("nfsu2/TRACKS/ROUTESL4RA/TrackPosMarkersAll.bin")?;
             let free = read("nfsu2/TRACKS/ROUTESL4RA/RoutesFreeRoam.bin")?;
             let paths = read("nfsu2/TRACKS/ROUTESL4RA/PathsFreeRoam.bin")?;
-            let file = Rc::new(crate::ai_route::parse_route_file(&routes).ok()?);
+            let file = std::sync::Arc::new(crate::ai_route::parse_route_file(&routes).ok()?);
             let track = crate::test_track::Track::from_markers(
                 &crate::test_track::parse_markers(&markers),
                 4001,
@@ -344,7 +346,7 @@ mod tests {
                     slot,
                     name,
                     Mode::Circuit,
-                    Rc::clone(&file),
+                    std::sync::Arc::clone(&file),
                     grid,
                     [0.9, 2.2],
                     &normalisers,
@@ -379,6 +381,7 @@ mod tests {
                     seconds: 0.0,
                     frame: 0,
                 },
+                pool: None,
             })
         }
 
@@ -424,8 +427,15 @@ mod tests {
             world.seconds += seconds;
             let t = world.seconds;
             let (stage, countdown) = if t < 3.0 { (3, 3.0 - t) } else { (4, 3.0 - t) };
-            for racer in &mut world.racers {
-                racer.frame(seconds, t, stage, countdown, &self.ground);
+            let ground = &self.ground;
+            match &self.pool {
+                Some(pool) => pool.each(&mut world.racers, &|_, racer| {
+                    racer.frame(seconds, t, stage, countdown, ground)
+                }),
+                None => world
+                    .racers
+                    .iter_mut()
+                    .for_each(|racer| racer.frame(seconds, t, stage, countdown, ground)),
             }
             let [vx, vy] = world.car.world_velocity();
             let player = crate::traffic::Player {
@@ -560,7 +570,9 @@ mod tests {
     /// A race paused at 40 s for a replay from the pause runs on, frame for
     /// frame, as one never paused: the player's car, the racers, the
     /// traffic and the clocks bit for bit, the recording's bytes and its
-    /// snapshots the same; and the replay's frames are the race's.
+    /// snapshots the same; and the replay's frames are the race's. The one
+    /// paused, live and in its replays, has its racers on helpers, the one
+    /// it is held to in their order (item 62).
     #[test]
     fn a_race_resumed_after_a_replay_is_the_race_never_paused() {
         let Some(mut never) = HostRace::new() else {
@@ -568,6 +580,11 @@ mod tests {
             return;
         };
         let mut paused = HostRace::new().unwrap();
+        paused.pool = Some(crate::fork_join::ForkJoin::new(
+            2,
+            crate::fork_join::HELPER_STACK,
+            std::sync::Arc::new(|_| {}),
+        ));
         const FRAMES: u32 = 30 * 70;
         let pause_at = 30 * 40;
         // The race never paused, every frame's digest kept.

@@ -123,6 +123,16 @@ pub enum Tap {
     Right,
     /// A key's words: these menu bits pressed (`key_bits`).
     Key(u32),
+    /// A key on a row of its own (a tuning slider's arrows and Tip): the
+    /// row made current, then these menu bits pressed, as the mouse's move
+    /// and press do there (`0x52D9F0`, `0x565050`).
+    RowKey {
+        index: usize,
+        bits: u32,
+    },
+    /// A list's column head, by its column's number (the LAN lobby's,
+    /// `lan_screens::Column`).
+    Head(u8),
 }
 
 /// The rect of everything drawn of `names`' objects in `package`.
@@ -233,6 +243,8 @@ pub enum Step {
     Accept,
     /// A key's menu bits.
     Key(u32),
+    /// A column's head pressed.
+    Head(u8),
 }
 
 /// The inputs a tap asks of a screen whose selection is `selected`, its
@@ -243,6 +255,16 @@ pub fn steps(tap: Tap, selected: usize, across: bool) -> Vec<Step> {
         Tap::Left => vec![Step::Left],
         Tap::Right => vec![Step::Right],
         Tap::Key(bits) => vec![Step::Key(bits)],
+        Tap::RowKey { index, bits } => {
+            let row = Tap::Row {
+                index,
+                accept: false,
+            };
+            let mut out = steps(row, selected, across);
+            out.push(Step::Key(bits));
+            out
+        }
+        Tap::Head(column) => vec![Step::Head(column)],
         Tap::Row { index, accept } => {
             let (back, on) = if across {
                 (Step::Left, Step::Right)
@@ -334,6 +356,20 @@ pub struct Rows {
     pub axis: Axis,
 }
 
+/// The whole panel, for a screen that takes a tap anywhere.
+pub const EVERYWHERE: [f32; 4] = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
+
+impl Rows {
+    /// A screen whose tap is one press wherever it lands.
+    pub fn everywhere(tap: Tap) -> Rows {
+        Rows {
+            targets: vec![(EVERYWHERE, tap)],
+            selected: 0,
+            axis: Axis::Across,
+        }
+    }
+}
+
 /// Screens drawn in a frame are a few; past this the oldest goes.
 const FRAME_SCREENS: usize = 8;
 
@@ -342,9 +378,14 @@ thread_local! {
 }
 
 /// `package`'s rows once its quads are built, when a row drawer laid them
-/// out (`crate::feng::touch_layout`): kept for [`take_frame`].
+/// out (`crate::feng::touch_layout`): kept for [`take_frame`]. A question
+/// holds the input while it is up (`0x5541C0`), so the rows of the screens
+/// drawn under it go: a tap beside its box stepped the menu's row into it.
 pub fn capture(package: &Package, quads: &[Quad]) {
     use crate::feng::touch_layout;
+    if crate::help_bar::is_dialog(&package.name) {
+        FRAME.with(|frame| frame.borrow_mut().clear());
+    }
     for layout in touch_layout::take(package) {
         let rows = rows_of(package, quads, layout);
         FRAME.with(|frame| {
@@ -455,7 +496,7 @@ fn rows_of(package: &Package, quads: &[Quad], layout: crate::feng::touch_layout:
             first,
             count,
             selected,
-            accept,
+            key: bits,
         } => {
             let mut targets = Vec::new();
             for n in 1..=64 {
@@ -468,7 +509,7 @@ fn rows_of(package: &Package, quads: &[Quad], layout: crate::feng::touch_layout:
                     continue;
                 }
                 if let Some(rect) = objects_rect(package, quads, &names) {
-                    targets.push((rect, Tap::Row { index, accept }));
+                    targets.push((rect, Tap::RowKey { index, bits }));
                 }
             }
             Rows {
@@ -537,6 +578,32 @@ fn rows_of(package: &Package, quads: &[Quad], layout: crate::feng::touch_layout:
                 targets,
                 selected,
                 axis: Axis::Down,
+            }
+        }
+        Layout::Strip {
+            stem,
+            selected,
+            arrows,
+        } => {
+            let mut targets = hash_targets(
+                package,
+                quads,
+                &[(&arrows[..1], Tap::Left), (&arrows[1..], Tap::Right)],
+            );
+            targets.extend(slots(stem).into_iter().map(|(rect, tap)| match tap {
+                Tap::Row { index, .. } => (
+                    rect,
+                    Tap::Row {
+                        index,
+                        accept: index == selected,
+                    },
+                ),
+                tap => (rect, tap),
+            }));
+            Rows {
+                targets,
+                selected,
+                axis: Axis::Across,
             }
         }
         Layout::Keys { keys } => Rows {
@@ -619,6 +686,24 @@ pub fn hash_keys(package: &Package, keys: &[(u32, u32)]) -> Vec<(u32, u32)> {
         .collect()
 }
 
+/// Lays out a screen's two arrows, `left` and `right` each by any of its
+/// hashes, as its LEFT and RIGHT: the only things the PC's mouse has on it.
+/// A hidden arrow draws nothing and takes no tap.
+pub fn lay_out_arrows(package: &Package, left: &[u32], right: &[u32]) {
+    use crate::pad_bindings::MenuAction;
+    let keys: Vec<(u32, u32)> = left
+        .iter()
+        .map(|&hash| (hash, MenuAction::Left.button()))
+        .chain(right.iter().map(|&hash| (hash, MenuAction::Right.button())))
+        .collect();
+    crate::feng::touch_layout::set(
+        package,
+        crate::feng::touch_layout::Rows::Keys {
+            keys: hash_keys(package, &keys),
+        },
+    );
+}
+
 /// The rows captured since the last call, in the order drawn.
 pub fn take_frame() -> Vec<Rows> {
     FRAME.with(|frame| std::mem::take(&mut *frame.borrow_mut()))
@@ -669,7 +754,10 @@ pub fn grid_steps(tap: Tap, selected: usize, columns: usize) -> Vec<Step> {
 }
 
 /// The objects of `package` with each of `hashes`, as drawn, a target for
-/// `tap`: a question's buttons, found by their hashes.
+/// `tap`: a question's buttons, found by their hashes. A hash naming a group
+/// takes what the group holds: a question's box (`BOX1`) draws nothing
+/// itself, its middle and two ends do, and without them only the word on it
+/// took a finger (runs 0432 and 0433: Quit's Yes missed eight times).
 pub fn hash_targets(
     package: &Package,
     quads: &[Quad],
@@ -680,6 +768,7 @@ pub fn hash_targets(
         .filter_map(|&(hashes, tap)| {
             (0..package.objects.len())
                 .filter(|&at| hashes.contains(&package.objects[at].hash))
+                .flat_map(|at| subtree(package, at))
                 .filter_map(|at| object_rect(quads, at))
                 .reduce(|[l, t, r, b], [l2, t2, r2, b2]| {
                     [l.min(l2), t.min(t2), r.max(r2), b.max(b2)]
@@ -687,6 +776,35 @@ pub fn hash_targets(
                 .map(|rect| (rect, tap))
         })
         .collect()
+}
+
+/// The bounds of the objects of `package` with any of `hashes` and of all
+/// under them, as drawn: a row whose bar or button is a group of pieces.
+pub fn hashes_rect(package: &Package, quads: &[Quad], hashes: &[u32]) -> Option<[f32; 4]> {
+    (0..package.objects.len())
+        .filter(|&at| hashes.contains(&package.objects[at].hash))
+        .flat_map(|at| subtree(package, at))
+        .filter_map(|at| object_rect(quads, at))
+        .reduce(|[l, t, r, b], [l2, t2, r2, b2]| [l.min(l2), t.min(t2), r.max(r2), b.max(b2)])
+}
+
+/// `rect` at least `height` tall, about its middle: a list's row of text
+/// to its row's pitch.
+pub fn at_least_tall(rect: [f32; 4], height: f32) -> [f32; 4] {
+    let (middle, half) = (
+        (rect[1] + rect[3]) * 0.5,
+        ((rect[3] - rect[1]).max(height)) * 0.5,
+    );
+    [rect[0], middle - half, rect[2], middle + half]
+}
+
+/// The box of the port's own notices over the boot menu (the save's report
+/// and the shader compiler's, ours), `lines` of text, on the screen in its
+/// pixels: a tap on it closes it, as X and CIRCLE do.
+pub fn notice_box(lines: usize) -> [f32; 4] {
+    let height = 40.0 + 22.0 * lines as f32;
+    let top = ((544.0 - height) / 2.0).max(8.0);
+    [24.0, top, 936.0, top + height]
 }
 
 /// A front panel report's point on the screen, in its pixels.
@@ -773,6 +891,8 @@ pub fn step_bits(step: Step) -> u32 {
         Step::Right => MenuAction::Right.button(),
         Step::Accept => MenuAction::Accept.button(),
         Step::Key(bits) => bits,
+        // The front end's alone: no key does it.
+        Step::Head(_) => 0,
     }
 }
 
@@ -812,18 +932,35 @@ pub mod message {
     pub const PARTS_BUTTON: u32 = 0xC539_A4B0;
 }
 
+/// The tuning pages' Tip on the pad: SELECT, which their help bar leaves
+/// free (it has no Quit Game, SELECT's elsewhere). The original's button
+/// for it is the pad's fifth, which the Vita has none of (ours).
+pub const TIP: u32 = crate::pad_bindings::CTRL_SELECT;
+
 /// A pad message as the port's menus take it: the bits of
 /// `pad_bindings::MenuAction::button`, whatever the menu bindings are.
-/// `PAD_BUTTON0` and `PAD_BUTTON4` have no Vita control in the port (no
-/// Reset Keys To Default, no tuning Tip), so 0.
+/// `PAD_BUTTON4`, the tuning pages' Tip, is SELECT ([`TIP`]). `PAD_BUTTON0`
+/// has no Vita control in the port (no Reset Keys To Default), so 0.
 pub fn menu_bits(message: u32) -> u32 {
     use crate::pad_bindings::MenuAction;
     match message {
         message::ACCEPT | message::PAD_ACCEPT => MenuAction::Accept.button(),
         message::PAD_BACK => MenuAction::Back.button(),
         message::PAD_BUTTON1 | message::PARTS_BUTTON => MenuAction::Option.button(),
+        message::PAD_BUTTON4 => TIP,
         _ => 0,
     }
+}
+
+/// The middle of the target that is the key `bits`, on a screen just
+/// captured: for the screens' own tests.
+#[cfg(test)]
+pub(crate) fn key_at(drawn: &[Rows], bits: u32) -> Option<[f32; 2]> {
+    drawn
+        .iter()
+        .flat_map(|rows| &rows.targets)
+        .find(|(_, tap)| *tap == Tap::Key(bits))
+        .map(|(rect, _)| [(rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5])
 }
 
 #[cfg(test)]
@@ -987,6 +1124,58 @@ mod tests {
         assert!(parts.iter().all(|&part| part < 12), "{parts:?}");
     }
 
+    /// A list over an icon row (the decals', the Car Specialties shop's):
+    /// the list's rows take the tap, the icons behind it none. A tap on one
+    /// stepped the list nowhere and accepted the part it stood on.
+    #[test]
+    fn the_icons_behind_a_list_take_no_tap() {
+        use crate::feng::rest_check::{fonts_and_strings, package};
+        use crate::feng::{self, touch_layout};
+        let Some((fonts, strings)) = fonts_and_strings() else {
+            return;
+        };
+        for (rows, list) in [
+            ("UI_DecalMain.fng", "UI_DecalsOverlay.fng"),
+            ("UI_ICEMAIN.fng", "UI_IcePartsOverlay.fng"),
+            ("UI_CustomNeonMain.fng", "UI_NeonPartsOverlay.fng"),
+        ] {
+            let (Some(rows), Some(list)) = (
+                package("FRONTEND/FrontB.lzc", rows),
+                package("FRONTEND/FrontB.lzc", list),
+            ) else {
+                return;
+            };
+            let icons = vec![
+                feng::IconRow {
+                    icon: 0x745E_E753,
+                    label: "Row".to_string(),
+                };
+                3
+            ];
+            let across = |covered| {
+                take_frame();
+                let changes = feng::icon_screen(&rows, &icons, 1, 0.0, None, 0.0);
+                if covered {
+                    touch_layout::cover(&rows);
+                }
+                capture(&rows, &feng::quads(&rows, &changes, &fonts, &strings));
+                let view = feng::PartsBrowser {
+                    parts: Some((4, 2, 0.0)),
+                    ..Default::default()
+                };
+                let changes = feng::parts_browser(&list, &view, 0.0);
+                capture(&list, &feng::quads(&list, &changes, &fonts, &strings));
+                take_frame()
+                    .iter()
+                    .filter(|rows| !rows.targets.is_empty())
+                    .map(|rows| (rows.axis, rows.selected))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(across(false), [(Axis::Across, 1), (Axis::Down, 2)]);
+            assert_eq!(across(true), [(Axis::Down, 2)], "{}", list.name);
+        }
+    }
+
     /// A question's two buttons as drawn, a list by its slots' stems, and
     /// the layouts kept apart by package and kind.
     #[test]
@@ -1033,6 +1222,22 @@ mod tests {
             ]
         );
         let centre = |r: [f32; 4]| [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
+        // The whole box takes the finger, not the word on it alone: the taps
+        // runs 0433 and the public build's missed.
+        for (rect, _) in &drawn[0].targets {
+            assert!(
+                rect[2] - rect[0] > 250.0 && rect[3] - rect[1] > 38.0,
+                "{rect:?}"
+            );
+        }
+        let at = |point| tap(&drawn, point).map(|(tap, _)| tap);
+        for x in [188.0, 195.0, 200.0, 206.0, 237.0] {
+            for y in [299.0, 303.0, 314.0, 329.0] {
+                assert_eq!(at([x, y]), Some(taps[0]), "{x} {y}");
+            }
+        }
+        assert_eq!(at([488.0, 305.0]), Some(taps[1]));
+        assert_eq!(at([188.0, 370.0]), None);
         let (_, walk) = tap(&drawn, centre(drawn[0].targets[0].0)).expect("Yes");
         assert_eq!(walk, vec![Step::Left, Step::Accept]);
 
@@ -1061,7 +1266,7 @@ mod tests {
                 first: 1,
                 count: 5,
                 selected: 2,
-                accept: true,
+                key: TIP,
             },
         );
         touch_layout::set(&list, Layout::Keys { keys: Vec::new() });
@@ -1076,7 +1281,7 @@ mod tests {
             .targets
             .iter()
             .filter_map(|(_, tap)| match tap {
-                Tap::Row { index, .. } => Some(*index),
+                Tap::RowKey { index, bits: TIP } => Some(*index),
                 _ => None,
             })
             .collect();
@@ -1340,6 +1545,21 @@ mod tests {
         assert!(take_frame().is_empty());
     }
 
+    /// A key on a row walks to the row and presses there.
+    #[test]
+    fn a_rows_key_walks_to_it_first() {
+        let tap = Tap::RowKey {
+            index: 3,
+            bits: TIP,
+        };
+        assert_eq!(
+            steps(tap, 1, false),
+            vec![Step::Down, Step::Down, Step::Key(TIP)]
+        );
+        assert_eq!(steps(tap, 3, false), vec![Step::Key(TIP)]);
+        assert_eq!(step_bits(Step::Key(TIP)), TIP);
+    }
+
     #[test]
     fn the_messages_are_the_menus_buttons() {
         assert_eq!(menu_bits(message::ACCEPT), CTRL_CROSS);
@@ -1348,7 +1568,8 @@ mod tests {
         assert_eq!(menu_bits(message::PAD_BUTTON1), CTRL_SQUARE);
         assert_eq!(menu_bits(message::PARTS_BUTTON), CTRL_SQUARE);
         assert_eq!(menu_bits(message::PAD_BUTTON0), 0);
-        assert_eq!(menu_bits(message::PAD_BUTTON4), 0);
+        assert_eq!(menu_bits(message::PAD_BUTTON4), TIP);
+        assert_eq!(TIP, crate::pad_bindings::CTRL_SELECT);
         // The names' hashes.
         let hash = |name: &str| {
             name.bytes().fold(u32::MAX, |h, c| {
@@ -1476,5 +1697,54 @@ mod tests {
         let keys = |rows: &Rows| -> Vec<Tap> { rows.targets.iter().map(|&(_, tap)| tap).collect() };
         assert_eq!(keys(&drawn[0]), vec![Tap::Key(CTRL_RIGHT)]);
         assert_eq!(keys(&drawn[1]), vec![Tap::Key(CTRL_DOWN)]);
+    }
+
+    /// A question over a screen takes every tap: the rows drawn under it
+    /// are gone, whether or not it lays out any of its own.
+    #[test]
+    fn a_question_blocks_the_screen_under_it() {
+        use crate::feng::rest_check::{fonts_and_strings, package};
+        use crate::feng::{icon_screen, IconRow};
+        let Some((fonts, strings)) = fonts_and_strings() else {
+            return;
+        };
+        let bundle = "FRONTEND/FrontB.lzc";
+        let main = package(bundle, "UI_Main.fng").expect("the main menu");
+        let dialog = package(bundle, "GenericDialog_SMALL.fng").expect("the question");
+        let _ = take_frame();
+        let icons: Vec<IconRow> = (0..3)
+            .map(|k| IconRow {
+                icon: k,
+                label: format!("{k}"),
+            })
+            .collect();
+        let changes = icon_screen(&main, &icons, 0, 0.0, None, 0.0);
+        capture(
+            &main,
+            &crate::feng::quads(&main, &changes, &fonts, &strings),
+        );
+        let under = FRAME.with(|frame| frame.borrow().clone());
+        assert!(
+            under.iter().any(|rows| !rows.targets.is_empty()),
+            "{under:?}"
+        );
+        capture(
+            &dialog,
+            &crate::feng::quads(&dialog, &crate::feng::Changes::default(), &fonts, &strings),
+        );
+        assert_eq!(take_frame(), Vec::new());
+    }
+
+    /// The notices' box: on the panel at any length, about its middle, a tap
+    /// in it on it and one above it not.
+    #[test]
+    fn a_notice_is_tapped_in_its_box() {
+        for lines in 1..=21 {
+            let rect = notice_box(lines);
+            assert!(rect[1] >= 8.0 && rect[3] <= 536.0, "{lines}: {rect:?}");
+            assert!(inside(rect, [480.0, 272.0]), "{lines}: {rect:?}");
+            assert!(!inside(rect, [480.0, rect[1] - 1.0]));
+            assert!(!inside(rect, [10.0, 272.0]));
+        }
     }
 }

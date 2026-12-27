@@ -117,8 +117,8 @@ pub enum Goal {
     /// Goal 5 (`0x4285A0(target)`, vtable `0x784B58`): an outrun's chaser of
     /// `target`, the leader: the road goal's candidates, JustDrive by
     /// default (`0x42D6F0`, `0x4269E0`); the through road only (`0x41BDA0`).
-    /// Its hook `0x41E540`, which pins the leader's way through the
-    /// junctions, is not built (`S13_STEP2.md` B1).
+    /// Its hook `0x41E540` pins the leader's way through the junctions
+    /// (`ai_chase`, called in `chase_hook`).
     Chase { target: i32 },
     /// Goal 11 (`0x40CB80`, vtable `0x784968`): past the finish. Its
     /// `+0x38` (`0x402780`) only calls `+0x3C` (`0x427060`), Stop driving,
@@ -1045,33 +1045,94 @@ fn predicted(o: &Other, own: bool) -> act::Predicted {
     }
 }
 
-/// `0x4275E0`: the first collision of `me` along `path` with `other` along
-/// its own, within the horizon; the time, `None` for none.
-pub fn obstruction(me: &Other, path: &[[f32; 3]], other: &Other, horizon: f32) -> Option<f64> {
-    let own = predicted(me, true);
-    let them = predicted(other, false);
-    let setup = act::obstruction_setup(&own, &them, path, &other.path);
+/// The planning racer as `0x4275E0` reads it, whatever path it tries.
+struct Planner<'a> {
+    me: &'a Other,
+    predicted: act::Predicted,
+    axis: [f64; 2],
+    accel: f64,
+}
+
+impl<'a> Planner<'a> {
+    fn new(me: &'a Other) -> Self {
+        Self {
+            me,
+            predicted: predicted(me, true),
+            axis: axis_of(me.heading_word()),
+            // `0x5EC3A0`: the acceleration along the heading.
+            accel: f(c(me.accel[0]) * c(me.heading[0])
+                + c(me.accel[1]) * c(me.heading[1])
+                + c(me.accel[2]) * c(me.heading[2])),
+        }
+    }
+}
+
+/// A car in the way as `0x4275E0` reads it: its own path or the one
+/// predicted for it, the same for every path the racer tries (ours, item 62:
+/// predicted once, not once a path).
+struct Obstacle<'a> {
+    id: i32,
+    path: std::borrow::Cow<'a, [[f32; 3]]>,
+    mover: act::Mover,
+}
+
+impl<'a> Obstacle<'a> {
+    fn new(planner: &Planner, other: &'a Other) -> Self {
+        let side = act::other_side(
+            planner.predicted.controller_kind,
+            &predicted(other, false),
+            &other.path,
+        );
+        Self {
+            id: other.id,
+            mover: act::Mover {
+                position: [c(other.position[0]), c(other.position[1])],
+                speed: side.speed,
+                velocity: [c(other.velocity[0]), c(other.velocity[1])],
+                axis: axis_of(other.heading_word()),
+                extent: half_extents(other.bounds.as_ref(), side.scale),
+                // `0x60BE30`.
+                accel: other_acceleration(other.velocity, other.accel),
+            },
+            path: side.path,
+        }
+    }
+
+    /// The cars of the rows that can obstruct the racer, in the rows' order.
+    fn among<'b>(
+        planner: &'b Planner<'b>,
+        context: &'b Context,
+        objects: &'a [Other],
+    ) -> impl Iterator<Item = Obstacle<'a>> + 'b
+    where
+        'a: 'b,
+    {
+        context.rows.iter().filter_map(move |row| {
+            let object = objects.iter().find(|o| o.id == row.id)?;
+            eligible(context, row, planner.me.id, object).then(|| Obstacle::new(planner, object))
+        })
+    }
+}
+
+/// `0x4275E0`: the first collision of the racer along `path` with `other`
+/// along its own, within the horizon; the time, `None` for none.
+fn obstruction(
+    planner: &Planner,
+    path: &[[f32; 3]],
+    other: &Obstacle,
+    horizon: f32,
+) -> Option<f64> {
+    let me = planner.me;
+    let side = act::own_side(&planner.predicted, path);
     let a = act::Mover {
         position: [c(me.position[0]), c(me.position[1])],
-        speed: setup.speeds[0],
+        speed: side.speed,
         velocity: [c(me.velocity[0]), c(me.velocity[1])],
-        axis: axis_of(me.heading_word()),
-        extent: half_extents(me.bounds.as_ref(), setup.scales[0]),
-        // `0x5EC3A0`: the acceleration along the heading.
-        accel: f(c(me.accel[0]) * c(me.heading[0])
-            + c(me.accel[1]) * c(me.heading[1])
-            + c(me.accel[2]) * c(me.heading[2])),
+        axis: planner.axis,
+        extent: half_extents(me.bounds.as_ref(), side.scale),
+        accel: planner.accel,
     };
-    let b = act::Mover {
-        position: [c(other.position[0]), c(other.position[1])],
-        speed: setup.speeds[1],
-        velocity: [c(other.velocity[0]), c(other.velocity[1])],
-        axis: axis_of(other.heading_word()),
-        extent: half_extents(other.bounds.as_ref(), setup.scales[1]),
-        // `0x60BE30`.
-        accel: other_acceleration(other.velocity, other.accel),
-    };
-    let (hit, time) = act::predict_points(&setup.path_a, &setup.path_b, &a, &b, c(horizon));
+    let (hit, time) = act::predict_points(&side.path, &other.path, &a, &other.mover, c(horizon));
     hit.then_some(time)
 }
 
@@ -1100,21 +1161,32 @@ pub fn first_obstruction(
     if path.is_empty() || path.len() > 20 {
         return None;
     }
+    let planner = Planner::new(me);
     let mut best: Option<(i32, f32)> = None;
-    for row in &context.rows {
-        let Some(object) = objects.iter().find(|o| o.id == row.id) else {
-            continue;
-        };
-        if !eligible(context, row, me.id, object) {
-            continue;
-        }
-        if let Some(time) = obstruction(me, path, object, horizon) {
+    for other in Obstacle::among(&planner, context, objects) {
+        if let Some(time) = obstruction(&planner, path, &other, horizon) {
             if best.is_none_or(|(_, t)| time < c(t)) {
-                best = Some((row.id, time as f32));
+                best = Some((other.id, time as f32));
             }
         }
     }
     best
+}
+
+/// Whether [`first_obstruction`] finds none, over cars made once: an
+/// obstruction is always within the horizon, so the first found answers, and
+/// the car it was with is asked first of the next path.
+fn unobstructed(planner: &Planner, others: &mut [Obstacle], path: &[[f32; 3]]) -> bool {
+    if path.is_empty() || path.len() > 20 {
+        return true;
+    }
+    let hit = others
+        .iter()
+        .position(|other| obstruction(planner, path, other, HORIZON).is_some());
+    if let Some(hit) = hit {
+        others.swap(0, hit);
+    }
+    hit.is_none()
 }
 
 /// `0x428DF0`'s acceptance: planned, and nothing hit or hit past the
@@ -1436,7 +1508,9 @@ fn departure(
         ) else {
             return 0;
         };
-        let (a, b) = if forward { (a, b) } else { (b, a) };
+        // The lateral is on the node's own tangent here (`0x40E261`), not on
+        // the racer's way, so the widths stand as filed whichever way it
+        // runs (`+0x14` at `0x40E22A`, `+0x16` at `0x40E23C`).
         act::departure_slow(f(current), ahead, a, b, flag, first_dot).code
     }
 }
@@ -1688,6 +1762,7 @@ impl Racer {
 
     /// `0x420D40` for a request into a path of the action's.
     fn plan_request(&mut self, frame: &Frame, request: &Request) -> Option<Path> {
+        self.work.paths += 1;
         let row = self.own_row(frame)?;
         Some(ai_route::plan_copy(
             &mut self.route,
@@ -1936,8 +2011,12 @@ impl Racer {
         }
         // 2: I just got hit! (`0x403320`): a car of the race touching,
         // once past the start's gate unless the track's group is 1
-        // (`*0x883DAC + 0xF6`). `0x40D5C0`'s lamps and horn at a human
-        // hitter are not built.
+        // (`*0x883DAC + 0xF6`). The original also asks a pulse of the
+        // lamps and the horn at a human hitter (`0x40D5C0` into
+        // `0x5EC160`), but the pulse runs only while the car's byte
+        // `+0x925` is set (`0x5F6190`) and nothing sets it: its writes are
+        // all of 0 (`0x5F61D1`, `0x5F629C`, `0x6045B3`). So no racer of
+        // the original's answers a hit with either, and none does here.
         if current != HIT
             && priority <= HIT_SCORE
             && (frame.s.track_group == 1 || !frame.s.start_gate)
@@ -2338,8 +2417,10 @@ impl Racer {
         action.catchup = true;
     }
 
-    /// `0x42B340`: JustDrive's plan, the road's default request kept when
-    /// its plan is clear.
+    /// `0x42B340`: JustDrive's plan. It asks for the lane's own line (lane
+    /// 0, 0 m off it) whatever the racer's request was, and takes it when
+    /// that way is clear for 3 s (`0x428DF0`), its path the action's; else
+    /// it plans the request it has.
     fn drive_plan(&mut self, frame: &Frame) -> Option<Path> {
         let rows: Vec<act::AheadRow> = match self.context.active {
             Some(active) => self.context.rows[..active]
@@ -2354,29 +2435,27 @@ impl Racer {
         let active_coordinate = self.context.own().map_or(0.0, |row| row.coord);
         // The action's words: `+4` the target lateral, `+8` the slope.
         let current = (self.request.lane, self.request.offset, self.request.slope);
-        let first = act::default_plan(&rows, active_coordinate, current, frame.street, false);
+        // The request were its plan clear: the line's, not the current one.
+        let first = act::default_plan(&rows, active_coordinate, current, frame.street, true);
         let desired = Request {
             lane: 0,
             offset: first.request.1,
             slope: first.request.2,
         };
-        let mut path = None;
-        let accepted = first.attempt && {
-            let (ok, planned, _) = self.plan_clear(frame, &desired);
-            if ok {
-                path = planned;
+        if first.attempt {
+            let (clear, planned, _) = self.plan_clear(frame, &desired);
+            if clear {
+                self.request = desired;
+                self.stamp = 0;
+                return planned;
             }
-            ok
-        };
-        if accepted || self.request.lane != 0 {
+        }
+        if self.request.lane != 0 {
             self.request = desired;
             self.stamp = 0;
         }
         let request = self.request;
-        if let Some(planned) = self.plan_request(frame, &request) {
-            path = Some(planned);
-        }
-        path
+        self.plan_request(frame, &request)
     }
 
     /// Drive at offset's execution (`0x42BC50`): close to its place, `param`
@@ -2840,6 +2919,16 @@ impl Racer {
         };
         let step = f(((upper - lower) * c(t::STILL)).max(1.0));
         let original = c(request.offset);
+        // What the trials share, once: the path kept, the cars about.
+        let row = self.own_row(frame);
+        let trials = row.map(|row| {
+            let (route, network) = (&self.route, frame.network);
+            ai_route::Trials::new(route, network, &row, lane, &frame.plan, &frame.modes)
+        });
+        let planner = Planner::new(&frame.me);
+        let mut others: Vec<Obstacle> =
+            Obstacle::among(&planner, &self.context, frame.s.others).collect();
+        let mut path_tried = Path::default();
         let mut gain = c(t::DEFAULT_OFFSET);
         while gain <= c(t::AVOID_GAIN_MAX) {
             let mut distance = step;
@@ -2863,11 +2952,15 @@ impl Racer {
                         offset: f(offset) as f32,
                         slope: gain as f32,
                     };
-                    let (clear, planned, _) = self.plan_clear(frame, &trial);
-                    if clear {
+                    let Some(trials) = &trials else {
+                        continue;
+                    };
+                    self.work.paths += 1;
+                    trials.plan(&trial, &mut path_tried);
+                    if unobstructed(&planner, &mut others, &path_tried.nodes) {
                         self.request = trial;
                         self.stamp = 0;
-                        return (true, planned);
+                        return (true, Some(path_tried));
                     }
                 }
                 distance = f(distance + step);
@@ -3119,7 +3212,7 @@ impl Racer {
         // `0x42AF40`: goal 5's hook (`0x420910` into `0x41E540`, S13): in
         // an outrun, a racer chasing pins the leader's way (`ai_chase`).
         if let (Some(Goal::Chase { target }), 7) = (self.goal, s.race_type) {
-            self.chase_hook(world.network, car, s, target);
+            self.chase_hook(world.network, world.roads, car, s, target);
         }
         // `0x42AF45`: the connection cache's cleanup (N57b B16).
         self.cache_cleanup(world.endpoints);
@@ -3885,6 +3978,75 @@ mod tests {
         assert_ne!(racer.choose(&frame, ABSENT, -1, 30.0).kind, AVOID);
     }
 
+    /// JustDrive (`0x42B340`) takes the racer back to its lane's line from
+    /// the lateral a pass or a hit left it asking for: lane 0, 0 m off it, at
+    /// 0.05 m a metre (0.2 on Street X), once that way is clear for 3 s. With
+    /// a slow traffic car on the line ahead, it keeps the lateral it has.
+    #[test]
+    fn just_drive_returns_to_the_line_when_it_is_clear() {
+        let Some(tuning) = tuning() else {
+            return;
+        };
+        let collection = straight_collection();
+        let me = car(1, 20.0, 26.0, 2);
+        let rcar = RacerCar {
+            position: me.position,
+            ..racer_car(26.0)
+        };
+        let network = Network::new();
+        let now = 30 * 4000;
+        let aside = Request {
+            lane: 0,
+            offset: 3.0,
+            slope: 0.25,
+        };
+        let line = |slope| Request {
+            lane: 0,
+            offset: 0.0,
+            slope,
+        };
+        for (blocked, street, wanted) in [
+            (false, false, line(0.05)),
+            (false, true, line(0.2)),
+            (true, false, aside),
+        ] {
+            let mut objects = vec![me.clone()];
+            if blocked {
+                objects.push(car(100, 50.0, 5.0, 3));
+            }
+            let s = Surroundings {
+                others: &objects,
+                me: 1,
+                position: rcar.position,
+                up: [0.0, 0.0, 1.0],
+                wheels: 4,
+                race_type: 1,
+                started: Some(30.0),
+                ..Surroundings::default()
+            };
+            let frame = Frame {
+                network: &network,
+                car: &rcar,
+                plan: rcar.plan_car(),
+                modes: RaceModes::default(),
+                street,
+                now,
+                tick: now as u32,
+                s: &s,
+                me: me.clone(),
+                tuning: &tuning,
+            };
+            let mut racer = Racer::new(9, 1.0, 0x1234_5678);
+            racer.context = context_rows(&collection, &objects, &me, 0, None);
+            racer.route.collection = collection.clone();
+            racer.request = aside;
+            let mut action = Action::drive(now);
+            racer.execute_drive(&frame, &mut action);
+            assert_eq!(racer.request, wanted, "blocked {blocked} street {street}");
+            assert!(action.path.is_some_and(|path| !path.nodes.is_empty()));
+        }
+    }
+
     fn tuning() -> Option<crate::ai_pace::AiTuning> {
         let globalb = std::fs::read("../nfsu2/GLOBAL/GLOBALB.BUN").ok()?;
         crate::ai_pace::AiTuning::from_globalb(&globalb)
@@ -3925,6 +4087,72 @@ mod tests {
             model_flag: false,
             mover: 3,
             participant: false,
+        }
+    }
+
+    /// `0x40DF50` for a car standing across a road 10 m wide on its first
+    /// side (`+0x14`) and 3 m on its second (`+0x16`): 2 m ahead of it is
+    /// off the road past the one or the other by where it stands, whichever
+    /// way its race runs. At speed the lateral is on the racer's own way
+    /// and the widths change sides with it. The codes are the original's
+    /// own for these cars.
+    #[test]
+    fn a_standing_car_leaves_its_road_at_the_roads_own_widths() {
+        let node = |x: f32| crate::ai_planner::Node {
+            xy: [x, 0.0],
+            coord: 0.0,
+            flags: 0,
+            length: 10 * 256,
+            height: 0,
+            widths: [10 * 256, 3 * 256],
+            direction: [32767, 0],
+            connections: [0xFFFF, 0xFFFF],
+            slopes: [0, 0],
+            lanes: [0; 10],
+            speeds: [30; 10],
+        };
+        let network: Network = [(
+            0,
+            crate::ai_collection::Segment {
+                nodes: vec![node(-10.0), node(0.0)],
+                connections: Default::default(),
+                availability: vec![1; 2],
+                flags: 0,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let leaves = |forward: bool, up: bool, y: f32, speed: f32| {
+            let way = if up { 1.0 } else { -1.0 };
+            let car = RacerCar {
+                position: [0.0, y, 0.0],
+                velocity: [0.0, speed * way, 0.0],
+                heading: way * std::f32::consts::FRAC_PI_2,
+                ..racer_car(speed)
+            };
+            departure(&network, (0, 1), forward, &car, false, [0.0; 3]) == 1
+        };
+        for forward in [true, false] {
+            for (up, y, off) in [
+                (true, 9.0, true),
+                (true, 7.0, false),
+                (true, 2.0, false),
+                (false, 0.0, false),
+                (false, -2.0, true),
+                (false, -7.0, true),
+            ] {
+                assert_eq!(leaves(forward, up, y, 0.0), off, "{forward} {up} {y}");
+            }
+        }
+        for (forward, up, y, off) in [
+            (true, true, 9.0, false),
+            (true, true, 11.0, true),
+            (true, false, -2.0, true),
+            (false, true, 2.0, true),
+            (false, false, -2.0, false),
+            (false, false, -11.0, true),
+        ] {
+            assert_eq!(leaves(forward, up, y, 10.0), off, "{forward} {up} {y}");
         }
     }
 

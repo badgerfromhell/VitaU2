@@ -23,9 +23,35 @@ use crate::car_parts_db::{attr, PartsDatabase};
 /// The attribute naming a car material (`car_paint::MATERIAL`).
 pub const MATERIAL: u32 = 0x6BA0_2C05;
 
-/// The shop's header text (`0x545510` with `0x838990` 3): "Car Specialties
-/// Shop", in the career's garage too.
+/// The shop's screens (`FrontB.lzc`): the rows' (`0x5593E0`) and the list a
+/// row opens over them, and the Neon page's own two (`0x548010`,
+/// `0x55CAC0`). Until 2026-12-26 the Body shop's browser
+/// (`UI_GenericParts_Browser`) stood in for all four, its "Total Cost" and
+/// name strip with it.
+pub const ROWS_PACKAGE: &str = "UI_ICEMAIN.fng";
+pub const PARTS_PACKAGE: &str = "UI_IcePartsOverlay.fng";
+pub const NEON_PACKAGE: &str = "UI_CustomNeonMain.fng";
+pub const NEON_PARTS_PACKAGE: &str = "UI_NeonPartsOverlay.fng";
+
+/// The shop's header text (`0x5593E0`): "Car Specialties Shop".
 pub const HEADER: u32 = 0xDF86_227A;
+/// The trunk pages' (`0x5593E0` cases 2 to 5): `TRUNK_AUDIO_TITLE`.
+pub const TRUNK_HEADER: u32 = 0x02AA_DAC5;
+/// The career's garage's (`0x5470F0`): `HEADER_CRIB_SPECIALTIES`.
+pub const GARAGE_HEADER: u32 = 0xF4B3_B4FC;
+
+/// The header over the shop's rows, and over the list one of them opened:
+/// the Neon page's screen writes the shop's own always (`0x548010`), the
+/// other pages' the garage's in the career's garage (`0x83898C` 1,
+/// `0x5470F0`, run last) and the trunk's title over the trunk's rows.
+pub fn header(neon_page: bool, trunk: bool, garage: bool) -> u32 {
+    match (neon_page, garage, trunk) {
+        (true, _, _) => HEADER,
+        (_, true, _) => GARAGE_HEADER,
+        (_, _, true) => TRUNK_HEADER,
+        _ => HEADER,
+    }
+}
 
 /// A row of the shop, in `0x5593E0`'s order; the Neon page's engine and
 /// trunk rows ([`NEON_PAGE`]) after them.
@@ -57,9 +83,22 @@ pub enum Row {
 }
 
 /// The Trunk Audio row's page (`0x55BFB0`): with a layout above STOCK,
-/// Trunk Layout and Audio Components; with STOCK the layout list opens at
-/// once and the page is not shown.
-pub const TRUNK_PAGE: [Row; 2] = [Row::TrunkAudio, Row::TrunkComponents];
+/// Audio Components and Trunk Layout, in that order (`0x5593E0` case 3);
+/// with STOCK the layout list opens at once, over [`TRUNK_STOCK`].
+pub const TRUNK_PAGE: [Row; 2] = [Row::TrunkComponents, Row::TrunkAudio];
+/// The one row over the layout list of a car with no layout (case 2).
+pub const TRUNK_STOCK: [Row; 1] = [Row::TrunkAudio];
+
+/// The Neon and Trunk Audio pages' icons, which no package names: the
+/// load asks for them (`front_end_icons`).
+pub fn page_icons() -> Vec<u32> {
+    NEON_PAGE
+        .iter()
+        .map(|row| row.neon_icon())
+        .chain(TRUNK_PAGE.iter().map(|row| row.trunk_icon()))
+        .chain([Row::TrunkSlot(0).trunk_icon()])
+        .collect()
+}
 
 /// The question a layout's yes answers (`0x568D30`, TRUNK_AUDIO.md A.6):
 /// buying or installing over STOCK, over another layout (its components
@@ -126,12 +165,84 @@ impl Row {
         }
     }
 
-    /// Its label on the Neon page (`UI_ICE_NEON_UNDERCAR` ...).
-    pub fn neon_label(self) -> &'static str {
+    /// Its label's language hash in the shop's own rows (`0x5593E0` case 0,
+    /// Trunk Audio's `0x53AAC0`), kept at the icon option's `+0x2C`. The
+    /// gauges' three colours are layers of Custom Gauges' screen, no rows,
+    /// and take its label.
+    pub fn label(self) -> u32 {
         match self {
-            Row::EngineNeon => "Engine Neon",
-            Row::TrunkNeon => "Trunk Neon",
-            _ => "Underglow Neon",
+            Row::CustomGauges | Row::GaugeBacking | Row::GaugeNeedles | Row::GaugeNumbers => {
+                0x1EB1_04C8
+            }
+            Row::Neon => 0xA420_BE7C,
+            Row::WindowTint => 0xA424_19AB,
+            Row::Lights => 0xEF66_79C9,
+            Row::NitrousPurge => 0x2981_CD3E,
+            Row::Hydraulics => 0xEAC7_4624,
+            Row::TrunkAudio => 0x8B54_3F71,
+            Row::Spinners => 0x094A_635E,
+            Row::SplitHoods => 0xA41D_9EB6,
+            Row::Doors => 0x2789_1593,
+            Row::EngineNeon | Row::TrunkNeon => self.neon_label(),
+            Row::TrunkComponents | Row::TrunkSlot(_) => self.trunk_label(),
+        }
+    }
+
+    /// Its label's on the Neon page (`0x548010`): `UI_ICE_NEON_UNDERCAR`,
+    /// `_ENGINE` and `_TRUNK`.
+    pub fn neon_label(self) -> u32 {
+        match self {
+            Row::EngineNeon => 0x437E_4111,
+            Row::TrunkNeon => 0x2225_348F,
+            _ => 0xD8EA_6D2F,
+        }
+    }
+
+    /// Its label's on the Trunk Audio pages (`0x5593E0` cases 2 to 5):
+    /// `UI_ICE_TRUNK_AUDIO_LAYOUT_SELECTION`, `_COMPONENTS` and
+    /// `_COMPONENT`, "Trunk Slot %d".
+    pub fn trunk_label(self) -> u32 {
+        match self {
+            Row::TrunkComponents => 0x28BF_66F6,
+            Row::TrunkSlot(_) => 0x3F4B_9E43,
+            _ => 0xC8D2_3393,
+        }
+    }
+
+    /// The text of one of its labels in `strings`: a trunk position's
+    /// printed with its place among the rows from 1 (`0x5470F0`, `0x51F820`;
+    /// the positions a layout offers start at the first), the rest as they
+    /// are, nothing where a file lacks one.
+    pub fn text(self, label: u32, strings: &crate::language::Strings) -> String {
+        let text = strings.get(label).unwrap_or_default();
+        match self {
+            Row::TrunkSlot(position) => {
+                text.replacen("%d", &(u32::from(position) + 1).to_string(), 1)
+            }
+            _ => text.to_string(),
+        }
+    }
+
+    /// Its name in the run log.
+    pub fn log(self) -> &'static str {
+        match self {
+            Row::TrunkAudio => "trunk audio",
+            Row::CustomGauges => "custom gauges",
+            Row::GaugeBacking => "gauge backing",
+            Row::GaugeNeedles => "gauge needles",
+            Row::GaugeNumbers => "gauge numbers",
+            Row::Neon => "neon",
+            Row::WindowTint => "window tint",
+            Row::Lights => "lights",
+            Row::NitrousPurge => "nitrous purge",
+            Row::Hydraulics => "hydraulics",
+            Row::Spinners => "spinners",
+            Row::SplitHoods => "split hoods",
+            Row::Doors => "doors",
+            Row::EngineNeon => "engine neon",
+            Row::TrunkNeon => "trunk neon",
+            Row::TrunkComponents => "audio components",
+            Row::TrunkSlot(_) => "trunk slot",
         }
     }
 
@@ -144,35 +255,14 @@ impl Row {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    /// Its icon's texture on the Trunk Audio pages (`0x5593E0` cases 2 to
+    /// 5): `AUDIO_ICON_CONFIGURE_TRUNK`, `AUDIO_ICON_COMPONENTS` and, on a
+    /// position, `VISUAL_PART_TRUNK_AUDIO`.
+    pub fn trunk_icon(self) -> u32 {
         match self {
-            Row::TrunkAudio => "Trunk Audio",
-            Row::CustomGauges => "Custom Gauges",
-            Row::GaugeBacking => "Gauge Backing Colour",
-            Row::GaugeNeedles => "Gauge Needle Colour",
-            Row::GaugeNumbers => "Gauge Number Colour",
-            Row::Neon => "Neon",
-            Row::WindowTint => "Window Tint",
-            Row::Lights => "Lights",
-            Row::NitrousPurge => "Nitrous Purge",
-            Row::Hydraulics => "Hydraulics",
-            Row::Spinners => "Spinners",
-            Row::SplitHoods => "Split Hoods",
-            Row::Doors => "Doors",
-            Row::EngineNeon | Row::TrunkNeon => self.neon_label(),
-            Row::TrunkComponents => "Audio Components",
-            Row::TrunkSlot(_) => "Trunk Slot",
-        }
-    }
-
-    /// Its label on the Trunk Audio pages: "Trunk Layout", "Audio
-    /// Components", "Trunk Slot n" (`UI_ICE_TRUNK_AUDIO_LAYOUT_SELECTION`,
-    /// `_COMPONENTS`, `_COMPONENT`; n the position from 1, I).
-    pub fn trunk_label(self) -> String {
-        match self {
-            Row::TrunkAudio => "Trunk Layout".to_string(),
-            Row::TrunkSlot(position) => format!("Trunk Slot {}", position + 1),
-            _ => self.label().to_string(),
+            Row::TrunkComponents => 0x7616_7B7E,
+            Row::TrunkSlot(_) => 0xE803_E1CD,
+            _ => 0xF7E5_B04A,
         }
     }
 
@@ -582,6 +672,70 @@ mod tests {
         }
     }
 
+    /// The shop's own screens take what the port writes on them: the rows'
+    /// their header, label and an icon for each row beside the selection,
+    /// the lists' the part's name, its price and a mark for each part; and
+    /// no total, which is the Body shop's browser's alone.
+    #[test]
+    fn the_shop_s_own_screens_take_its_rows_and_lists() {
+        use crate::fe_touch::object_rect;
+        use crate::feng::{self, rest_check};
+        let Some((fonts, strings)) = rest_check::fonts_and_strings() else {
+            return;
+        };
+        let shown =
+            |package: &feng::Package, changes: &feng::Changes, hash: u32| {
+                let quads = feng::quads(package, changes, &fonts, &strings);
+                package.objects.iter().enumerate().any(|(index, object)| {
+                    object.hash == hash && object_rect(&quads, index).is_some()
+                })
+            };
+        for (rows, list, count) in [
+            (ROWS_PACKAGE, PARTS_PACKAGE, 12),
+            (NEON_PACKAGE, NEON_PARTS_PACKAGE, NEON_PAGE.len()),
+        ] {
+            let bundle = "FRONTEND/FrontB.lzc";
+            let (Some(rows), Some(list)) = (
+                rest_check::package(bundle, rows),
+                rest_check::package(bundle, list),
+            ) else {
+                return;
+            };
+            let icons = (0..count)
+                .map(|_| feng::IconRow {
+                    icon: Row::TrunkAudio.trunk_icon(),
+                    label: "Label".to_string(),
+                })
+                .collect::<Vec<_>>();
+            for selected in 0..count {
+                let target = feng::scroller::target(selected, feng::icon_master(&rows).1);
+                let changes =
+                    feng::icon_screen(&rows, &icons, selected, target, Some("Header"), 0.0);
+                for name in ["HEADER_TEXT", "ICON_TITLE"] {
+                    assert!(shown(&rows, &changes, feng::feng_hash(name)), "{name}");
+                }
+                let slot = feng::feng_hash(&format!("option_{}", selected + 1));
+                assert!(shown(&rows, &changes, slot), "{} {selected}", rows.name);
+            }
+            let view = feng::PartsBrowser {
+                parts: Some((3, 1, feng::column::target(1, 16.0))),
+                name: "Part".to_string(),
+                price: "$1".to_string(),
+                total: "$1".to_string(),
+                ..Default::default()
+            };
+            let changes = feng::parts_browser(&list, &view, 0.0);
+            for hash in [feng::browser::PART_NAME, feng::browser::PART_PRICE] {
+                assert!(shown(&list, &changes, hash), "{} {hash:08X}", list.name);
+            }
+            assert!(!shown(&list, &changes, feng::browser::TOTAL));
+            let marks = feng::slot_objects(&list, "PARTS_ICON");
+            let quads = feng::quads(&list, &changes, &fonts, &strings);
+            let drawn = |&&mark: &&usize| object_rect(&quads, mark).is_some();
+            assert_eq!(marks.iter().filter(drawn).count(), 3, "{}", list.name);
+        }
+    }
+
     /// `0x545510`'s header for the shop, as English.bin reads it.
     #[test]
     fn the_header_is_the_shops_name() {
@@ -640,7 +794,6 @@ mod tests {
         assert_eq!(Row::TrunkSlot(4).database_slot(), Some(63));
         assert_eq!(Row::TrunkAudio.shop_item(), 30);
         assert_eq!(Row::TrunkSlot(0).shop_item(), 31);
-        assert_eq!(Row::TrunkSlot(10).trunk_label(), "Trunk Slot 11");
         assert_eq!(
             layout_question(true, 1, 3),
             "CUSTOMIZE_CONFIRM_PURCHASE_TRUNK_LAYOUT_REPLACE"

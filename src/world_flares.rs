@@ -211,6 +211,30 @@ pub const TYPES: [&[FlareLayer]; 15] = [
     )],
 ];
 
+/// The headlamps' inner layer in the rearview mirror (`0x61AE90` for view
+/// 3): its sizes times 2.7 (`0x7A6764`) and its exponent times 0.75
+/// (`0x7A6760`), so what follows shows its lamps in the small picture.
+const HEADLIGHT_INNER_MIRROR: FlareLayer = layer(
+    [0.0, 64.0 * 2.7],
+    HEADLIGHT_INNER.color,
+    HEADLIGHT_INNER.alpha,
+    1.45 * 0.75,
+    HEADLIGHT_INNER.pull,
+    HEADLIGHT_INNER.scale,
+    HEADLIGHT_INNER.texture,
+);
+
+/// [`layers`] as the rearview mirror draws them: the headlamps' own inner
+/// layer ([`HEADLIGHT_INNER_MIRROR`]), every other the main view's.
+pub fn mirror_layers(kind: i8) -> &'static [FlareLayer] {
+    const HEADLIGHT: &[FlareLayer] = &[HEADLIGHT_INNER_MIRROR, HEADLIGHT_OUTER];
+    if kind == 0 {
+        HEADLIGHT
+    } else {
+        layers(kind)
+    }
+}
+
 /// The squared distances a cube face's lamps fade over (`0x490920` mode 1,
 /// `0x78D7A8`, `0x78D7AC`): 62.45 to 63.25 m (item 14).
 pub const FADE_SQUARED_CUBE: [f32; 2] = [3_900.0, 4_000.0];

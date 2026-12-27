@@ -15,25 +15,29 @@
 //! [`ResultsAsk`]). Nothing here speaks to the network: the views are the
 //! original's columns, not a protocol's.
 //!
-//! Ours: the PC's lobby and room are driven by the mouse; the pad's focus
-//! on the lobby's four buttons (their glow pulsing) is ours, the moves
-//! between them the original's (`0x4FCDA0`: LEFT and RIGHT, held at the
-//! ends). The password and the game's password rows take the Vita's
-//! system keyboard, as the server name's box does. The dialogs are drawn
-//! on `GenericDialog_SMALL.fng` (the connection warning's
-//! `GenericDialog_LARGE.fng` is not built). Filter (`UI_OLFilters.fng`),
-//! View Track Map and View Car are not built: their rows are shown and
-//! take nothing. The room's chat (`0x4E4A30` case 4, the online service's
+//! The lobby's four buttons take LEFT and RIGHT, held at the ends
+//! (`0x4FCDA0`), the focused one's `Highlight` lighting its text, its frame
+//! and its glow (`0x49ED30`). The games listed are the ones the online
+//! settings match, Create Game's own ([`GameOptions::admits`]), which
+//! Filter (`UI_OLFilters.fng`) edits; the columns' heads sort them
+//! ([`Order`]), a tap on one the PC's mouse. Ours: the password and the
+//! game's password rows take the Vita's system keyboard, as the server
+//! name's box does, and L, R and SQUARE sort too. The dialogs are drawn on
+//! `GenericDialog_SMALL.fng` but the join's connection warning
+//! (`GenericDialog_LARGE.fng`, [`Dialog::large`]). A player menu's View
+//! Track Map and View Car open their screens over the room ([`Viewing`]).
+//! The room's chat (`0x4E4A30` case 4, the online service's
 //! "chat" and "priv" lines in the original) runs on the LAN server: "Chat
 //! Here" and Send Private Message take the system keyboard, 160
-//! characters; the newest lines show in the package's chat line (ours: the
-//! scroll bar's history is not built).
+//! characters; L and R scroll its lines ([`Chat`]).
 
-use crate::feng::{feng_hash, Changes};
+use crate::feng::{feng_hash, Changes, Package};
 use crate::front_end_menu::Input;
 use crate::language::Strings;
 use crate::quick_race::{kind, Settings, TrackFacts};
+use crate::sms_screen::{scrollbar_changes, Scrollbar};
 use crate::test_panel::{printf, Arg};
+use std::cell::{Cell, RefCell};
 
 /// The session a LAN game runs as (`0x850078`; 8 the online service's).
 pub const SESSION: u32 = 0x200;
@@ -46,7 +50,12 @@ pub const PASSWORD: &str = "UI_OLPassword.fng";
 pub const ROOM: &str = "PC_OL_GameRoom.fng";
 pub const HOST_MENU: &str = "UI_OLGameRoom_host.fng";
 pub const CLIENT_MENU: &str = "UI_OLGameRoom_client.fng";
+/// View Track Map's screen and View Car's (`0x4F26F0`, `0x4F2600`).
+pub const VIEW_TRACK: &str = "UI_OL_ViewTrack.fng";
+pub const VIEW_CAR: &str = "UI_OL_ViewCar.fng";
 pub const PRE_RACE: &str = "UI_OLPreRaceStart.fng";
+/// The lobby's Filter (`0x4E6530`), titled by its package, "Game Filters".
+pub const FILTERS: &str = "UI_OLFilters.fng";
 pub const IN_GAME_BUNDLE: &str = "GLOBAL/InGameRace.bun";
 
 /// The header the packages title (`0x42ADB44C`).
@@ -60,12 +69,17 @@ pub const UNHIGHLIGHT: u32 = 0x7AB5_521A;
 pub const HIDE: u32 = 0x0016_A259;
 pub const SHOW: u32 = 0x001C_A7C0;
 pub const PULSE: u32 = 0x0382_6A28;
+pub const INIT: u32 = 0x0017_44B3;
+pub const INIT_PULSE: u32 = 0xA3E4_657B;
 pub const READY: u32 = 0x039D_A474;
 pub const NOT_READY: u32 = 0xF4E4_5F25;
 pub const LOCKED: u32 = 0x6A09_6871;
 pub const UNLOCKED: u32 = 0x28A1_65B4;
 pub const FLASH: u32 = 0x02C8_56ED;
 pub const GREYED_OUT: u32 = 0x8BA3_B617;
+/// A lobby head's arrow, its column sorted up or down (`0x4FAA60`).
+pub const SORT_UP: u32 = 0xC721_E3EC;
+pub const SORT_DOWN: u32 = 0x1721_43BF;
 
 /// The language's formats (`.rdata`): `%$d` (`0x78F744`), the players'
 /// `%$d/%$d` (`0x78F770`), the ping's `%$dms` (`0x795FE8`) and `???`
@@ -96,6 +110,10 @@ pub mod text {
     pub const GAME_FULL: u32 = 0xD155_595A;
     pub const ALREADY_STARTED: u32 = 0x1C09_8DDF;
     pub const WRONG_PASSWORD: u32 = 0xB5EA_A702;
+    /// `OL_UNKNOWN_CONNECTION_MSG` and `OL_BAD_CONNECTION_MSG`, the join's
+    /// warning (`0x4F1620`).
+    pub const UNKNOWN_CONNECTION: u32 = 0x243F_8E1E;
+    pub const BAD_CONNECTION: u32 = 0xA492_AE15;
     /// "Creating game..." (`0xCC6C959F`) and its failure
     /// `OL_MSG_GAMEROOM_ERROR_CREATING_GAME` (`0x4E4320`).
     pub const CREATING: u32 = 0xCC6C_959F;
@@ -133,6 +151,14 @@ pub mod text {
     /// `TRACK_DIRECTION_FORWARD` and `_REVERSE`.
     pub const FORWARD: u32 = 0x9E4C_4648;
     pub const REVERSE: u32 = 0x22F2_54AF;
+    /// `OL_MSG_GAMEROOM_RETRIEVING_CAR_INFO` and its `CANCEL` (`0x49EF50`).
+    pub const RETRIEVING_CAR: u32 = 0xB419_C854;
+    pub const CANCEL: u32 = 0x5413_89E5;
+    /// A session's titles in Quick Race's screens: `OLX_RACE_MODE_SELECT`
+    /// (`0x4E2A50`) and `OLX_RACE_TRACK_SELECT` (`0x4E2F30`), View Track
+    /// Map's too.
+    pub const MODES_TITLE: u32 = 0x47B2_76EF;
+    pub const TRACKS_TITLE: u32 = 0x766A_0EDF;
     /// The online options' title, `OLX_RACE_MODE_OPTIONS` (`0x4EF3F0`).
     pub const OPTIONS_TITLE: u32 = 0x2454_48DB;
     /// Yes, No, the password's `REQUIRED`, `UNLIMITED`, `TIMELIMIT_NONE`,
@@ -185,7 +211,7 @@ pub fn mode_label(kind: u32) -> Option<u32> {
 /// The `n`th (from 0) of a run of objects numbered 1 to 15, whose hashes
 /// run on by one from `first` for the first nine and from `second` for
 /// the rest (`_1`..`_9`, then `_10`..`_15`).
-const fn numbered(first: u32, second: u32, n: usize) -> u32 {
+pub const fn numbered(first: u32, second: u32, n: usize) -> u32 {
     if n < 9 {
         first + n as u32
     } else {
@@ -280,13 +306,27 @@ pub mod lobby {
     pub const GAMES_CREATED: u32 = 0x154D_771C;
     /// The buttons' texts: Create Game, Join Game, Refresh, Filter.
     pub const BUTTONS: [u32; 4] = [0x626E_B826, 0xD4D9_D042, 0x14B7_6941, 0x68CF_7B18];
+    /// Their frames (`UI_PC_GENERIC_BUTTON_SM_1..4`: `INIT` white at 150,
+    /// `INIT_PULSE` to the highlight's lime at 255 and back).
+    pub const FRAMES: [u32; 4] = [0x69BA_0835, 0x69BA_0836, 0x69BA_0837, 0x69BA_0838];
     /// Their glows (`Hide`, `Pulse` looping at 1200 ms).
     pub const GLOWS: [u32; 4] = [0xE0AF_7B8D, 0xE0AF_7B8E, 0xE0AF_7B8F, 0xE0AF_7B90];
+    /// The columns' heads and their arrows, by [`super::Column`]
+    /// (`0x4FAA60`); the package holds no arrow by Type's.
+    pub const HEADS: [(u32, u32); 5] = [
+        (0x17C1_230A, 0x3EF6_6D74),
+        (0x6E35_1C30, 0x31E6_2B1A),
+        (0x5B80_B337, 0x601E_AB61),
+        (0x8E3E_2242, 0xBBB3_F6AC),
+        (0xAAA4_23AB, 0x9979_A2D5),
+    ];
 }
 
 /// One game on the LAN server, as the lobby's row reads it (`0x4D1380`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LobbyGame {
+    /// The server's number for it, which a join names.
+    pub id: u16,
     /// The game's name: its host's.
     pub name: String,
     /// The mode as a Quick Race kind (`quick_race::kind`).
@@ -299,15 +339,112 @@ pub struct LobbyGame {
     pub ping_ms: Option<u32>,
     /// A password asked to join (the game's flag `+0xD`, `+0x114 & 0x10000`).
     pub password: bool,
+    /// Its race begun (`0x80000`): never listed.
+    pub started: bool,
+    pub collisions: bool,
+    pub race_breaker: bool,
+    /// Evenly Matched: its host's car's class (`0x5B5330`, 0 the best);
+    /// none under no restriction.
+    pub class: Option<u8>,
 }
 
-/// What `main.rs` gives the lobby each frame.
+/// What `main.rs` gives the lobby each frame ([`Front::set_lobby`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LobbyView {
+    /// The server's games; in [`Front::lobby`] the ones listed, in order.
     pub games: Vec<LobbyGame>,
-    /// "Players Online:" and "Games Created:" (`0x4F1150`'s tick).
+    /// "Players Online:" and "Games Created:" (`0x4F1150`'s tick), every
+    /// game counted.
     pub players_online: u32,
     pub games_created: u32,
+}
+
+/// The class a car that cannot be rated counts as, the lowest (ours).
+pub const UNRATED_CLASS: u8 = 3;
+
+/// The lobby's columns, by the original's numbers (`0x58F7D0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Column {
+    #[default]
+    Connection = 0,
+    Name = 1,
+    /// Not compared: the order stays as it was.
+    Type = 2,
+    Racers = 3,
+    Course = 4,
+}
+
+/// The columns by their numbers, as a tap on a head names them.
+const COLUMNS: [Column; 5] = [
+    Column::Connection,
+    Column::Name,
+    Column::Type,
+    Column::Racers,
+    Column::Course,
+];
+
+/// The columns L and R go through, left to right on the page (ours; Type
+/// sorts nothing).
+const SORT_ORDER: [Column; 4] = [
+    Column::Name,
+    Column::Racers,
+    Column::Course,
+    Column::Connection,
+];
+
+/// The lobby's order (`0x4FAA60`, `0x5907A0`): a press on a head sorts by
+/// its column, each head turning between up and down for itself, up first.
+/// By the connection, the best first, until one is pressed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Order {
+    pub by: Column,
+    /// Each head's last turn, up `true`; none before its first press.
+    pub turned: [Option<bool>; 5],
+}
+
+impl Order {
+    /// A press on a column's head.
+    pub fn press(&mut self, column: Column) {
+        let turned = &mut self.turned[column as usize];
+        *turned = Some(!turned.unwrap_or(false));
+        self.by = column;
+    }
+
+    /// L and R (ours): the next column over, sorted as its head was last
+    /// turned, held at the ends.
+    fn step(&mut self, right: bool) {
+        let at = SORT_ORDER.iter().position(|&column| column == self.by);
+        let next = match (at, right) {
+            (Some(at), true) => (at + 1).min(SORT_ORDER.len() - 1),
+            (Some(at), false) => at.saturating_sub(1),
+            (None, _) => 0,
+        };
+        let column = SORT_ORDER[next];
+        if Some(next) != at {
+            self.by = column;
+            self.turned[column as usize].get_or_insert(true);
+        }
+    }
+
+    /// `games` sorted; `course` a track's name as the column shows it.
+    fn sort(&self, games: &mut [LobbyGame], course: &dyn Fn(u16) -> String) {
+        fn by<K: Ord>(games: &mut [LobbyGame], down: bool, key: impl Fn(&LobbyGame) -> K) {
+            if down {
+                games.sort_by_cached_key(|game| std::cmp::Reverse(key(game)));
+            } else {
+                games.sort_by_cached_key(key);
+            }
+        }
+        let down = self.turned[self.by as usize] == Some(false);
+        match self.by {
+            // An unknown ping after the rest.
+            Column::Connection => by(games, down, |game| game.ping_ms.unwrap_or(u32::MAX)),
+            Column::Name => by(games, down, |game| game.name.to_lowercase()),
+            Column::Type => {}
+            Column::Racers => by(games, down, |game| u32::from(game.players)),
+            Column::Course => by(games, down, |game| course(game.track).to_lowercase()),
+        }
+    }
 }
 
 /// The lobby's buttons, left to right (`+0x118`, `0x4FCDA0`).
@@ -320,7 +457,7 @@ pub enum LobbyButton {
     JoinGame,
     /// `0x4BB3F0`.
     Refresh,
-    /// `UI_OLFilters.fng`, not built.
+    /// `UI_OLFilters.fng` ([`filter_rows`]).
     Filter,
 }
 
@@ -332,11 +469,12 @@ pub const LOBBY_BUTTONS: [LobbyButton; 4] = [
 ];
 
 /// The lobby's changes: the header, the counts, the games in their rows
-/// from `first` with `row` highlighted, the rows past them blank, and the
-/// focused button's glow. `label` reads a language label by name (the
-/// tracks' `TRACK_NAME_<id>`).
+/// from `first` with `row` highlighted, the rows past them blank, the
+/// focused button's glow and the heads' arrows. `label` reads a language
+/// label by name (the tracks' `TRACK_NAME_<id>`).
 pub fn lobby_changes(
     view: &LobbyView,
+    order: &Order,
     row: usize,
     button: usize,
     strings: &Strings,
@@ -416,15 +554,53 @@ pub fn lobby_changes(
             0.0,
         );
     }
-    // Ours: the pad's button pulses its glow, the PC's mouse-over.
-    for (at, glow) in lobby::GLOWS.into_iter().enumerate() {
-        if at == button {
-            set_script(&mut changes, glow, PULSE, pulse);
+    // The focused button (`0x49ED30`): its text's `Highlight`, whose
+    // `BUTTON_HIGHLIGHT` runs its frame's `INIT_PULSE` and its glow's
+    // `PULSE`; the rest's `UnHighlight` their `INIT` and `HIDE`.
+    for at in 0..lobby::BUTTONS.len() {
+        let on = at == button;
+        let (text, frame, glow) = if on {
+            ((HIGHLIGHT, 0.0), (INIT_PULSE, pulse), (PULSE, pulse))
         } else {
-            set_script(&mut changes, glow, HIDE, 0.0);
+            ((UNHIGHLIGHT, 0.0), (INIT, 0.0), (HIDE, 0.0))
+        };
+        set_script(&mut changes, lobby::BUTTONS[at], text.0, text.1);
+        set_script(&mut changes, lobby::FRAMES[at], frame.0, frame.1);
+        set_script(&mut changes, lobby::GLOWS[at], glow.0, glow.1);
+    }
+    for (&(head, arrow), turned) in lobby::HEADS.iter().zip(order.turned) {
+        if let Some(up) = turned {
+            set_script(
+                &mut changes,
+                arrow,
+                if up { SORT_UP } else { SORT_DOWN },
+                0.0,
+            );
+        }
+        // Ours: the column sorted by lit, as L and R choose it unseen.
+        if head == lobby::HEADS[order.by as usize].0 {
+            changes.by_hash.entry(head).or_default().colour = Some(SORTED);
         }
     }
     changes
+}
+
+/// The sorted column's head (ours): the highlight's lime.
+const SORTED: [u8; 4] = [190, 255, 50, 255];
+
+/// The lobby's and the player menus' scroll bar (`0x4F1150`: `0x542AC0(pkg,
+/// "ScrollBar", 1, 0, 0)`).
+const LIST_BAR: Scrollbar = Scrollbar {
+    name: "ScrollBar",
+    vertical: true,
+    ends: false,
+};
+
+/// The scroll bar at a list's row (`0x4BAFD0`, `0x4D2BA0`: `0x538080(1,
+/// rows, row)`): its handle and arrows hidden with one row or none.
+pub fn list_bar(changes: &mut Changes, package: &Package, rows: usize, row: usize) {
+    let bar = scrollbar_changes(package, LIST_BAR, 1, rows, row + 1);
+    changes.by_hash.extend(bar.by_hash);
 }
 
 // ------------------------------------------------------------ Create Game
@@ -459,6 +635,8 @@ pub enum OptionRow {
     Class,
     /// "Race Breaker" (`OL_GAME_BREAKER`, `0x850099`; `0x4B3390`).
     RaceBreaker,
+    /// The filter's "Game Mode" (`0x850088`; `0x4A0B80`).
+    GameMode,
 }
 
 impl OptionRow {
@@ -476,6 +654,7 @@ impl OptionRow {
             OptionRow::Collisions => 0x7712_E575,
             OptionRow::Class => 0x96A1_E80F,
             OptionRow::RaceBreaker => 0xB82A_976E,
+            OptionRow::GameMode => 0xFD81_B9F7,
         }
     }
 
@@ -497,12 +676,14 @@ pub const PASSWORD_MAX: usize = 12;
 /// `0x1132`).
 pub const THREE_LANE_DRAG: u16 = 4402;
 
-/// The online settings Create Game writes besides the Quick Race record's
-/// kind, track, direction and laps. They start zero (`.bss`): no
-/// password, no collisions, Evenly Matched, no Race Breaker, Outrun's 10
-/// points and no time limit.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The online settings (`0x850080`), one record for Create Game, besides
+/// the Quick Race record's track, direction and laps, and for the lobby's
+/// filter; kept until the game quits, in no save.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameOptions {
+    /// The game's mode (`0x850088`, a `quick_race::kind`): Create Game's,
+    /// the filter's, or the last game joined's.
+    pub kind: u32,
     pub passworded: bool,
     pub password: String,
     pub confirm: String,
@@ -515,6 +696,91 @@ pub struct GameOptions {
     /// `0x85008C` set: no restriction ("None"); clear, Evenly Matched.
     pub any_class: bool,
     pub race_breaker: bool,
+}
+
+/// The original's (`0x5030E0`): a circuit, no password, collisions and
+/// Race Breaker on, no restriction, Outrun's 30 points and no time limit.
+impl Default for GameOptions {
+    fn default() -> GameOptions {
+        GameOptions {
+            kind: kind::CIRCUIT,
+            passworded: false,
+            password: String::new(),
+            confirm: String::new(),
+            outrun_points: 2,
+            outrun_time: 0,
+            max_players: 6,
+            min_players: MIN_PLAYERS,
+            collisions: true,
+            any_class: true,
+            race_breaker: true,
+        }
+    }
+}
+
+impl GameOptions {
+    /// Whether the lobby lists `game` to a player whose car is of class
+    /// `own`: the server is always asked by these settings (`0x4BB0F0`,
+    /// `0x5904C0`), whether Filter was opened or not. The same mode,
+    /// collisions and Race Breaker; under no restriction the games without
+    /// one, under Evenly Matched those whose host's car is of this
+    /// player's class; and none already racing.
+    pub fn admits(&self, game: &LobbyGame, own: u8) -> bool {
+        // A mode the search has no flag for (Free Run) asks for none.
+        let mode = mode_label(self.kind).is_none() || game.kind == self.kind;
+        let class = match game.class {
+            None => self.any_class,
+            Some(host) => !self.any_class && host == own,
+        };
+        !game.started
+            && mode
+            && class
+            && game.collisions == self.collisions
+            && game.race_breaker == self.race_breaker
+    }
+}
+
+/// The filter's modes in LEFT and RIGHT's order (`0x4A0B80`), wrapping.
+pub const FILTER_MODES: [u32; 7] = [
+    kind::CIRCUIT,
+    kind::SPRINT,
+    kind::DRAG,
+    kind::DRIFT,
+    kind::STREET_X,
+    kind::URL,
+    kind::OUTRUN,
+];
+
+/// The filter's rows in a LAN session (`0x4D4560`; Ranked is the online
+/// service's), a mode it does not offer made a circuit.
+pub fn filter_rows(options: &mut GameOptions) -> Vec<Admitted> {
+    if !FILTER_MODES.contains(&options.kind) {
+        options.kind = kind::CIRCUIT;
+    }
+    let mut rows = [
+        OptionRow::GameMode,
+        OptionRow::Class,
+        OptionRow::RaceBreaker,
+        OptionRow::Collisions,
+    ]
+    .map(|row| Admitted { row, enabled: true })
+    .to_vec();
+    filter_breaker(options, &mut rows);
+    rows
+}
+
+/// Race Breaker by the filter's mode: No and greyed in a drift and Street
+/// X, which have none; elsewhere it takes input, as it was left.
+fn filter_breaker(options: &mut GameOptions, rows: &mut [Admitted]) {
+    let none = matches!(options.kind, kind::DRIFT | kind::STREET_X);
+    if none {
+        options.race_breaker = false;
+    }
+    for admitted in rows {
+        if admitted.row == OptionRow::RaceBreaker {
+            admitted.enabled = !none;
+        }
+    }
 }
 
 /// The most players a game of `kind` on `track` takes (`0x4B3110`): six
@@ -690,6 +956,16 @@ pub fn edit(
         OptionRow::Collisions => options.collisions = !options.collisions,
         OptionRow::Class => options.any_class = !options.any_class,
         OptionRow::RaceBreaker => options.race_breaker = !options.race_breaker,
+        OptionRow::GameMode => {
+            let at = FILTER_MODES
+                .iter()
+                .position(|&mode| mode == options.kind)
+                .unwrap_or(0);
+            let count = FILTER_MODES.len();
+            let next = if right { at + 1 } else { at + count - 1 };
+            options.kind = FILTER_MODES[next % count];
+            filter_breaker(options, rows);
+        }
     }
 }
 
@@ -744,6 +1020,9 @@ pub fn value_text(
             },
         ),
         OptionRow::RaceBreaker => yes_no(options.race_breaker),
+        OptionRow::GameMode => mode_label(options.kind)
+            .map(|key| word(strings, key))
+            .unwrap_or_default(),
     }
 }
 
@@ -765,6 +1044,9 @@ pub struct GameSetup {
     pub options: GameOptions,
     /// The host's car, the car screen's handle.
     pub car: String,
+    /// Its class (`0x5B5330`), which `main.rs` fills: an Evenly Matched
+    /// game's.
+    pub class: Option<u8>,
 }
 
 impl GameSetup {
@@ -777,6 +1059,7 @@ impl GameSetup {
             laps: current.laps,
             options: options.clone(),
             car: car.to_string(),
+            class: None,
         }
     }
 }
@@ -792,13 +1075,20 @@ pub mod room {
     pub const NAMES: u32 = 0xBD1C_275C;
     /// `Ready_Indicator_1..6` (`Ready`, `Not Ready`, `Hide`).
     pub const READY: u32 = 0xB049_3660;
-    /// `STATUS_1..6`, the ping's bars by script ([`super::ping_script`]).
+    /// `STATUS_1..6`, an arrow image beside each name, put on `Hide` as
+    /// the room opens and whenever it dims (`0x4E4320`, `0x49EFE0`).
     pub const STATUS: u32 = 0x04B6_E833;
     /// `High_Light_1..6`.
     pub const BARS: u32 = 0x949F_4946;
-    /// The button's text (`Option_Button_1`) and its frame.
+    /// The button's text (`Option_Button_1`), its plate, and the box round
+    /// it (`U2_Highlight_box.tga`), both run by the text's scripts.
     pub const BUTTON: u32 = 0xBA9B_A7E3;
     pub const BUTTON_FRAME: u32 = 0xB100_0CC7;
+    pub const BOX: u32 = 0xABC0_8912;
+    /// The box's parts: its right, left, top and bottom edges, then its
+    /// corners, bottom right, top right, top left and bottom left.
+    pub const BOX_EDGES: [u32; 4] = [0x39CC_3722, 0x39CC_3701, 0xBE9A_B445, 0x39CC_3743];
+    pub const BOX_CORNERS: [u32; 4] = [0x9A5B_5CE7, 0x9A5B_5FFF, 0xD587_3D85, 0x9A5B_5CC6];
     /// "Race Countdown:  %d", hidden at the start (`0x4E4320`).
     pub const COUNTDOWN: u32 = 0xA6F5_2EE0;
     /// The game's details: the track, the laps and the direction (the
@@ -811,6 +1101,9 @@ pub mod room {
     pub const CAR: u32 = 0xB26C_37AE;
     pub const CHALLENGE: u32 = 0xCC87_8E5B;
     pub const RANK: u32 = 0x7297_9984;
+    /// `Ping_Circle_1..3`, the focused player's connection
+    /// ([`super::ping_circles`]).
+    pub const CIRCLES: u32 = 0x0FF8_1EAE;
     /// `Group(72)`, the details' group (alpha 0 at rest), and
     /// `Private_Group`, the private room's welcome.
     pub const DETAILS: u32 = 0x84CC_BB46;
@@ -823,15 +1116,28 @@ pub mod room {
     /// and their bars (`Host_High_Light_n`, `Client_High_Light_n`).
     pub const HOST_ROWS: u32 = 0xBD13_3F65;
     pub const CLIENT_ROWS: u32 = 0x09EF_01E6;
+    pub const HOST_BARS: u32 = 0xDD16_76A3;
+    pub const CLIENT_BARS: u32 = 0xDF21_91A4;
     pub const MENU_ROWS: usize = 7;
 }
 
+/// What View Car shows of a player's car: its model, for the two logos
+/// (`0x511E60`), and its bars, 0 to 1: ACCELERATION (`0x5B53A0`), TOP
+/// SPEED (`0x5B6A20`) and HANDLING (`0x5B5490`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CarLook {
+    pub model: String,
+    pub bars: [f32; 3],
+}
+
 /// One player in the room, host first.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoomPlayer {
+    /// The session's slot, which stays the player's as others come and go.
+    pub slot: u8,
     pub name: String,
-    /// A client's Ready (the player's flag `0x8000000`); the host's is not
-    /// shown as such (I: its row reads its own flag).
+    /// A client's Ready (the player's flag `0x8000000`); the host's row
+    /// always shows it (`0x49F270`).
     pub ready: bool,
     pub ping_ms: Option<u32>,
     /// The player's car's shown name (`0x5120B0`), empty for none ("--").
@@ -839,10 +1145,12 @@ pub struct RoomPlayer {
     /// The car's class against the player's own (`0x5B5330`'s difference,
     /// `-3..=3`, `CHALLENGE_DATA_*`); none blank.
     pub challenge: Option<i8>,
+    /// The car for View Car, once it has come (the record's `+0x92C`).
+    pub look: Option<CarLook>,
 }
 
 /// What `main.rs` gives the room each frame.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoomView {
     /// This player hosts the game (`0x850084` 0).
     pub host: bool,
@@ -891,19 +1199,49 @@ pub const COUNTDOWN_STEP_MS: u32 = 1200;
 /// "Starting Game Session..."'s deadline (`+0x119C`, now plus 15 s).
 pub const START_DEADLINE_MS: u32 = 15_000;
 
-/// The ping's bars by its time (`0x7F44BC`): to 25 ms the plain scripts,
-/// to 75 `D1_`, 150 `D2_`, 300 `D3_`, past it `D4_`; `Highlight` on the
-/// focused row, `UnHighlight` off it. An unknown ping takes `D4_` (I).
-pub fn ping_script(ping_ms: Option<u32>, focused: bool) -> u32 {
-    let prefix = match ping_ms {
-        Some(ms) if ms <= 25 => "",
-        Some(ms) if ms <= 75 => "D1_",
-        Some(ms) if ms <= 150 => "D2_",
-        Some(ms) if ms <= 300 => "D3_",
-        _ => "D4_",
+/// The three circles by the player's ping, the online rooms' rule
+/// (`0x4BBA20`): none `Unknown` (`0x49F660`), to 50 ms three good
+/// (`0x49F400`), to 150 two fair (`0x49F490`), past it one bad
+/// (`0x49F570`). The original's LAN rooms always show three good; ours are
+/// also joined over the internet, so they keep the rule.
+pub fn ping_circles(ping_ms: Option<u32>) -> [u32; 3] {
+    let of = |name: &str| feng_hash(name);
+    let off = of("Off");
+    match ping_ms {
+        None => [of("Unknown"); 3],
+        Some(0..=50) => [of("GoodConnection"); 3],
+        Some(51..=150) => [of("RegConnection"), of("RegConnection"), off],
+        Some(_) => [of("BadConnection"), off, off],
+    }
+}
+
+/// The highlight box put round "Chat Here" (ours: the PC clicks the row,
+/// nothing there shows a pad's focus): round `High_Light_8`'s bar, short of
+/// the scroll bar's arrow.
+const CHAT_BOX: ([f32; 2], [f32; 2]) = ([-17.0, 166.0], [274.0, 11.0]);
+
+/// The box at `centre`, `half` its size, its corners' size kept (the
+/// package's stands 137 by 20 round the button).
+fn place_box(changes: &mut Changes, (centre, half): ([f32; 2], [f32; 2])) {
+    let mut at = |object: u32, position: [f32; 2], size: Option<[f32; 2]>| {
+        let change = changes.by_hash.entry(object).or_default();
+        change.position = Some(position);
+        change.size = size;
     };
-    let name = if focused { "Highlight" } else { "UnHighlight" };
-    feng_hash(&format!("{prefix}{name}"))
+    let [w, h] = half;
+    at(room::BOX, centre, Some([1.0, 1.0]));
+    let [right, left, top, bottom] = room::BOX_EDGES;
+    let upright = Some([8.0, (2.0 * h - 20.0).max(1.0)]);
+    let across = Some([8.0, 2.0 * w - 20.0]);
+    at(right, [w, 0.0], upright);
+    at(left, [-w, 0.0], upright);
+    at(top, [0.0, -h], across);
+    at(bottom, [0.0, h], across);
+    let [bottom_right, top_right, top_left, bottom_left] = room::BOX_CORNERS;
+    at(bottom_right, [w - 2.0, h - 2.0], None);
+    at(top_right, [w - 2.0, 2.0 - h], None);
+    at(top_left, [2.0 - w, 2.0 - h], None);
+    at(bottom_left, [2.0 - w, h - 2.0], None);
 }
 
 /// The challenge's words by the class difference (`0x4BBD..`'s switch).
@@ -959,14 +1297,17 @@ pub fn menu_rows(host: bool, kind: u32, own: bool) -> Vec<MenuRow> {
     rows
 }
 
-/// The chat lines kept, and how many characters a drawn line holds before
-/// the package's 825 wraps it (ours, an estimate of the font's width) and
-/// how many drawn lines the box shows above "Chat Here".
-pub const CHAT_KEPT: usize = 32;
+/// The chat box (`0x4D2A70`): four drawn lines shown (`+0x70`), 4 KiB of
+/// them kept, line breaks counted, the oldest dropped whole (`0x49FA00`).
+pub const CHAT_SHOWN_LINES: usize = 4;
+pub const CHAT_KEPT_BYTES: usize = 0x1000;
+/// Lines heard while the room is not drawn, at most (ours).
+const CHAT_WAITING: usize = 32;
+/// The chat text's width in its font's pixels (the package's `0x4162454C`,
+/// `0x49F970`'s `+0x68`).
+pub const CHAT_WIDTH: f32 = 825.0;
 /// A line's most characters (`0x555F80`'s 0xA0).
 pub const CHAT_MAX: usize = 160;
-pub const CHAT_LINE_CHARS: usize = 64;
-pub const CHAT_SHOWN_LINES: usize = 4;
 /// "[Private message]" (`0xDA2B33AF`).
 pub const PRIVATE_MESSAGE: u32 = 0xDA2B_33AF;
 
@@ -997,22 +1338,125 @@ impl ChatLine {
     }
 }
 
-/// The newest lines that fit the box, oldest first, one a line.
-pub fn chat_text(lines: &[ChatLine], strings: &Strings) -> String {
-    let mut shown = Vec::new();
-    let mut used = 0;
-    for line in lines.iter().rev() {
-        let text = line.shown(strings);
-        let rows = text.chars().count().div_ceil(CHAT_LINE_CHARS).max(1);
-        if used + rows > CHAT_SHOWN_LINES {
-            break;
+/// A text cut into drawn lines as the chat does (`0x49F970`, `0x4BC0C0`):
+/// at the last space before the width runs out, else where it does, the
+/// spaces after a cut dropped. `width` measures a string in the font.
+pub fn chat_wrap(text: &str, most: f32, width: &dyn Fn(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut space = None;
+        let mut cut = rest.len();
+        for (at, c) in rest.char_indices() {
+            if c == ' ' && at > 0 {
+                space = Some(at);
+            }
+            if width(&rest[..at + c.len_utf8()]) >= most {
+                // One character at the least, so it ends.
+                cut = space
+                    .unwrap_or(at)
+                    .max(rest.chars().next().map_or(1, char::len_utf8));
+                break;
+            }
         }
-        used += rows;
-        shown.push(text);
+        lines.push(rest[..cut].to_string());
+        rest = rest[cut..].trim_start_matches(' ');
     }
-    shown.reverse();
-    shown.join("\n")
+    lines
 }
+
+/// The room's chat (`0x4D2A70`'s object): its drawn lines, and how far back
+/// the box is scrolled. It is the room screen's own in the original, made
+/// empty with it (`0x4E4320` blanks the text, `0x4D1A60` lets it go), so
+/// nothing is kept across leaving a room and joining again, nor over a race.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chat {
+    /// Heard and not yet cut into drawn lines, which takes the font.
+    waiting: RefCell<Vec<ChatLine>>,
+    drawn: RefCell<Vec<String>>,
+    /// Drawn lines below the box's last (`+0x70` less the four shown).
+    back: Cell<usize>,
+}
+
+impl Chat {
+    pub fn heard(&mut self, line: ChatLine) {
+        let waiting = self.waiting.get_mut();
+        waiting.push(line);
+        if waiting.len() > CHAT_WAITING {
+            waiting.remove(0);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Chat::default();
+    }
+
+    /// The lines heard since the last frame cut and added (`0x49FA00`): a
+    /// box scrolled back stays on its lines, one at the end follows.
+    pub fn lay(&self, strings: &Strings, most: f32, width: &dyn Fn(&str) -> f32) {
+        let mut waiting = self.waiting.borrow_mut();
+        if waiting.is_empty() {
+            return;
+        }
+        let mut drawn = self.drawn.borrow_mut();
+        for line in waiting.drain(..) {
+            for text in chat_wrap(&line.shown(strings), most, width) {
+                drawn.push(text);
+                if self.back.get() > 0 {
+                    self.back.set(self.back.get() + 1);
+                }
+            }
+        }
+        let mut bytes: usize = drawn.iter().map(|line| line.len() + 1).sum();
+        let mut drop = 0;
+        while bytes >= CHAT_KEPT_BYTES {
+            bytes -= drawn[drop].len() + 1;
+            drop += 1;
+        }
+        drawn.drain(..drop);
+        let most_back = drawn.len().saturating_sub(CHAT_SHOWN_LINES);
+        self.back.set(self.back.get().min(most_back));
+    }
+
+    /// One line back or on (`0x4BC120`, `0x4BC150`), held at both ends.
+    pub fn scroll(&self, back: bool) {
+        let most = self.lines().saturating_sub(CHAT_SHOWN_LINES);
+        let at = self.back.get();
+        self.back.set(if back {
+            (at + 1).min(most)
+        } else {
+            at.saturating_sub(1)
+        });
+    }
+
+    pub fn lines(&self) -> usize {
+        self.drawn.borrow().len()
+    }
+
+    /// The four lines shown (`0x4BC010`), one a line.
+    pub fn text(&self) -> String {
+        let drawn = self.drawn.borrow();
+        let end = drawn.len() - self.back.get().min(drawn.len());
+        drawn[end.saturating_sub(CHAT_SHOWN_LINES)..end].join("\n")
+    }
+
+    /// `Chat_ScrollBar` (`0x4BC010`: `0x538080(4, lines, first shown)`):
+    /// its handle and arrows only once there is more than the box shows.
+    pub fn bar(&self, changes: &mut Changes, package: &Package) {
+        let lines = self.lines();
+        let first = (lines.saturating_sub(self.back.get() + CHAT_SHOWN_LINES)) + 1;
+        let bar = scrollbar_changes(package, CHAT_BAR, CHAT_SHOWN_LINES, lines, first);
+        changes.by_hash.extend(bar.by_hash);
+    }
+}
+
+/// The chat's scroll bar (`0x4D2A70`: `0x542AC0(pkg, "Chat_ScrollBar", 1,
+/// 0, 0)`).
+const CHAT_BAR: Scrollbar = Scrollbar {
+    name: "Chat_ScrollBar",
+    vertical: true,
+    ends: false,
+};
 
 /// The room's changes: the track's details, the button, the six slots (the
 /// players, then "OPEN SLOT" to the most, then nothing), the focused row,
@@ -1025,7 +1469,7 @@ pub fn room_changes(
     strings: &Strings,
     label: &dyn Fn(&str) -> Option<String>,
     ms: f32,
-    chat: &[ChatLine],
+    chat: &Chat,
     menu_open: bool,
 ) -> Changes {
     let mut changes = Changes::default();
@@ -1061,17 +1505,15 @@ pub fn room_changes(
             number(i64::from(view.laps))
         },
     );
-    set_text(&mut changes, room::CHAT, chat_text(chat, strings));
-    set_script(
-        &mut changes,
-        room::CHAT_HERE,
-        if row == view.players.len() + 1 {
-            HIGHLIGHT
-        } else {
-            UNHIGHLIGHT
-        },
-        0.0,
-    );
+    set_text(&mut changes, room::CHAT, chat.text());
+    // "Chat Here" stays in the lime of its `INIT`: its `Highlight` and
+    // `UnHighlight`, which the original runs nowhere, put it behind the
+    // panel. Unfocused it is white, as the other rows' `UnHighlight` (ours).
+    let chatting = row == view.players.len() + 1;
+    set_script(&mut changes, room::CHAT_HERE, INIT, 0.0);
+    if !chatting {
+        changes.by_hash.entry(room::CHAT_HERE).or_default().colour = Some([255; 4]);
+    }
     // The game's details shown, the online service's private room's text
     // hidden (`0x4BBB..`: `+0x11BD` and `+0x11BC` clear in a LAN game).
     set_script(
@@ -1081,7 +1523,9 @@ pub fn room_changes(
         0.0,
     );
     set_script(&mut changes, room::PRIVATE, HIDE, 0.0);
-    // The button (`0x4D1EA0`, `0x49EFE0`).
+    // The button (`0x4D1EA0`, `0x49EFE0`): its text's scripts run its
+    // plate's and the box's (`BUTTON_HIGHLIGHT`, `BUTTON_UNHIGHLIGHT` and
+    // `READY`, the plate lit whole under dark words).
     let me_ready = view.players.get(view.me).is_some_and(|p| p.ready);
     set_text(
         &mut changes,
@@ -1097,15 +1541,26 @@ pub fn room_changes(
             },
         ),
     );
-    if view.host && !view.can_start() {
-        set_script(&mut changes, room::BUTTON, GREYED_OUT, 0.0);
-        set_script(&mut changes, room::BUTTON_FRAME, UNHIGHLIGHT, 0.0);
+    let (button, plate) = if view.host && !view.can_start() {
+        (GREYED_OUT, UNHIGHLIGHT)
+    } else if !view.host && me_ready {
+        (READY, READY)
     } else if row == 0 {
-        set_script(&mut changes, room::BUTTON, HIGHLIGHT, pulse);
-        set_script(&mut changes, room::BUTTON_FRAME, HIGHLIGHT, 0.0);
+        (HIGHLIGHT, HIGHLIGHT)
     } else {
-        set_script(&mut changes, room::BUTTON, UNHIGHLIGHT, 0.0);
-        set_script(&mut changes, room::BUTTON_FRAME, UNHIGHLIGHT, 0.0);
+        (UNHIGHLIGHT, UNHIGHLIGHT)
+    };
+    set_script(&mut changes, room::BUTTON, button, pulse);
+    set_script(&mut changes, room::BUTTON_FRAME, plate, 0.0);
+    // Ours: the box also stands round a greyed Start Race in focus, which
+    // the original leaves without a mark.
+    if (row == 0 && button != READY) || chatting {
+        set_script(&mut changes, room::BOX, HIGHLIGHT, pulse);
+        if chatting {
+            place_box(&mut changes, CHAT_BOX);
+        }
+    } else {
+        set_script(&mut changes, room::BOX, UNHIGHLIGHT, 0.0);
     }
     let open = usize::from(view.max_players).min(ROOM_SLOTS);
     for slot in 0..ROOM_SLOTS {
@@ -1114,16 +1569,11 @@ pub fn room_changes(
         match view.players.get(slot) {
             Some(player) => {
                 set_text(&mut changes, at(room::NAMES), player.name.clone());
+                let ready = player.ready || slot == 0;
                 set_script(
                     &mut changes,
                     at(room::READY),
-                    if player.ready { READY } else { NOT_READY },
-                    0.0,
-                );
-                set_script(
-                    &mut changes,
-                    at(room::STATUS),
-                    ping_script(player.ping_ms, focused),
+                    if ready { READY } else { NOT_READY },
                     0.0,
                 );
             }
@@ -1135,18 +1585,26 @@ pub fn room_changes(
                 };
                 set_text(&mut changes, at(room::NAMES), text);
                 set_script(&mut changes, at(room::READY), HIDE, 0.0);
-                set_script(&mut changes, at(room::STATUS), HIDE, 0.0);
             }
         }
-        set_script(
-            &mut changes,
-            at(room::BARS),
-            if focused { HIGHLIGHT } else { UNHIGHLIGHT },
-            0.0,
-        );
+        // The name's script runs its bar's; `D1_` to `D4_` colour a name by
+        // its ping in the online service's ranked games alone (`0x7F44BC`).
+        let lit = if focused { HIGHLIGHT } else { UNHIGHLIGHT };
+        set_script(&mut changes, at(room::NAMES), lit, 0.0);
+        set_script(&mut changes, at(room::BARS), lit, 0.0);
+        set_script(&mut changes, at(room::STATUS), HIDE, 0.0);
     }
-    // The focused player's details: blank off a player's row.
-    match row.checked_sub(1).and_then(|slot| view.players.get(slot)) {
+    // The focused player's details: blank off a player's row (`0x4BBA20`),
+    // the challenge "--" on one's own.
+    let focused = row.checked_sub(1).and_then(|slot| view.players.get(slot));
+    let circles = match focused {
+        Some(player) => ping_circles(player.ping_ms),
+        None => [feng_hash("Off"); 3],
+    };
+    for (n, script) in circles.into_iter().enumerate() {
+        set_script(&mut changes, room::CIRCLES + n as u32, script, 0.0);
+    }
+    match focused {
         Some(player) => {
             let car = if player.car.is_empty() {
                 NO_DETAIL.to_string()
@@ -1197,27 +1655,26 @@ pub fn room_changes(
 /// its rows' labels, the rows past them blank, the focused one lit.
 pub fn menu_changes(host: bool, rows: &[MenuRow], focus: usize, strings: &Strings) -> Changes {
     let mut changes = Changes::default();
-    let base = if host {
-        room::HOST_ROWS
+    let (texts, bars) = if host {
+        (room::HOST_ROWS, room::HOST_BARS)
     } else {
-        room::CLIENT_ROWS
+        (room::CLIENT_ROWS, room::CLIENT_BARS)
     };
     for slot in 0..room::MENU_ROWS {
-        let object = base + slot as u32;
-        let change = changes.by_hash.entry(object).or_default();
+        let lit = if slot == focus && slot < rows.len() {
+            HIGHLIGHT
+        } else {
+            UNHIGHLIGHT
+        };
+        // The text's script runs its bar's.
+        set_script(&mut changes, bars + slot as u32, lit, 0.0);
+        let change = changes.by_hash.entry(texts + slot as u32).or_default();
         change.text = Some(
             rows.get(slot)
                 .map(|row| word(strings, row.label()))
                 .unwrap_or_default(),
         );
-        change.script = Some((
-            if slot == focus && slot < rows.len() {
-                HIGHLIGHT
-            } else {
-                UNHIGHLIGHT
-            },
-            0.0,
-        ));
+        change.script = Some((lit, 0.0));
     }
     changes
 }
@@ -1229,13 +1686,10 @@ pub fn menu_changes(host: bool, rows: &[MenuRow], focus: usize, strings: &String
 pub enum Ask {
     /// The lobby opened, or Refresh (`0x4BB3F0`): the server's games.
     Games,
-    /// Join the lobby's game at this row, with the password typed for a
+    /// Join this game ([`LobbyGame::id`]), with the password typed for a
     /// locked one (`0x4F1620`); answered by [`Event::InRoom`] or
     /// [`Event::Refused`].
-    Join {
-        game: usize,
-        password: Option<String>,
-    },
+    Join { game: u16, password: Option<String> },
     /// Create Game's car chosen: host the game (`0x58D340`); answered by
     /// [`Event::InRoom`] or [`Event::Refused`] with
     /// [`text::CREATE_FAILED`].
@@ -1283,6 +1737,8 @@ pub enum Buttons {
     /// None: a wait the session ends ("Joining game...").
     Wait,
     Ok,
+    /// A wait that can be given up (`0x49EF50`'s, `CANCEL`).
+    Cancel,
     YesNo,
 }
 
@@ -1297,9 +1753,14 @@ pub enum Then {
     Main,
     Lobby,
     Servers,
+    /// View Car's wait for the car given up: the room.
+    StopViewing,
+    /// The connection warning's Yes: this game joined ([`LobbyGame::id`]).
+    Join(u16),
 }
 
-/// A dialog over a LAN screen, on `GenericDialog_SMALL.fng`.
+/// A dialog over a LAN screen, on `GenericDialog_SMALL.fng`; the
+/// connection warning's on `GenericDialog_LARGE.fng`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dialog {
     pub text: u32,
@@ -1342,6 +1803,11 @@ impl Dialog {
         }
     }
 
+    /// Drawn on `GenericDialog_LARGE.fng` by name (`0x4F1620`).
+    pub fn large(&self) -> bool {
+        matches!(self.then, Then::Join(_))
+    }
+
     /// The text as drawn, `%s` filled.
     pub fn body(&self, strings: &Strings) -> String {
         let format = strings.resolve(self.text);
@@ -1356,7 +1822,7 @@ impl Dialog {
     pub fn input(&mut self, input: Input) -> Option<bool> {
         match (self.buttons, input) {
             (Buttons::Wait, _) => None,
-            (Buttons::Ok, Input::Accept | Input::Back) => Some(true),
+            (Buttons::Ok | Buttons::Cancel, Input::Accept | Input::Back) => Some(true),
             (Buttons::YesNo, Input::Left | Input::Right | Input::Up | Input::Down) => {
                 self.focus = 1 - self.focus.min(1);
                 None
@@ -1371,8 +1837,9 @@ impl Dialog {
 /// What the system keyboard is typing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Typing {
-    /// A locked game's password (`UI_OLPassword.fng`), the lobby's row.
-    Join(usize),
+    /// A locked game's password (`UI_OLPassword.fng`), the game's
+    /// [`LobbyGame::id`].
+    Join(u16),
     /// Create Game's "Enter password" and "Confirm password".
     Password,
     Confirm,
@@ -1407,10 +1874,21 @@ pub enum Flow {
     SelectCar,
 }
 
+/// What a player menu opened over the room (`0x4E4A30`'s results 2 and 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Viewing {
+    /// View Track Map: `UI_OL_ViewTrack.fng` (`0x4F26F0`).
+    Track,
+    /// View Car: `UI_OL_ViewCar.fng` (`0x49EF50`) on this session slot's
+    /// car, "Retrieving car information ..." before it until it comes.
+    Car(u8),
+}
+
 /// The LAN screens' state in the front end, and the views `main.rs` fills.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Front {
     pub lobby: LobbyView,
+    pub order: Order,
     pub room: RoomView,
     /// Hosting the LAN server (its BACK question's words).
     pub hosting: bool,
@@ -1420,7 +1898,10 @@ pub struct Front {
     pub room_row: usize,
     /// A player menu over the room: the player's slot and its row.
     pub room_menu: Option<(usize, usize)>,
+    /// The view a player menu opened, or waits for a car to open.
+    pub viewing: Option<Viewing>,
     pub options: GameOptions,
+    /// Create Game's options page's rows, or the filter's, and the one on.
     pub option_rows: Vec<Admitted>,
     pub option: usize,
     pub flow: Flow,
@@ -1430,24 +1911,37 @@ pub struct Front {
     pub typing: Option<Typing>,
     /// LAN Main's Options open (its BACK comes back here).
     pub in_options: bool,
-    /// The room's chat, oldest first, at most [`CHAT_KEPT`].
-    pub chat: Vec<ChatLine>,
+    /// The room's chat.
+    pub chat: Chat,
 }
+
+/// A round trip past this is a bad connection (`0x4F1620`, `0xAF`).
+const BAD_PING_MS: u32 = 175;
 
 /// A lobby press's outcome for the front end to carry out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LobbyStep {
     Create,
-    /// A locked game: its password first.
-    Password(usize),
+    /// A locked game ([`LobbyGame::id`]): its password first.
+    Password(u16),
+    /// The filter's page.
+    Filter,
     Back,
 }
 
 impl Front {
     /// A press on the lobby (`0x4FCDA0`): UP and DOWN the games, LEFT and
     /// RIGHT the buttons, held at the ends; ACCEPT the focused button;
-    /// BACK to LAN Main (`0x50D180(5)`, `UI_OLMain.fng`).
-    pub fn lobby_input(&mut self, input: Input, asks: &mut Option<Ask>) -> Option<LobbyStep> {
+    /// BACK to LAN Main (`0x50D180(5)`, `UI_OLMain.fng`). Ours: L and R
+    /// the column sorted by, SQUARE its other direction (the PC's mouse on
+    /// the columns' heads). `warn` is LAN Options' Bad Game Connection
+    /// Warning.
+    pub fn lobby_input(
+        &mut self,
+        input: Input,
+        warn: bool,
+        asks: &mut Option<Ask>,
+    ) -> Option<LobbyStep> {
         let games = self.lobby.games.len();
         match input {
             Input::Up => self.lobby_row = self.lobby_row.saturating_sub(1),
@@ -1458,25 +1952,95 @@ impl Front {
                 LobbyButton::CreateGame => return Some(LobbyStep::Create),
                 LobbyButton::JoinGame => {
                     let game = self.lobby.games.get(self.lobby_row)?;
-                    if game.password {
-                        return Some(LobbyStep::Password(self.lobby_row));
+                    // The warning first (`0x4F1620`), No the one lit.
+                    let bad = match game.ping_ms {
+                        None => Some(text::UNKNOWN_CONNECTION),
+                        Some(ms) if ms > BAD_PING_MS => Some(text::BAD_CONNECTION),
+                        Some(_) => None,
+                    };
+                    if let Some(words) = bad.filter(|_| warn) {
+                        self.dialog = Some(Dialog::question(words, Then::Join(game.id)));
+                        return None;
                     }
-                    self.join(self.lobby_row, None, asks);
+                    return self.join_step(game.id, asks);
                 }
                 LobbyButton::Refresh => *asks = Some(Ask::Games),
-                LobbyButton::Filter => {}
+                LobbyButton::Filter => return Some(LobbyStep::Filter),
             },
+            Input::Previous | Input::Next => self.order.step(input == Input::Next),
+            Input::Reset => self.order.press(self.order.by),
             Input::Back => return Some(LobbyStep::Back),
-            _ => {}
+            Input::Head(column) => {
+                if let Some(&column) = COLUMNS.get(usize::from(column)) {
+                    self.order.press(column);
+                }
+            }
+            Input::Quit => {}
         }
         None
     }
 
-    /// A join asked: "Joining game '%s'..." until the session answers.
-    pub fn join(&mut self, game: usize, password: Option<String>, asks: &mut Option<Ask>) {
-        let name = self.lobby.games.get(game).map(|g| g.name.clone());
-        self.dialog = Some(Dialog::wait(text::JOINING, name));
+    /// A join gone on with: the password's page for a locked game, else
+    /// the join. A game gone from the list since is asked for, and refused
+    /// by the server.
+    pub fn join_step(&mut self, game: u16, asks: &mut Option<Ask>) -> Option<LobbyStep> {
+        if self.listed(game).is_some_and(|game| game.password) {
+            return Some(LobbyStep::Password(game));
+        }
+        self.join(game, None, asks);
+        None
+    }
+
+    fn listed(&self, game: u16) -> Option<&LobbyGame> {
+        self.lobby.games.iter().find(|listed| listed.id == game)
+    }
+
+    /// A join asked: "Joining game '%s'..." until the session answers. The
+    /// game's mode, collisions and Race Breaker become this player's
+    /// settings, as the original's join writes them (`0x58B070`).
+    pub fn join(&mut self, game: u16, password: Option<String>, asks: &mut Option<Ask>) {
+        let listed = self.listed(game).cloned();
+        if let Some(listed) = &listed {
+            self.options.kind = listed.kind;
+            self.options.collisions = listed.collisions;
+            self.options.race_breaker = listed.race_breaker;
+        }
+        self.dialog = Some(Dialog::wait(text::JOINING, listed.map(|game| game.name)));
         *asks = Some(Ask::Join { game, password });
+    }
+
+    /// The server's games as the session has them now: the ones this
+    /// player's settings admit, their car of class `own`, in the order
+    /// chosen, the row staying on its game: by its id, since two hosts may
+    /// have one name, else by its name (`0x4D1380`), a game made again.
+    pub fn set_lobby(
+        &mut self,
+        mut view: LobbyView,
+        own: Option<u8>,
+        course: &dyn Fn(u16) -> String,
+    ) {
+        let own = own.unwrap_or(UNRATED_CLASS);
+        let options = &self.options;
+        view.games.retain(|game| options.admits(game, own));
+        self.order.sort(&mut view.games, course);
+        let on = self.lobby.games.get(self.lobby_row);
+        let kept = on.and_then(|on| {
+            let games = &view.games;
+            games
+                .iter()
+                .position(|game| game.id == on.id)
+                .or_else(|| games.iter().position(|game| game.name == on.name))
+        });
+        self.lobby_row = kept
+            .unwrap_or(self.lobby_row)
+            .min(view.games.len().saturating_sub(1));
+        self.lobby = view;
+    }
+
+    /// The filter's page opened (`0x4D4560`).
+    pub fn open_filters(&mut self) {
+        self.option_rows = filter_rows(&mut self.options);
+        self.option = step_option(&self.option_rows, 0, None);
     }
 
     /// The room's rows: the button, the players, then "Chat Here".
@@ -1484,16 +2048,9 @@ impl Front {
         2 + self.room.players.len()
     }
 
-    /// A chat line heard, the oldest dropped past [`CHAT_KEPT`].
-    pub fn heard(&mut self, line: ChatLine) {
-        self.chat.push(line);
-        if self.chat.len() > CHAT_KEPT {
-            self.chat.remove(0);
-        }
-    }
-
     /// A press in the room (`0x4E4A30`, `0x4D1BD0`): UP and DOWN the rows,
-    /// ACCEPT the button or a player's menu, BACK the leave question.
+    /// ACCEPT the button or a player's menu, L and R the chat a line back
+    /// and on (`PAD_LTRIGGER`, `PAD_RTRIGGER`), BACK the leave question.
     pub fn room_input(&mut self, input: Input, asks: &mut Option<Ask>) {
         if let Some((slot, row)) = self.room_menu {
             let rows = menu_rows(self.room.host, self.room.kind, slot == self.room.me);
@@ -1519,6 +2076,25 @@ impl Front {
                         self.typing = Some(Typing::Private(slot));
                         self.room_menu = None;
                     }
+                    if rows.get(row) == Some(&MenuRow::ViewTrack) {
+                        self.viewing = Some(Viewing::Track);
+                        self.room_menu = None;
+                    }
+                    if rows.get(row) == Some(&MenuRow::ViewCar) {
+                        if let Some(player) = self.room.players.get(slot) {
+                            self.viewing = Some(Viewing::Car(player.slot));
+                            if player.look.is_none() {
+                                self.dialog = Some(Dialog {
+                                    text: text::RETRIEVING_CAR,
+                                    arg: None,
+                                    buttons: Buttons::Cancel,
+                                    focus: 0,
+                                    then: Then::StopViewing,
+                                });
+                            }
+                        }
+                        self.room_menu = None;
+                    }
                 }
                 Input::Back => self.room_menu = None,
                 _ => {}
@@ -1530,6 +2106,8 @@ impl Front {
             Input::Down => {
                 self.room_row = (self.room_row + 1).min(self.room_rows().saturating_sub(1))
             }
+            Input::Previous => self.chat.scroll(true),
+            Input::Next => self.chat.scroll(false),
             Input::Accept if self.room_row == 0 => {
                 if self.room.host {
                     if self.room.can_start() && self.room.countdown_ms.is_none() {
@@ -1562,6 +2140,59 @@ impl Front {
         }
     }
 
+    /// The player whose car View Car shows, once the car has come.
+    pub fn viewed(&self) -> Option<(&RoomPlayer, &CarLook)> {
+        let Some(Viewing::Car(slot)) = self.viewing else {
+            return None;
+        };
+        let player = self.room.players.iter().find(|p| p.slot == slot)?;
+        Some((player, player.look.as_ref()?))
+    }
+
+    /// The room as the session has it now. A player menu and a private
+    /// line being typed stay their player's as others come and go, and
+    /// close with it (ours: the menu held a place in the list, and a kick
+    /// or a message went to whoever stood there); a view closes when its
+    /// player leaves, and when the countdown or the start begins, so the
+    /// room shows them (ours).
+    pub fn set_room(&mut self, view: RoomView) {
+        let began = (view.countdown_ms.is_some() && self.room.countdown_ms.is_none())
+            || view.starting_ms.is_some();
+        let old = std::mem::replace(&mut self.room, view);
+        let place = |at: usize| {
+            let slot = old.players.get(at)?.slot;
+            self.room.players.iter().position(|p| p.slot == slot)
+        };
+        if let Some((at, row)) = self.room_menu {
+            self.room_menu = place(at).map(|at| (at, row));
+        }
+        if let Some(Typing::Private(at)) = self.typing {
+            // Past the last row: a line typed to no one is not sent.
+            self.typing = Some(Typing::Private(place(at).unwrap_or(usize::MAX)));
+        }
+        let gone = match self.viewing {
+            Some(Viewing::Car(slot)) => !self.room.players.iter().any(|p| p.slot == slot),
+            _ => false,
+        };
+        // The highlight stays on its row: the same player's, or "Chat Here"
+        // as the players above it come and go.
+        self.room_row = match self.room_row {
+            0 => 0,
+            row if row > old.players.len() => self.room.players.len() + 1,
+            row => place(row - 1).map_or(row.min(self.room.players.len()), |at| at + 1),
+        };
+        if gone || began {
+            self.viewing = None;
+        }
+        let retrieving = self
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.then == Then::StopViewing);
+        if retrieving && (self.viewing.is_none() || self.viewed().is_some()) {
+            self.dialog = None;
+        }
+    }
+
     /// The keyboard's text for Create Game's password rows, at most
     /// [`PASSWORD_MAX`] characters.
     pub fn typed(&mut self, typing: Typing, text: &str) {
@@ -1572,6 +2203,23 @@ impl Front {
             Typing::Join(_) | Typing::Chat | Typing::Private(_) => {}
         }
     }
+}
+
+/// View Car's changes (`0x4F2600`, `0x4A23F0`): the title the player's
+/// name (`0x7F4500`; the label set after it, "Opponent Ride", is in no
+/// language file and leaves it), and the car's three bars (`0x4A22A0`,
+/// `0x4A2370`). The logos are the car screen's.
+pub fn view_car_changes(package: &Package, player: &RoomPlayer, look: &CarLook) -> Changes {
+    let mut changes = Changes::default();
+    set_text(
+        &mut changes,
+        crate::quick_race::HEADER_TEXT,
+        player.name.clone(),
+    );
+    for (bar, value) in crate::feng::PACKAGE_BARS.iter().zip(look.bars) {
+        crate::feng::stat_bar(&mut changes, package, bar, value, value);
+    }
+    changes
 }
 
 // ------------------------------------------------------------- Pre-race
@@ -1741,6 +2389,9 @@ mod tests {
             max_players: 4,
             ping_ms: Some(12),
             password,
+            collisions: true,
+            race_breaker: true,
+            ..LobbyGame::default()
         }
     }
 
@@ -1787,16 +2438,74 @@ mod tests {
         front.room_input(Input::Accept, &mut asks);
         assert_eq!(front.typing, Some(Typing::Private(0)));
         assert_eq!(front.room_menu, None);
-        for n in 0..CHAT_KEPT + 3 {
-            front.heard(ChatLine {
-                name: "Host".into(),
-                text: format!("{n}"),
-                private: false,
-                sent: false,
-            });
+    }
+
+    fn said(name: &str, text: &str) -> ChatLine {
+        ChatLine {
+            name: name.into(),
+            text: text.into(),
+            private: false,
+            sent: false,
         }
-        assert_eq!(front.chat.len(), CHAT_KEPT);
-        assert_eq!(front.chat[0].text, "3");
+    }
+
+    /// The chat's box: four lines, L back and R on, held at both ends; a
+    /// box scrolled back stays where it is when a line comes, one at the
+    /// end follows it; the oldest lines dropped past 4 KiB.
+    #[test]
+    fn the_chat_scrolls_and_keeps_its_place() {
+        let strings = Strings::default();
+        let width = |text: &str| text.chars().count() as f32;
+        let mut front = Front::default();
+        let mut asks = None;
+        front.chat.heard(said("PC", "0"));
+        front.chat.lay(&strings, 100.0, &width);
+        front.room_input(Input::Previous, &mut asks);
+        assert_eq!(front.chat.text(), "PC> 0");
+        for n in 1..7 {
+            front.chat.heard(said("PC", &n.to_string()));
+        }
+        front.chat.lay(&strings, 100.0, &width);
+        assert_eq!(front.chat.text(), "PC> 3\nPC> 4\nPC> 5\nPC> 6");
+        front.room_input(Input::Previous, &mut asks);
+        assert_eq!(front.chat.text(), "PC> 2\nPC> 3\nPC> 4\nPC> 5");
+        front.chat.heard(said("PC", "7"));
+        front.chat.lay(&strings, 100.0, &width);
+        assert_eq!(front.chat.text(), "PC> 2\nPC> 3\nPC> 4\nPC> 5");
+        for _ in 0..9 {
+            front.room_input(Input::Previous, &mut asks);
+        }
+        assert_eq!(front.chat.text(), "PC> 0\nPC> 1\nPC> 2\nPC> 3");
+        for _ in 0..9 {
+            front.room_input(Input::Next, &mut asks);
+        }
+        assert_eq!(front.chat.text(), "PC> 4\nPC> 5\nPC> 6\nPC> 7");
+        front.chat.heard(said("PC", "8"));
+        front.chat.lay(&strings, 100.0, &width);
+        assert!(front.chat.text().ends_with("PC> 8"));
+        for _ in 0..200 {
+            front.chat.heard(said("PC", &"x".repeat(90)));
+            front.chat.lay(&strings, 100.0, &width);
+        }
+        assert_eq!(front.chat.lines(), (CHAT_KEPT_BYTES - 1) / 95);
+        front.chat.clear();
+        assert_eq!(front.chat.text(), "");
+    }
+
+    /// The chat's cut: at the last space before the width, else at it.
+    #[test]
+    fn a_chat_line_is_cut_at_its_spaces() {
+        let width = |text: &str| text.chars().count() as f32;
+        assert_eq!(
+            chat_wrap("one two three four", 10.0, &width),
+            ["one two", "three", "four"]
+        );
+        assert_eq!(
+            chat_wrap("abcdefghijklmnop", 10.0, &width),
+            ["abcdefghi", "jklmnop"]
+        );
+        assert_eq!(chat_wrap("ééé", 1.0, &width), ["é", "é", "é"]);
+        assert!(chat_wrap("", 10.0, &width).is_empty());
     }
     #[test]
     fn the_scripts_are_their_names() {
@@ -1845,37 +2554,56 @@ mod tests {
             );
         }
         assert_eq!(room::BUTTON, feng_hash("Option_Button_1"));
-        assert_eq!(ping_script(Some(20), true), feng_hash("Highlight"));
-        assert_eq!(ping_script(Some(100), false), feng_hash("D2_UnHighlight"));
-        assert_eq!(ping_script(None, false), feng_hash("D4_UnHighlight"));
+        for n in 1..=3 {
+            assert_eq!(
+                room::CIRCLES + n - 1,
+                feng_hash(&format!("Ping_Circle_{n}"))
+            );
+        }
+        let (good, fair) = (feng_hash("GoodConnection"), feng_hash("RegConnection"));
+        let (bad, off) = (feng_hash("BadConnection"), feng_hash("Off"));
+        assert_eq!(ping_circles(Some(50)), [good; 3]);
+        assert_eq!(ping_circles(Some(51)), [fair, fair, off]);
+        assert_eq!(ping_circles(Some(150)), [fair, fair, off]);
+        assert_eq!(ping_circles(Some(151)), [bad, off, off]);
+        assert_eq!(ping_circles(None), [feng_hash("Unknown"); 3]);
     }
 
     #[test]
     fn the_lobby_moves_joins_and_creates() {
         let mut front = Front::default();
-        front.lobby.games = vec![game("Garage", false), game("Locked", true)];
+        front.lobby.games = vec![
+            game("Garage", false),
+            LobbyGame {
+                id: 9,
+                ..game("Locked", true)
+            },
+        ];
         let mut asks = None;
         // Held at the ends, the buttons as the rows.
-        front.lobby_input(Input::Up, &mut asks);
-        front.lobby_input(Input::Left, &mut asks);
+        front.lobby_input(Input::Up, true, &mut asks);
+        front.lobby_input(Input::Left, true, &mut asks);
         assert_eq!((front.lobby_row, front.lobby_button), (0, 0));
         assert_eq!(
-            front.lobby_input(Input::Accept, &mut asks),
+            front.lobby_input(Input::Accept, true, &mut asks),
             Some(LobbyStep::Create)
         );
         for _ in 0..5 {
-            front.lobby_input(Input::Right, &mut asks);
+            front.lobby_input(Input::Right, true, &mut asks);
         }
         assert_eq!(front.lobby_button, 3);
-        // Filter takes nothing; Refresh asks the games.
-        assert_eq!(front.lobby_input(Input::Accept, &mut asks), None);
+        // Filter opens its page; Refresh asks the games.
+        assert_eq!(
+            front.lobby_input(Input::Accept, true, &mut asks),
+            Some(LobbyStep::Filter)
+        );
         assert_eq!(asks, None);
-        front.lobby_input(Input::Left, &mut asks);
-        front.lobby_input(Input::Accept, &mut asks);
+        front.lobby_input(Input::Left, true, &mut asks);
+        front.lobby_input(Input::Accept, true, &mut asks);
         assert_eq!(asks.take(), Some(Ask::Games));
         // Join: the open game at once, the locked one its password first.
-        front.lobby_input(Input::Left, &mut asks);
-        front.lobby_input(Input::Accept, &mut asks);
+        front.lobby_input(Input::Left, true, &mut asks);
+        front.lobby_input(Input::Accept, true, &mut asks);
         assert_eq!(
             asks.take(),
             Some(Ask::Join {
@@ -1889,18 +2617,293 @@ mod tests {
         );
         front.dialog = None;
         for _ in 0..3 {
-            front.lobby_input(Input::Down, &mut asks);
+            front.lobby_input(Input::Down, true, &mut asks);
         }
         assert_eq!(front.lobby_row, 1);
         assert_eq!(
-            front.lobby_input(Input::Accept, &mut asks),
-            Some(LobbyStep::Password(1))
+            front.lobby_input(Input::Accept, true, &mut asks),
+            Some(LobbyStep::Password(9))
         );
         assert_eq!(asks, None);
         assert_eq!(
-            front.lobby_input(Input::Back, &mut asks),
+            front.lobby_input(Input::Back, true, &mut asks),
             Some(LobbyStep::Back)
         );
+    }
+
+    /// The warning before a join (`0x4F1620`): over 175 ms or unmeasured,
+    /// No the one lit, Yes on to the password or the join; none with the
+    /// option off.
+    #[test]
+    fn a_slow_games_join_asks_first() {
+        let ping = |ping_ms, password| LobbyGame {
+            id: 4,
+            ping_ms,
+            ..game("Far", password)
+        };
+        let mut asks = None;
+        for (listed, warn, words) in [
+            (ping(Some(175), false), true, None),
+            (ping(Some(176), false), true, Some(text::BAD_CONNECTION)),
+            (ping(None, false), true, Some(text::UNKNOWN_CONNECTION)),
+            (ping(None, false), false, None),
+        ] {
+            let mut front = Front {
+                lobby_button: 1,
+                ..Front::default()
+            };
+            front.lobby.games = vec![listed];
+            assert_eq!(front.lobby_input(Input::Accept, warn, &mut asks), None);
+            let dialog = front.dialog.clone().expect("a dialog");
+            match words {
+                Some(words) => {
+                    assert_eq!((dialog.text, dialog.focus), (words, 1));
+                    assert_eq!(dialog.then, Then::Join(4));
+                    assert!(dialog.large());
+                    assert_eq!(asks, None);
+                    assert_eq!(front.join_step(4, &mut asks), None);
+                }
+                None => assert!(!dialog.large()),
+            }
+            assert_eq!(
+                asks.take(),
+                Some(Ask::Join {
+                    game: 4,
+                    password: None
+                })
+            );
+            assert_eq!(front.dialog.unwrap().text, text::JOINING);
+        }
+        let mut front = Front::default();
+        front.lobby.games = vec![ping(None, true)];
+        assert_eq!(front.join_step(4, &mut asks), Some(LobbyStep::Password(4)));
+        assert_eq!(asks, None);
+    }
+
+    /// The lobby lists by the settings it always has: its mode, collisions
+    /// and Race Breaker, the host's class under Evenly Matched, and none
+    /// racing; the row stays on its game.
+    #[test]
+    fn the_lobby_lists_what_the_filter_admits() {
+        let mut front = Front::default();
+        let view = || LobbyView {
+            games: vec![
+                game("Circuit", false),
+                LobbyGame {
+                    kind: kind::DRAG,
+                    ..game("Drag", false)
+                },
+                LobbyGame {
+                    collisions: false,
+                    ..game("Ghosts", false)
+                },
+                LobbyGame {
+                    race_breaker: false,
+                    ..game("No Breaker", false)
+                },
+                LobbyGame {
+                    started: true,
+                    ..game("Racing", false)
+                },
+                LobbyGame {
+                    class: Some(1),
+                    ..game("Matched", false)
+                },
+                LobbyGame {
+                    ping_ms: Some(40),
+                    ..game("Second", false)
+                },
+            ],
+            players_online: 9,
+            games_created: 7,
+        };
+        let course = |_| String::new();
+        let mut shown = |front: &mut Front, own| {
+            front.set_lobby(view(), own, &course);
+            assert_eq!(front.lobby.games_created, 7);
+            let names = front.lobby.games.iter().map(|game| game.name.clone());
+            names.collect::<Vec<String>>()
+        };
+        assert_eq!(shown(&mut front, Some(1)), ["Circuit", "Second"]);
+        front.lobby_row = 1;
+        // Sorted the other way, the row follows its game.
+        front.order.press(Column::Connection);
+        front.order.press(Column::Connection);
+        assert_eq!(shown(&mut front, Some(1)), ["Second", "Circuit"]);
+        assert_eq!(front.lobby_row, 0);
+        front.options.any_class = false;
+        assert_eq!(shown(&mut front, Some(1)), ["Matched"]);
+        assert!(shown(&mut front, Some(0)).is_empty());
+        assert!(shown(&mut front, None).is_empty());
+        assert_eq!(front.lobby_row, 0);
+        front.options = GameOptions {
+            collisions: false,
+            ..GameOptions::default()
+        };
+        assert_eq!(shown(&mut front, None), ["Ghosts"]);
+        front.options = GameOptions {
+            kind: kind::DRAG,
+            ..GameOptions::default()
+        };
+        assert_eq!(shown(&mut front, None), ["Drag"]);
+        // A join takes the game's settings (`0x58B070`).
+        front.options.race_breaker = false;
+        front.join(0, None, &mut None);
+        assert!(front.options.race_breaker);
+    }
+
+    /// Two hosts of one name: the row stays on the second as the list is
+    /// read again, and a game made again under a new id keeps it by name.
+    #[test]
+    fn the_lobbys_row_stays_on_its_game() {
+        let view = |ids: &[(u16, &str)]| LobbyView {
+            games: ids
+                .iter()
+                .map(|&(id, name)| LobbyGame {
+                    id,
+                    name: name.into(),
+                    collisions: true,
+                    race_breaker: true,
+                    kind: GameOptions::default().kind,
+                    ..LobbyGame::default()
+                })
+                .collect(),
+            ..LobbyView::default()
+        };
+        let course = |_| String::new();
+        let mut front = Front::default();
+        front.set_lobby(view(&[(1, "Vita 5"), (2, "Vita 5")]), Some(0), &course);
+        assert_eq!(front.lobby.games.len(), 2);
+        front.lobby_row = 1;
+        front.set_lobby(view(&[(1, "Vita 5"), (2, "Vita 5")]), Some(0), &course);
+        assert_eq!(front.lobby.games[front.lobby_row].id, 2);
+        front.set_lobby(view(&[(1, "Vita 7"), (3, "Vita 5")]), Some(0), &course);
+        assert_eq!(front.lobby.games[front.lobby_row].id, 3);
+    }
+
+    /// The filter's page: four rows, the mode wrapping either way, Race
+    /// Breaker No and greyed in a drift and Street X.
+    #[test]
+    fn the_filters_rows() {
+        let mut front = Front::default();
+        let mut settings = Settings::initial();
+        front.open_filters();
+        let rows: Vec<OptionRow> = front.option_rows.iter().map(|a| a.row).collect();
+        assert_eq!(
+            rows,
+            [
+                OptionRow::GameMode,
+                OptionRow::Class,
+                OptionRow::RaceBreaker,
+                OptionRow::Collisions,
+            ]
+        );
+        assert!(front.option_rows.iter().all(|a| a.enabled));
+        assert_eq!(front.option, 0);
+        let mut turn = |front: &mut Front, row, right| {
+            edit(
+                &mut settings,
+                &mut front.options,
+                &mut front.option_rows,
+                row,
+                right,
+            );
+        };
+        let mut seen = vec![front.options.kind];
+        for _ in 0..FILTER_MODES.len() {
+            turn(&mut front, OptionRow::GameMode, true);
+            seen.push(front.options.kind);
+            let none = matches!(front.options.kind, kind::DRIFT | kind::STREET_X);
+            assert_eq!(front.option_rows[2].enabled, !none);
+            if none {
+                assert!(!front.options.race_breaker);
+            }
+        }
+        assert_eq!(seen[..7], FILTER_MODES);
+        assert_eq!(seen[7], kind::CIRCUIT);
+        turn(&mut front, OptionRow::GameMode, false);
+        assert_eq!(front.options.kind, kind::OUTRUN);
+        // Through the drift it was made No, and stays so.
+        assert!(!front.options.race_breaker);
+        turn(&mut front, OptionRow::RaceBreaker, true);
+        turn(&mut front, OptionRow::Class, true);
+        turn(&mut front, OptionRow::Collisions, true);
+        assert!(front.options.race_breaker);
+        assert!(!front.options.any_class && !front.options.collisions);
+        // Outrun is kept, a mode the filter does not offer comes back a
+        // circuit.
+        front.open_filters();
+        assert_eq!(front.options.kind, kind::OUTRUN);
+        front.options.kind = kind::FREE_RUN;
+        front.open_filters();
+        assert_eq!(front.options.kind, kind::CIRCUIT);
+    }
+
+    /// The heads' order (`0x4FAA60`): each its own turn, up first; L and R
+    /// along them, held at the ends; ties as the server sent them.
+    #[test]
+    fn the_lobbys_order() {
+        let listed = |name: &str, players, track, ping_ms| LobbyGame {
+            players,
+            track,
+            ping_ms,
+            ..game(name, false)
+        };
+        let games = [
+            listed("bravo", 3, 1, Some(90)),
+            listed("Alpha", 1, 3, None),
+            listed("Delta", 3, 2, Some(20)),
+        ];
+        let course = |track: u16| format!("Course {track}");
+        let names = |order: &Order| -> String {
+            let mut games = games.to_vec();
+            order.sort(&mut games, &course);
+            games.iter().map(|game| &game.name[..1]).collect()
+        };
+        let mut order = Order::default();
+        assert_eq!(names(&order), "DbA");
+        order.press(Column::Connection);
+        assert_eq!(names(&order), "DbA");
+        order.press(Column::Connection);
+        assert_eq!(names(&order), "AbD");
+        order.press(Column::Name);
+        assert_eq!(names(&order), "AbD");
+        order.press(Column::Racers);
+        assert_eq!(names(&order), "AbD");
+        order.press(Column::Racers);
+        assert_eq!(names(&order), "bDA");
+        order.press(Column::Type);
+        assert_eq!(names(&order), "bAD");
+        order.press(Column::Course);
+        assert_eq!(names(&order), "bDA");
+        // L and R: the Racers' head keeps its turn, the ends hold.
+        order.step(false);
+        assert_eq!((order.by, names(&order)), (Column::Racers, "bDA".into()));
+        order.step(false);
+        order.step(false);
+        assert_eq!(order.by, Column::Name);
+        for _ in 0..4 {
+            order.step(true);
+        }
+        assert_eq!(
+            (order.by, names(&order)),
+            (Column::Connection, "AbD".into())
+        );
+        let mut front = Front::default();
+        front.lobby_input(Input::Previous, true, &mut None);
+        assert_eq!(front.order.by, Column::Course);
+        front.lobby_input(Input::Reset, true, &mut None);
+        assert_eq!(front.order.turned[Column::Course as usize], Some(false));
+        // A head tapped, by its number.
+        for (at, column) in COLUMNS.into_iter().enumerate() {
+            assert_eq!(column as usize, at);
+            let mut front = Front::default();
+            front.lobby_input(Input::Head(at as u8), true, &mut None);
+            assert_eq!(
+                (front.order.by, front.order.turned[at]),
+                (column, Some(true))
+            );
+        }
     }
 
     #[test]
@@ -2013,7 +3016,7 @@ mod tests {
             OptionRow::OutrunPoints,
             false,
         );
-        assert_eq!(options.outrun_points, 6);
+        assert_eq!(options.outrun_points, 1);
         edit(
             &mut settings,
             &mut options,
@@ -2037,7 +3040,7 @@ mod tests {
             OptionRow::Collisions,
             true,
         );
-        assert!(options.any_class && options.collisions);
+        assert!(!options.any_class && !options.collisions);
     }
 
     #[test]
@@ -2103,6 +3106,79 @@ mod tests {
         assert!(front.room.countdown_done());
     }
 
+    /// View Track Map and View Car over the room: the car's wait and its
+    /// Cancel, the view once the car has come, and what closes them; a
+    /// player menu and a private line keep their player as others leave.
+    #[test]
+    fn the_player_menu_opens_its_views() {
+        let player = |slot: u8, come: bool| RoomPlayer {
+            slot,
+            name: format!("Player {slot}"),
+            look: come.then(|| CarLook {
+                model: "RX8".into(),
+                bars: [0.5; 3],
+            }),
+            ..RoomPlayer::default()
+        };
+        let room = |players: Vec<RoomPlayer>| RoomView {
+            players,
+            kind: kind::CIRCUIT,
+            ..RoomView::default()
+        };
+        let mut asks = None;
+        let mut front = Front::default();
+        front.set_room(room(vec![
+            player(0, true),
+            player(1, true),
+            player(3, false),
+        ]));
+        // The third player's menu: View Track Map first, View Car under it.
+        front.room_row = 3;
+        front.room_input(Input::Accept, &mut asks);
+        front.room_input(Input::Accept, &mut asks);
+        assert_eq!(
+            (front.viewing, front.room_menu),
+            (Some(Viewing::Track), None)
+        );
+        front.viewing = None;
+        front.room_input(Input::Accept, &mut asks);
+        assert_eq!(front.room_menu, Some((2, 0)));
+        // The second player gone, the menu is still the third's.
+        front.set_room(room(vec![player(0, true), player(3, false)]));
+        assert_eq!(front.room_menu, Some((1, 0)));
+        front.room_input(Input::Down, &mut asks);
+        front.room_input(Input::Accept, &mut asks);
+        // Its car not in yet: the wait, which Cancel gives up.
+        assert_eq!(front.viewing, Some(Viewing::Car(3)));
+        assert_eq!(front.viewed(), None);
+        let wait = front.dialog.as_mut().expect("the wait");
+        assert_eq!(
+            (wait.text, wait.buttons, wait.then),
+            (text::RETRIEVING_CAR, Buttons::Cancel, Then::StopViewing)
+        );
+        assert_eq!(wait.input(Input::Accept), Some(true));
+        // In: the view, the wait gone.
+        front.set_room(room(vec![player(0, true), player(3, true)]));
+        assert_eq!(front.dialog, None);
+        assert_eq!(front.viewed().map(|(p, _)| p.slot), Some(3));
+        // The countdown shows the room again.
+        let mut counting = front.room.clone();
+        counting.countdown_ms = Some(0);
+        front.set_room(counting.clone());
+        assert_eq!(front.viewing, None);
+        // Opened during it, it stays, until its player leaves.
+        front.viewing = Some(Viewing::Car(3));
+        front.typing = Some(Typing::Private(1));
+        front.set_room(counting);
+        assert_eq!(front.viewing, Some(Viewing::Car(3)));
+        assert_eq!(front.typing, Some(Typing::Private(1)));
+        front.room_menu = Some((1, 0));
+        front.set_room(room(vec![player(0, true)]));
+        assert_eq!((front.viewing, front.room_menu), (None, None));
+        assert_eq!(front.typing, Some(Typing::Private(usize::MAX)));
+        assert_eq!(asks, None);
+    }
+
     #[test]
     fn a_dialog_answers() {
         let mut ok = Dialog::ok(text::GAME_FULL, Then::Lobby);
@@ -2143,7 +3219,7 @@ mod tests {
     #[ignore]
     fn render_args() {
         use crate::feng::rest_check::fonts_and_strings;
-        let (Ok(dir), Some((_fonts, strings))) =
+        let (Ok(dir), Some((fonts, strings))) =
             (std::env::var("LAN_RENDER_DIR"), fonts_and_strings())
         else {
             return;
@@ -2160,14 +3236,18 @@ mod tests {
             "Unlocked",
             "Flash",
             "GreyedOut",
+            "Init",
+            "INIT_PULSE",
+            "Off",
+            "Unknown",
+            "GoodConnection",
+            "RegConnection",
+            "BadConnection",
+            "Sort Up",
+            "Sort Down",
         ]
         .into_iter()
         .map(str::to_string)
-        .chain(
-            ["D1_", "D2_", "D3_", "D4_"]
-                .into_iter()
-                .flat_map(|prefix| [format!("{prefix}Highlight"), format!("{prefix}UnHighlight")]),
-        )
         .map(|name| (feng_hash(&name), name))
         .collect();
         let args = |changes: &Changes| -> String {
@@ -2180,10 +3260,21 @@ mod tests {
                     let flag = if hidden { "--hide" } else { "--show" };
                     out.push_str(&format!("{flag} {hash:08X}\n"));
                 }
+                if let Some([x, y]) = change.position {
+                    out.push_str(&format!("--pos {hash:08X}={x},{y}\n"));
+                }
+                if let Some([w, h]) = change.size {
+                    out.push_str(&format!("--size {hash:08X}={w},{h}\n"));
+                }
+                if let Some([r, g, b, _]) = change.colour {
+                    out.push_str(&format!("--tint {hash:08X}={r},{g},{b}\n"));
+                }
                 if let Some((script, ms)) = change.script {
-                    if let Some((_, name)) = names.iter().find(|(id, _)| *id == script) {
-                        out.push_str(&format!("--script {hash:08X}={name}@{ms}\n"));
-                    }
+                    let (_, name) = names
+                        .iter()
+                        .find(|(id, _)| *id == script)
+                        .unwrap_or_else(|| panic!("{script:08X} named for fengprobe"));
+                    out.push_str(&format!("--script {hash:08X}={name}@{ms}\n"));
                 }
             }
             out
@@ -2218,6 +3309,7 @@ mod tests {
                     ping_ms: Some(10),
                     car: "350Z".into(),
                     challenge: Some(0),
+                    ..RoomPlayer::default()
                 },
                 RoomPlayer {
                     name: "Visitor".into(),
@@ -2225,6 +3317,11 @@ mod tests {
                     ping_ms: Some(90),
                     car: "Skyline".into(),
                     challenge: Some(-1),
+                    slot: 1,
+                    look: Some(CarLook {
+                        model: "SKYLINE".into(),
+                        bars: [0.25, 0.5, 0.9],
+                    }),
                 },
             ],
             max_players: 4,
@@ -2235,6 +3332,39 @@ mod tests {
             countdown_ms: Some(2_500),
             ..RoomView::default()
         };
+        // The widest a lobby's row gets: names of sixteen characters, the
+        // longest mode and track.
+        let wide = "WWWWWWWWWWWWWWWW";
+        let tracks = (1000..=4999u16).filter_map(|id| {
+            let name = strings.label(&format!("TRACK_NAME_{id}"))?;
+            Some((name.len(), id))
+        });
+        let longest = tracks.max().map_or(4021, |(_, id)| id);
+        let long = LobbyView {
+            games: (0..17)
+                .map(|n| LobbyGame {
+                    kind: [kind::CIRCUIT, kind::STREET_X, kind::URL, kind::OUTRUN][n % 4],
+                    track: longest,
+                    ping_ms: Some(1250),
+                    players: 6,
+                    max_players: 6,
+                    ..game(wide, true)
+                })
+                .collect(),
+            players_online: 102,
+            games_created: 17,
+        };
+        let mut ready = room.clone();
+        ready.host = false;
+        ready.me = 1;
+        ready.countdown_ms = None;
+        ready.players[0].name = wide.into();
+        ready.players[1].name = wide.into();
+        let mut chat = Chat::default();
+        for n in 0..6 {
+            chat.heard(said("Visitor", &format!("good race {n}")));
+        }
+        chat.lay(&strings, CHAT_WIDTH, &|_| 0.0);
         let pre = [
             PreRacePlayer {
                 name: "Garage".into(),
@@ -2252,17 +3382,66 @@ mod tests {
             line: ResultsLine::NextRace(8),
             ..ResultsView::default()
         };
+        let mut order = Order::default();
+        order.press(Column::Course);
+        order.press(Column::Name);
+        order.press(Column::Name);
         let mut main = Changes::default();
         main_title(&mut main, &strings);
+        let view = crate::feng::rest_check::package("FRONTEND/FrontB.lzc", VIEW_CAR);
+        let look = room.players[1].look.clone().expect("a look");
+        let mut car = view_car_changes(&view.expect(VIEW_CAR), &room.players[1], &look);
+        // The shop's preview bars are not on this screen.
+        for bar in crate::feng::PACKAGE_BARS {
+            car.by_hash.remove(&feng_hash(bar.preview));
+        }
+        let mut options = GameOptions {
+            kind: kind::STREET_X,
+            ..GameOptions::default()
+        };
+        let rows: Vec<crate::feng::ListRow> = filter_rows(&mut options)
+            .iter()
+            .map(|row| crate::feng::ListRow {
+                name: strings.resolve(row.row.label()).to_string(),
+                value: value_text(row.row, &Settings::initial(), &options, &strings),
+                arrows: row.enabled,
+                slider: None,
+                ours: false,
+                greyed: !row.enabled,
+                value_colour: None,
+                skip: false,
+            })
+            .collect();
+        let page = crate::feng::rest_check::package("FRONTEND/FrontB.lzc", FILTERS);
+        let page = page.expect(FILTERS);
+        let filters = crate::feng::options_list(&page, &fonts, &rows, 0, 0, None, None, 600.0);
         for (file, changes) in [
+            ("filters.args", filters),
             ("lan_main.args", main),
+            ("view_car.args", car),
             (
                 "lobby.args",
-                lobby_changes(&lobby, 1, 1, &strings, &label, 0.0),
+                lobby_changes(&lobby, &order, 1, 1, &strings, &label, 600.0),
+            ),
+            (
+                "lobby_long.args",
+                lobby_changes(&long, &order, 0, 0, &strings, &label, 600.0),
             ),
             (
                 "room.args",
-                room_changes(&room, 2, &strings, &label, 0.0, &[], false),
+                room_changes(&room, 2, &strings, &label, 0.0, &Chat::default(), false),
+            ),
+            (
+                "room_button.args",
+                room_changes(&room, 0, &strings, &label, 0.0, &Chat::default(), false),
+            ),
+            (
+                "room_chat.args",
+                room_changes(&room, 3, &strings, &label, 0.0, &chat, false),
+            ),
+            (
+                "room_ready.args",
+                room_changes(&ready, 1, &strings, &label, 0.0, &chat, false),
             ),
             (
                 "host_menu.args",
@@ -2280,7 +3459,7 @@ mod tests {
     #[test]
     fn the_packages_take_the_changes() {
         use crate::feng::rest_check::{fonts_and_strings, package};
-        let Some((_fonts, strings)) = fonts_and_strings() else {
+        let Some((fonts, strings)) = fonts_and_strings() else {
             return;
         };
         let Some(lobby_package) = package("FRONTEND/FrontB.lzc", LOBBY) else {
@@ -2296,7 +3475,25 @@ mod tests {
             players_online: 3,
             games_created: 1,
         };
-        let changes = lobby_changes(&view, 0, 1, &strings, &label, 0.0);
+        let mut order = Order::default();
+        for column in [Column::Name, Column::Course, Column::Racers] {
+            order.press(column);
+        }
+        order.press(Column::Course);
+        let mut changes = lobby_changes(&view, &order, 0, 1, &strings, &label, 0.0);
+        assert_eq!(SORT_UP, feng_hash("Sort Up"));
+        assert_eq!(SORT_DOWN, feng_hash("Sort Down"));
+        for (at, (head, arrow)) in lobby::HEADS.into_iter().enumerate() {
+            assert!(has(&lobby_package, head), "{head:08X}");
+            let arrowed = at != Column::Type as usize;
+            assert_eq!(has(&lobby_package, arrow), arrowed, "{arrow:08X}");
+        }
+        list_bar(&mut changes, &lobby_package, 1, 0);
+        // One game: nothing to scroll.
+        assert_eq!(
+            changes.by_hash[&feng_hash("ScrollBar_Handle")].hidden,
+            Some(true)
+        );
         for hash in changes.by_hash.keys() {
             assert!(has(&lobby_package, *hash), "{hash:08X} in the lobby");
         }
@@ -2334,21 +3531,16 @@ mod tests {
             countdown_ms: Some(1200),
             ..RoomView::default()
         };
-        let chat = [
-            ChatLine {
-                name: "Vita 3".into(),
-                text: "good race".into(),
-                private: false,
-                sent: false,
-            },
-            ChatLine {
-                name: "Host".into(),
-                text: "rematch?".into(),
-                private: true,
-                sent: false,
-            },
-        ];
-        let changes = room_changes(&room_view, 1, &strings, &label, 0.0, &chat, true);
+        let mut chat = Chat::default();
+        chat.heard(said("Vita 3", "good race"));
+        chat.heard(ChatLine {
+            private: true,
+            ..said("Host", "rematch?")
+        });
+        let font = crate::feng::font_of(&room_package, room::CHAT, &fonts).expect("a font");
+        chat.lay(&strings, CHAT_WIDTH, &|text| font.text_width(text));
+        let mut changes = room_changes(&room_view, 1, &strings, &label, 0.0, &chat, true);
+        chat.bar(&mut changes, &room_package);
         for hash in changes.by_hash.keys() {
             assert!(has(&room_package, *hash), "{hash:08X} in the room");
         }
@@ -2370,11 +3562,33 @@ mod tests {
         );
         for (host, name) in [(true, HOST_MENU), (false, CLIENT_MENU)] {
             let menu = package("FRONTEND/FrontB.lzc", name).expect(name);
-            let changes = menu_changes(host, &menu_rows(host, kind::CIRCUIT, false), 0, &strings);
+            let rows = menu_rows(host, kind::CIRCUIT, false);
+            let changes = menu_changes(host, &rows, 0, &strings);
             for hash in changes.by_hash.keys() {
                 assert!(has(&menu, *hash), "{hash:08X} in {name}");
             }
         }
+        let view = package("FRONTEND/FrontB.lzc", VIEW_CAR).expect(VIEW_CAR);
+        let look = CarLook {
+            model: "SKYLINE".into(),
+            bars: [0.0, 0.5, 1.0],
+        };
+        let changes = view_car_changes(&view, &room_view.players[0], &look);
+        assert_eq!(
+            changes.by_hash[&crate::quick_race::HEADER_TEXT]
+                .text
+                .as_deref(),
+            Some("Host")
+        );
+        for bar in crate::feng::PACKAGE_BARS {
+            // The shop's preview bar is not on this screen.
+            for name in [bar.backing, bar.current, bar.cap, bar.handle.unwrap()] {
+                assert!(has(&view, feng_hash(name)), "{name} in {VIEW_CAR}");
+            }
+        }
+        let width = |name: &str| changes.by_hash[&feng_hash(name)].size.unwrap()[0];
+        assert_eq!(width("ACCEL_CUR"), 0.0);
+        assert!((width("TOP_SPEED_CUR") * 2.0 - width("HANDLING_CUR")).abs() < 0.01);
         let pre = package(IN_GAME_BUNDLE, PRE_RACE).expect(PRE_RACE);
         let changes = pre_race_changes(
             &[PreRacePlayer {

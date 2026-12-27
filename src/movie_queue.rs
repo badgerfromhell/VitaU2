@@ -8,8 +8,9 @@
 //!   Scene07 brings UpperClass (mode 4); no queue holds more than two.
 //! - **The intro** (`0x499B50`): with the race active and its event's intro
 //!   (the name pool at `+0x02`) not empty, the queue; else the race starts.
-//! - **The outro** (`0x513A50`, after `0x54C9D0`): none on a replay
-//!   (`D27`); the event's outro (`+0x04`) when it was won; else Scene07 when
+//! - **The outro** (`0x513A50`, after `0x54C9D0`): none after a race started
+//!   from the crib's World Map (`+0xD27`, `career_race::plays_outro`); the
+//!   event's outro (`+0x04`) when it was won; else Scene07 when
 //!   the stage has just become 2; else, for the event `0x04CCE3E1`, Scene15
 //!   won and Scene16 lost; else none, and the world comes back (code 11).
 //! - **A shop** (`0x500460`, `0x4995A0`): its row's movie (`+0x20`) unless
@@ -181,7 +182,7 @@ pub fn post_outro(
     outro: &str,
     event_hash: u32,
     completed: bool,
-    replay: bool,
+    from_map: bool,
     event_stage: i32,
     career_stage: i32,
 ) -> Option<Queue> {
@@ -189,22 +190,23 @@ pub fn post_outro(
         outro,
         event_hash,
         completed,
-        replay,
+        from_map,
         event_stage != career_stage,
         career_stage,
     )
 }
 
-/// `0x513A50`: a finished race's outro, if any.
+/// `0x513A50`: a finished race's outro, if any; `from_map` a race started
+/// from the crib's World Map (`+0xD27`, the fixtures' `replay_D27`).
 pub fn race_outro(
     outro: &str,
     event_hash: u32,
     completed: bool,
-    replay: bool,
+    from_map: bool,
     stage_changed: bool,
     stage: i32,
 ) -> Option<Queue> {
-    if replay {
+    if from_map {
         return None;
     }
     let name = if !outro.is_empty() && completed {

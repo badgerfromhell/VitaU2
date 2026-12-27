@@ -70,6 +70,12 @@ pub struct Carried {
     /// the original's whole run, so the runtime's starts carry them. 0 at
     /// the game's own start, as the library's.
     pub card: u8,
+    /// The career messages' two text counters (`0x86420C` the performance
+    /// and visual ones', `0x864210` the magazines',
+    /// `career_messages::CareerMessages::counted`): only their factory
+    /// `0x5338C0` touches them, no reset and no save, so its texts take
+    /// their turn through the original's whole run, race after race.
+    pub sms: [u32; 2],
 }
 
 /// The five tuning profiles' bytes (`savegame::TUNING_BYTES` each).
@@ -119,6 +125,7 @@ impl Carried {
         tuning_stored: None,
         outrun_cooldown: None,
         card: 0,
+        sms: [0; 2],
     };
 
     /// The career's reset (`0x532830`, `career_outrun::CAREER_COOLDOWN`):
@@ -161,6 +168,9 @@ impl Carried {
         if self.card != 0 {
             text += &format!("card={}\n", self.card);
         }
+        if self.sms != [0; 2] {
+            text += &format!("sms={},{}\n", self.sms[0], self.sms[1]);
+        }
         text
     }
 
@@ -201,6 +211,12 @@ impl Carried {
             card: field(text, "card")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0),
+            sms: field(text, "sms")
+                .and_then(|v| {
+                    let (visual, magazine) = v.split_once(',')?;
+                    Some([visual.trim().parse().ok()?, magazine.trim().parse().ok()?])
+                })
+                .unwrap_or([0; 2]),
         }
     }
 }
@@ -678,6 +694,7 @@ mod tests {
             tuning_stored: Some(crate::savegame::NEUTRAL_TUNING),
             outrun_cooldown: Some((0xDEAD_BEEF, (-1234.567_8f32).to_bits())),
             card: 5,
+            sms: [3, u32::MAX],
         };
         let request = Request::CareerRace {
             event: 175,
@@ -714,6 +731,7 @@ mod tests {
         );
         assert_eq!(Carried::parse("outrun_cooldown=7\n").outrun_cooldown, None);
         assert_eq!(Carried::parse("card=x\n").card, 0);
+        assert_eq!(Carried::parse("sms=4\n").sms, [0; 2]);
         let mut reset = carried;
         reset.career_reset();
         assert_eq!(reset.outrun_cooldown, None);

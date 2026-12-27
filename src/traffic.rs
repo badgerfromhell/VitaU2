@@ -66,6 +66,7 @@
 
 use crate::ai_mellow::Mellow;
 use crate::car_contact::Record;
+use crate::car_shadow::Plane;
 use crate::chassis_contact::CarState;
 use crate::props::CarBody;
 use crate::shops::Zone;
@@ -712,6 +713,26 @@ pub fn fit_points(
     Some((centre_height - cog[2], [forward, left, up]))
 }
 
+/// The road's plane under a car of `model` that [`fit`], or its level stand
+/// under the middle, put at `position` on `axes`: [`fit_points`] read
+/// backwards, the four wheels' mean point at their mean ground and the plane
+/// across the up axis.
+fn stand_of(model: &Model, position: [f32; 3], heading: f32, axes: &[[f32; 3]; 3]) -> Plane {
+    let up = axes[2];
+    let rise = up[2].abs().max(1.0e-3);
+    let (sin, cos) = heading.sin_cos();
+    let mean: [f32; 2] =
+        std::array::from_fn(|axis| model.points.iter().map(|p| p[axis]).sum::<f32>() * QUARTER);
+    Plane {
+        point: [
+            position[0] + model.cog[0] + cos * mean[0] - sin * mean[1],
+            position[1] + model.cog[1] + sin * mean[0] + cos * mean[1],
+            position[2] + model.cog[2] - (model.lift + model.cog[2]) / rise,
+        ],
+        slope: [-up[0] / rise, -up[1] / rise],
+    }
+}
+
 /// A model the streamer has resident.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Resident {
@@ -805,6 +826,7 @@ pub struct StruckHit {
     pub delta_velocity: [f32; 2],
     pub delta_yaw_rate: f32,
     pub push: [f32; 2],
+    pub turn: f32,
 }
 
 /// No world: no ground under anything, no contact (the tests' and a frame
@@ -959,8 +981,6 @@ pub struct Checkpoint {
 pub struct Traffic {
     pub cars: Vec<Car>,
     pub models: Vec<Model>,
-    /// Each car's controls this frame, kept between frames for its room.
-    controls: Vec<Option<(f32, f32, f32)>>,
     /// The struck cars moved this frame and waiting on the world's
     /// contact ([`Traffic::update_moving`], [`Traffic::struck_finish`]).
     pending: Vec<StruckPending>,
@@ -1085,7 +1105,6 @@ impl Traffic {
     ) -> Self {
         Self {
             cars: vec![Car::idle(); count.min(MOST_CARS_SETTING)],
-            controls: Vec::new(),
             pending: Vec::new(),
             models,
             resident: Vec::new(),
@@ -1129,9 +1148,13 @@ impl Traffic {
     }
 
     /// The cars' collections on `file`, the routes file the network was
-    /// read from (`ai_route::parse_route_file`).
+    /// read from (`ai_route::parse_route_file`), without the chase's tables:
+    /// only a racer chases.
     pub fn with_collection(mut self, file: Option<crate::ai_route::RouteFile>) -> Self {
-        self.collection = file.map(std::sync::Arc::new);
+        self.collection = file.map(|mut file| {
+            file.roads = Default::default();
+            std::sync::Arc::new(file)
+        });
         self
     }
 
@@ -1249,6 +1272,21 @@ impl Traffic {
         }
     }
 
+    /// Car `index`'s wheels down, in the original's order, and its up
+    /// axis's height, for the sound of its landings: a struck car's body's,
+    /// all four on the traffic mover.
+    pub fn stance(&self, index: usize) -> ([bool; 4], f32) {
+        let body = self
+            .struck
+            .get(index)
+            .and_then(Option::as_ref)
+            .and_then(|struck| struck.body.as_ref());
+        match body {
+            Some(body) => (body.wheels.contact, body.rigid.matrix[10]),
+            None => ([true; 4], 1.0),
+        }
+    }
+
     /// Whether struck car `index`'s controller has stopped it.
     pub fn stopped(&self, index: usize) -> bool {
         self.struck
@@ -1259,6 +1297,15 @@ impl Traffic {
 
     pub fn shown(&self) -> usize {
         self.cars.iter().filter(|car| car.shown()).count()
+    }
+
+    /// The road's plane under car `index`, as its stand found it this frame
+    /// (`car_shadow`'s ground, no query asked again). `None` for a struck
+    /// car, which its mover stands.
+    pub fn stand(&self, index: usize) -> Option<Plane> {
+        let car = self.cars.get(index)?;
+        let model = self.models.get(car.model)?;
+        (car.state == State::Driving).then(|| stand_of(model, car.position, car.heading, &car.axes))
     }
 
     /// Whether car `index` holds a place at an intersection's queue
@@ -2384,17 +2431,13 @@ impl Traffic {
                     }),
             )
             .collect();
-        // Each driving car's controls, in order; the struck cars' step.
-        let mut controls = std::mem::take(&mut self.controls);
-        controls.clear();
-        controls.resize(self.cars.len(), None);
+        // Each driving car's think on its turn, in order (the intersections'
+        // queues are shared); the struck cars' step.
         let mut struck = Vec::new();
         for index in 0..self.cars.len() {
             match self.cars[index].state {
                 State::Idle => {}
-                State::Driving => {
-                    controls[index] = Some(self.drive_controls(network, index, &others, dt));
-                }
+                State::Driving => self.think(network, index, &others),
                 State::Struck { .. } => {
                     if let Some(pending) = self.struck_before(network, index, &others, dt, world) {
                         struck.push(pending);
@@ -2405,29 +2448,36 @@ impl Traffic {
         // The struck cars wait on the world's contact, which meets every
         // body at once after every mover (`0x5FFA50`).
         self.pending = struck;
-        // Each driving car's move, its place along its lane and its stand
-        // on the ground, on `run`'s threads; then written back in order.
+        // Each driving car's driver (its own `Brain` alone), its move, its
+        // place along its lane and its stand on the ground, on `run`'s
+        // threads; then written back in order.
         let moves = {
             let mover = Movers {
                 network,
                 cars: &self.cars,
                 models: &self.models,
-                brains: &self.brains,
                 dt,
+                clock: self.clock,
             };
+            let brains = crate::fork_join::Hands::new(&mut self.brains);
             let slots: Vec<std::sync::OnceLock<Moved>> = (0..self.cars.len())
                 .map(|_| std::sync::OnceLock::new())
                 .collect();
             let cars = &self.cars;
             run(self.cars.len(), &|index| {
-                if let Some(controls) = controls[index] {
-                    let car = &cars[index];
-                    let fitted = (car.position[0] - player.position[0])
-                        .hypot(car.position[1] - player.position[1])
-                        <= FIT_REACH;
-                    let mut query = |point: [f32; 2], ceiling: f32| ground(point, ceiling);
-                    let _ = slots[index].set(mover.moved(index, controls, fitted, &mut query));
+                let car = &cars[index];
+                if car.state != State::Driving {
+                    return;
                 }
+                let Some(brain) = brains.take(index) else {
+                    return;
+                };
+                let controls = mover.controls(index, brain);
+                let fitted = (car.position[0] - player.position[0])
+                    .hypot(car.position[1] - player.position[1])
+                    <= FIT_REACH;
+                let mut query = |point: [f32; 2], ceiling: f32| ground(point, ceiling);
+                let _ = slots[index].set(mover.moved(index, brain, controls, fitted, &mut query));
             });
             slots
         };
@@ -2440,7 +2490,6 @@ impl Traffic {
                 self.tally.parked += 1;
             }
         }
-        self.controls = controls;
         if self.coords {
             let lap = self.race.lap;
             for car in self.cars.iter_mut().filter(|car| car.shown()) {
@@ -2757,6 +2806,7 @@ impl Traffic {
             changed.omega[2] += hit.delta_yaw_rate;
             changed.position[0] += hit.push[0];
             changed.position[1] += hit.push[1];
+            changed.turn(hit.turn);
             struck::set_body_state(body, &spec.body, &changed);
         }
         state.wheels = wheels;
@@ -2844,8 +2894,9 @@ impl Traffic {
         moved.open
     }
 
-    /// One driving car's whole step, its controls and its move; false where
-    /// its road ends (the tests'; `update_on` runs the halves apart).
+    /// One driving car's whole step, its think, its controls and its move;
+    /// false where its road ends (the tests'; `update_on` thinks in order
+    /// and runs the rest on its runner).
     #[cfg(test)]
     fn drive(
         &mut self,
@@ -2856,69 +2907,18 @@ impl Traffic {
         fitted: bool,
         ground: &mut dyn FnMut([f32; 2], f32) -> Option<f32>,
     ) -> bool {
-        let controls = self.drive_controls(network, index, others, dt);
-        let moved = Movers {
+        self.think(network, index, others);
+        let mover = Movers {
             network,
             cars: &self.cars,
             models: &self.models,
-            brains: &self.brains,
             dt,
-        }
-        .moved(index, controls, fitted, ground);
-        self.write_move(index, moved)
-    }
-
-    /// A driving car's controls this frame: the front wheels' angle, the
-    /// gas and the brake, from its think and the driver (`drive`'s first
-    /// half; [`Movers::moved`] is its second).
-    fn drive_controls(
-        &mut self,
-        network: &Network,
-        index: usize,
-        others: &[crate::traffic_avoid::Other],
-        dt: f32,
-    ) -> (f32, f32, f32) {
-        self.original_controls(network, index, others, dt)
-    }
-
-    /// The original's driver (`traffic_driver`): on the car's think the
-    /// lane's points ahead, Avoid Cars or the lane's drive
-    /// (`traffic_avoid`), a lane change's request, and the goal's controls;
-    /// every frame the shared driver's steering word, gas and brake. Returns
-    /// the front wheels' angle, the gas and the brake for the mover.
-    fn original_controls(
-        &mut self,
-        network: &Network,
-        index: usize,
-        others: &[crate::traffic_avoid::Other],
-        dt: f32,
-    ) -> (f32, f32, f32) {
-        use crate::traffic_driver as law;
-        let car = self.cars[index];
-        let model = &self.models[car.model];
-        let (steer_scale, half) = (model.steer_scale, model.half);
-        self.think(network, index, others);
+            clock: self.clock,
+        };
         let brain = &mut self.brains[index];
-        let driven = brain.frame(
-            &law::FrameCar {
-                position: [car.position[0], car.position[1]],
-                heading: car.heading,
-                speed: car.speed,
-                // The mover's step runs along the heading (ours: its chord
-                // turns half the step's angle more).
-                travel: car.heading,
-                steer_scale,
-                half_width: half[1],
-                half_length: half[0],
-            },
-            dt,
-            self.clock,
-        );
-        (
-            crate::ai_racer::steering_radians(driven.steering_word),
-            driven.gas,
-            driven.brake,
-        )
+        let controls = mover.controls(index, brain);
+        let moved = mover.moved(index, brain, controls, fitted, ground);
+        self.write_move(index, moved)
     }
 
     /// The car's think on its turn (`0x429D90`): the lane's points ahead,
@@ -3321,16 +3321,48 @@ struct Movers<'a> {
     network: &'a Network,
     cars: &'a [Car],
     models: &'a [Model],
-    brains: &'a [crate::traffic_driver::Brain],
     dt: f32,
+    clock: f32,
 }
 
 impl Movers<'_> {
-    /// One driving car's move by its controls (`drive`'s second half): the
-    /// mover's step, its place along its lane, and its stand on the ground.
+    /// The original's driver (`traffic_driver`) each frame: the shared
+    /// driver's steering word, gas and brake toward what the car's last
+    /// think left in its `brain`. Returns the front wheels' angle, the gas
+    /// and the brake for the mover. It reads and writes its own car's brain
+    /// alone, so the cars' run in any order (item 62).
+    fn controls(&self, index: usize, brain: &mut crate::traffic_driver::Brain) -> (f32, f32, f32) {
+        let car = &self.cars[index];
+        let model = &self.models[car.model];
+        let driven = brain.frame(
+            &crate::traffic_driver::FrameCar {
+                position: [car.position[0], car.position[1]],
+                heading: car.heading,
+                speed: car.speed,
+                // The mover's step runs along the heading (ours: its chord
+                // turns half the step's angle more).
+                travel: car.heading,
+                steer_scale: model.steer_scale,
+                half_width: model.half[1],
+                half_length: model.half[0],
+            },
+            self.dt,
+            self.clock,
+        );
+        (
+            crate::ai_racer::steering_radians(driven.steering_word),
+            driven.gas,
+            driven.brake,
+        )
+    }
+
+    /// One driving car's move by its controls: the mover's step, its place
+    /// along its lane, and its stand on the ground (`brain` read for its
+    /// forks and its lane change).
     fn moved(
         &self,
         index: usize,
+        brain: &crate::traffic_driver::Brain,
         (steer, gas, brake): (f32, f32, f32),
         fitted: bool,
         ground: &mut dyn FnMut([f32; 2], f32) -> Option<f32>,
@@ -3354,7 +3386,6 @@ impl Movers<'_> {
         // The place: where the car now stands on its lane's walk, as the
         // collection's refresh locates it (`0x428030`, `0x4198C0`), over
         // the forks its collection took (`traffic_collection`).
-        let brain = &self.brains[index];
         let mut forks = brain.forks();
         let progress = network.locate_on_walk(
             &car.place,
@@ -3647,6 +3678,21 @@ mod tests {
         let expected = mean + (model.lift + 0.25) / up[2] - 0.25;
         assert!((height - expected).abs() < 1.0e-5, "{height} {expected}");
         assert!(height > model.lift);
+        // The plane read back off the stand is the ground it stood on, all
+        // over the footprint, whichever way the car faces.
+        for turn in 0..8 {
+            let heading = 0.8 * turn as f32;
+            let origin = [12.0f32, -7.0];
+            let (height, axes) = fit(&model, origin, heading, &mut |p| Some(plane(p))).unwrap();
+            let stand = stand_of(&model, [origin[0], origin[1], height], heading, &axes);
+            for (x, y) in [(-3.0, -1.0), (3.0, 1.0), (0.0, 0.0), (2.0, -3.0)] {
+                let at = [origin[0] + x, origin[1] + y];
+                assert!(
+                    (stand.height(at) - plane(at)).abs() < 2.0e-3,
+                    "{turn} {at:?}"
+                );
+            }
+        }
         // One wheel over nothing.
         let mut count = 0;
         assert_eq!(

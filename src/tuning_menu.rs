@@ -6,17 +6,18 @@
 //! (`UI_PerformanceTuning_Setting`), MAIN offers Tune Settings, the dyno run,
 //! Mode Select and Quit Tuning (`UI_PerformanceDyno_MAIN`), Tune Settings
 //! lists the seven categories (`UI_PerformanceTuning_Master`), and each
-//! category its settings as sliders (`UI_PerformanceTuning_Sliders`,
-//! `_Drivetrain`). The ECU and turbo curves are the original's graph
-//! (`UI_PerformanceTuning_Graph`), listed here a point a row (ours); the
-//! nitrous pair is two rows that move together, as its one control does.
+//! category its own screen (`crate::tuning_screens`): sliders
+//! (`UI_PerformanceTuning_Sliders`, `_Drivetrain`), the ECU's and the
+//! turbo's nine-point graph (`_Graph`) and the nitrous's one control
+//! (`_NOS`).
 //!
-//! A slider keeps its own value while its page is open (the widget's `+4`),
-//! steps it by a thirtieth of the window (`0x522560`), holds it to the
-//! window (`0x5101E0`, `0x510240`) and applies it as the screen's value
-//! (`0x522500` -> `0x5B4670`); a curve point steps a tenth (`0x549E50`).
-
-use std::collections::HashMap;
+//! A slider steps by a thirtieth of its window (`0x522560`), is held to the
+//! window (`0x5101E0`, `0x510240`), applied as the screen's value
+//! (`0x5B4670`) and then read back from the byte that left
+//! (`0x5B3E40`, `0x564F10`), so a step is a whole number of the byte's
+//! hundredths. A curve's point steps a tenth (`0x549E50`) and reads back
+//! the same way; the nitrous's control steps a tenth and keeps its own
+//! value while the page is open (`0x523210`).
 
 use crate::car_tuning::{Tuner, CURVE_POINTS, ECU_CURVE, TURBO_CURVE};
 
@@ -271,15 +272,38 @@ pub fn unit_key(setting: usize) -> Option<(u32, u32)> {
     }
 }
 
-/// The labels at a slider's two ends, low then high.
-pub fn end_labels(setting: usize) -> (u32, u32) {
-    match setting {
+/// The labels under a slider's two ends, low then high: none on a gear's,
+/// the curves' and the nitrous's.
+pub fn end_labels(setting: usize) -> Option<(u32, u32)> {
+    Some(match setting {
+        10..=15 | 16 | 17 | ECU_CURVE | TURBO_CURVE => return None,
         3 | 7 => (0x2603_3125, 0xE667_08F3),
         0 | 4 | 1 | 5 | 2 | 6 => (0xE66D_2A8F, 0xE666_E852),
         8 => (0xE669_2B0A, 0xE669_E1C6),
         18 => (0x001C_0CC9, 0x02CB_DC28),
         9 => (0xCEBF_AA36, 0x95A7_073D),
         _ => (0xE66F_30DB, 0x36C3_0E70),
+    })
+}
+
+/// A setting's tip (`DYNO_TIP_*`), the text `PAD_BUTTON4` opens in a notice
+/// (`0x558430`): the sliders' by `0x510120`, the ECU's, the turbo's and the
+/// nitrous's by the page (`0x5654D0` on the category, `0x83A648`).
+pub fn tip(setting: usize) -> u32 {
+    match setting {
+        0 | 4 => 0xD7C2_416A,
+        1 | 5 => 0x6AD0_772F,
+        2 | 6 => 0xC455_3F70,
+        3 | 7 => 0xF51B_D160,
+        8 => 0x184A_B1A3,
+        9 => 0x2EA4_3025,
+        10..=15 => 0xE2E9_8554,
+        18 => 0x76E7_21C7,
+        19 | 20 => 0xC7E6_E649,
+        21 | 22 => 0x9DCC_6E8B,
+        ECU_CURVE => 0xDACF_52C1,
+        TURBO_CURVE => 0xCD08_5170,
+        _ => 0x46B4_1BB8,
     }
 }
 
@@ -299,20 +323,40 @@ pub fn setting_name(strings: &crate::language::Strings, setting: usize, metric: 
     }
 }
 
-/// One row of a tuning page.
+/// One setting of a tuning page, or one point of its curve, as the tuner
+/// holds it: everything a screen draws of it, in display units.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub setting: usize,
-    /// A curve's point, 0 for the rest.
+    /// A curve's point, 0 for the rest, and where it sits (idle to the
+    /// limiter in eighths).
     pub point: usize,
+    pub rpm: f32,
+    /// Its name with its unit; a curve point's rpm (ours, for the run log:
+    /// the graph names no point).
     pub name: String,
     pub value: String,
-    /// The words at the slider's ends.
+    /// The words under the slider's ends, empty where it has none.
     pub low: String,
     pub high: String,
-    /// Where the value sits on the bar, 0 to 1 of the display range; the
-    /// brake bias's handle runs the other way.
-    pub share: f32,
+    /// The value its byte stands for (`0x5B3E40`).
+    pub at: f32,
+    /// What the fitted parts allow (`0x5B2980`).
+    pub window: (f32, f32),
+    /// The setting's whole range (`0x5B09A0`), the bar's ends.
+    pub range: (f32, f32),
+}
+
+impl Row {
+    /// Where the value sits on the bar, 0 to 1 of the range.
+    pub fn share(&self) -> f32 {
+        let (low, high) = self.range;
+        if high > low {
+            ((self.at - low) / (high - low)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// The value as the row prints it: `%$2.2f`, a gear `%$2.1f`.
@@ -325,7 +369,7 @@ fn value_text(setting: usize, value: f32) -> String {
 }
 
 /// `category`'s rows over `tuner`, only the settings it offers, their
-/// words in `strings` ([`setting_name`]; the ends labels, `0x50C900` on
+/// words in `strings` ([`setting_name`]; the ends' labels, `0x50C900` on
 /// the slider's `+0x5C` and `+0x60`).
 pub fn rows(tuner: &Tuner, category: Category, strings: &crate::language::Strings) -> Vec<Row> {
     let mut out = Vec::new();
@@ -333,54 +377,60 @@ pub fn rows(tuner: &Tuner, category: Category, strings: &crate::language::String
         if !tuner.available(setting) {
             continue;
         }
-        let (low, high) = end_labels(setting);
-        let points = if setting == ECU_CURVE || setting == TURBO_CURVE {
-            CURVE_POINTS
-        } else {
-            1
-        };
-        for point in 0..points {
-            let name = if points > 1 {
-                // A point a row, named by its rpm (ours: the original's
-                // graph puts the nine along an rpm axis).
-                format!("{:.0} rpm", tuner.curve_rpm(point))
-            } else {
-                setting_name(strings, setting, tuner.metric)
-            };
-            let value = tuner.byte_value(setting, point, true);
-            let (range_low, range_high) = tuner.display_range(setting);
-            let mut share = if range_high > range_low {
-                (value - range_low) / (range_high - range_low)
-            } else {
-                0.0
-            };
-            if setting == 18 {
-                share = 1.0 - share;
-            }
+        let curve = setting == ECU_CURVE || setting == TURBO_CURVE;
+        let end = |label: Option<u32>| label.map_or(String::new(), |l| label_text(strings, l));
+        let ends = end_labels(setting);
+        let range = tuner.display_range(setting);
+        for point in 0..if curve { CURVE_POINTS } else { 1 } {
+            let at = tuner.byte_value(setting, point, true);
+            let rpm = if curve { tuner.curve_rpm(point) } else { 0.0 };
             out.push(Row {
                 setting,
                 point,
-                name,
-                value: value_text(setting, value),
-                low: label_text(strings, low),
-                high: label_text(strings, high),
-                share: share.clamp(0.0, 1.0),
+                rpm,
+                name: if curve {
+                    format!("{rpm:.0} rpm")
+                } else {
+                    setting_name(strings, setting, tuner.metric)
+                },
+                value: value_text(setting, at),
+                low: end(ends.map(|(low, _)| low)),
+                high: end(ends.map(|(_, high)| high)),
+                at,
+                window: tuner.display_window(setting, point).unwrap_or(range),
+                range,
             });
         }
     }
     out
 }
 
-/// The page's sliders' own values while it is open.
-#[derive(Clone, Debug, Default)]
+/// How many rows `category`'s page steps through with UP and DOWN: its
+/// sliders; the graph and the nitrous are one control each.
+pub fn row_count(tuner: &Tuner, category: Category) -> usize {
+    match category {
+        Category::Ecu | Category::Turbo | Category::Nitrous => 1,
+        _ => category
+            .settings()
+            .iter()
+            .filter(|&&setting| tuner.available(setting))
+            .count(),
+    }
+}
+
+/// What a page keeps while it is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Widgets {
-    values: HashMap<(usize, usize), f32>,
+    /// The graph's current point, the first as it opens (`0x550580`).
+    pub point: usize,
+    /// The nitrous control's own value, once it has moved (`0x523210`).
+    nitrous: Option<f32>,
 }
 
 impl Widgets {
-    /// LEFT (-1) or RIGHT (+1) on a row: its value steps within the window
-    /// and goes to the tuner as the screen's value. False when it was
-    /// already at that end.
+    /// A slider's LEFT (-1) or RIGHT (+1), a curve point's DOWN or UP, the
+    /// nitrous's LEFT or RIGHT: the value steps within its window and goes
+    /// to the tuner as the screen's value. Whether a byte moved.
     pub fn step(
         &mut self,
         tuner: &mut Tuner,
@@ -391,19 +441,16 @@ impl Widgets {
         let Some((low, high)) = tuner.display_window(setting, point) else {
             return false;
         };
-        let curve = setting == ECU_CURVE || setting == TURBO_CURVE;
-        let step = if curve {
+        let nitrous = matches!(setting, 16 | 17);
+        let step = if nitrous || setting == ECU_CURVE || setting == TURBO_CURVE {
             (high - low) * 0.1
         } else {
             tuner.step(setting)
         };
-        let now = *self
-            .values
-            .entry((setting, point))
-            .or_insert_with(|| tuner.byte_value(setting, point, true));
-        // The brake bias's handle runs the other way: RIGHT is Front, less
-        // of the rear share.
-        let direction = if setting == 18 { -direction } else { direction };
+        let now = self
+            .nitrous
+            .filter(|_| nitrous)
+            .unwrap_or_else(|| tuner.byte_value(setting, point, true));
         let next = if direction > 0 {
             (now + step).min(high)
         } else {
@@ -412,29 +459,35 @@ impl Widgets {
         if next == now {
             return false;
         }
-        self.values.insert((setting, point), next);
+        let before = tuner.setup;
         tuner.apply(next, setting, point, true);
-        // What the edit moved with it reads afresh: the other gears, the
-        // nitrous pair's partner, the curve's other points.
-        self.values
-            .retain(|&(s, p), _| (s, p) == (setting, point) || !linked(s, setting));
-        true
+        self.nitrous = nitrous.then_some(next);
+        tuner.setup != before
     }
 
-    /// Reset (`PAD_BUTTON1`): the setting's bytes back to rest, and the car
-    /// rebuilt from them, as a drivetrain row does at once (`0x50FDA0`).
+    /// The nitrous control's value on its bar: its own while the page is
+    /// open, else the byte's.
+    pub fn nitrous(&self, tuner: &Tuner) -> f32 {
+        self.nitrous
+            .unwrap_or_else(|| tuner.byte_value(16, 0, true))
+    }
+
+    /// LEFT (-1) and RIGHT (+1) along the graph's nine points, round at the
+    /// ends (`0x522EB0`).
+    pub fn pick(&mut self, direction: i32) {
+        let points = CURVE_POINTS as i32;
+        self.point = (self.point as i32 + direction).rem_euclid(points) as usize;
+    }
+
+    /// "Reset to default" (`PAD_BUTTON1`): the setting's bytes back to rest
+    /// (a curve's nine, the nitrous's pair), and the car rebuilt from them.
+    /// The original rebuilds at once for a gear, a curve and the nitrous
+    /// (`0x50FDA0`), and for any other slider as the pages are left.
     pub fn reset(&mut self, tuner: &mut Tuner, setting: usize) {
         tuner.reset(setting);
         tuner.rebuild();
-        self.values.clear();
+        self.nitrous = None;
     }
-}
-
-/// Whether an edit to `edited` moves `other` too.
-fn linked(other: usize, edited: usize) -> bool {
-    other == edited
-        || ((10..=15).contains(&other) && (10..=15).contains(&edited))
-        || (matches!(other, 16 | 17) && matches!(edited, 16 | 17))
 }
 
 /// The tuning's two questions on MAIN (`UI_PerformanceDyno_MAIN`, its
@@ -578,49 +631,39 @@ pub fn asks_save(
     save_point && (tuner_off || working.iter().zip(stored).any(|(a, b)| a != b))
 }
 
-/// START on a tuning page (`PAD_START`, `0xB5AF2461`): whether it closes
-/// the pages and resumes the scene behind them, the dyno's or the test
-/// run's, the tuning going on unasked and unkept (no `0x50FAE0`).
-///
-/// - Mode Select (`0x55A740`): only with a profile picked (`0x83A63C` not
-///   `0xFF`), `0x5F4240(1)`.
-/// - MAIN (`0x5647E0`): with a scene behind (`0x5100E0`: in the dyno area,
-///   `0x83A644`, or the world's player, `0x571A60`), the pages' hide
-///   (`0x537C60` of `0xDE6EFF34` on `0x47FF4E7C`).
-/// - Tune Settings (`0x55D910`) and its sliders (`0x5650C0`) and graphs
-///   (`0x5654D0`): the car rebuilt (`0x5F6C20(1)`, the graphs'
-///   `0x50FDD0`), the same hide or `0x5F4240(1)`.
-/// - The dyno's Chart and Results: nothing; every one of them nothing
-///   while a dyno run runs (`0x83A7A4`).
-///
-/// Each drops the PC's help bar (`0x5379A0` of `UI_PC_Help_Bar.fng`).
-/// START in the scene brings MAIN back. Ours: in Bayview the shop's set is
-/// the dyno's scene when Dyno scene is Off; the front end's Customize has
-/// none (`scene` false). `None`: not a tuning page.
-pub fn start_closes(
-    page: crate::pause_menu::Page,
-    profile_picked: bool,
-    scene: bool,
-) -> Option<bool> {
-    use crate::pause_menu::Page;
-    match page {
-        Page::TuneModes => Some(profile_picked),
-        Page::TuneMain => Some(scene),
-        Page::TuneCategories | Page::TuneSliders => Some(true),
-        Page::Dyno => Some(false),
-        _ => None,
-    }
+/// Whether tuning stands in the dyno (`0x83A7A4`): set on entering tuning
+/// (`0x50F800`), by Return To Dyno (`0x50F7E0`) and by the Chart of a new
+/// run (`0x557A10`); clear on a test track, once Test Run has left the dyno
+/// (`0x53C929`).
+fn in_dyno(on_track: bool) -> bool {
+    !on_track
 }
 
-/// Whether START closing the pages on `page` rebuilds the car first with
-/// the tuning as it stands (`0x5F6C20(1)`): Tune Settings (`0x55D910`
-/// calls it, `0x55DA1B`) and its sliders (`0x5650C0`, `0x565380`) and
-/// graphs (`0x5654D0` through `0x50FDD0`, `0x56564B`), so the car behind
-/// the pages is the one being tuned; Mode Select and MAIN close them over
-/// the car as it is.
-pub fn start_rebuilds(page: crate::pause_menu::Page) -> bool {
+/// START (`PAD_START`, `0xB5AF2461`) does nothing on a tuning page in the
+/// dyno: Mode Select (`0x55A91C`), MAIN (`0x564B4B`), Tune Settings
+/// (`0x55D9F5`), its sliders (`0x56535A`) and graphs (`0x565635`) test
+/// `0x83A7A4` before anything else, and the Chart and the Results have no
+/// branch for it. On a test track it goes back to the run from any of them.
+pub fn start_refused(page: crate::pause_menu::Page, on_track: bool) -> bool {
     use crate::pause_menu::Page;
-    matches!(page, Page::TuneCategories | Page::TuneSliders)
+    in_dyno(on_track)
+        && matches!(
+            page,
+            Page::TuneModes
+                | Page::TuneMain
+                | Page::TuneCategories
+                | Page::TuneSliders
+                | Page::Dyno
+        )
+}
+
+/// BACK (`PAD_BACK`, `0x911AB364`) does nothing on MAIN in the dyno: its
+/// handler (`0x5647E0`) returns on it before its base's, so without a sound
+/// either, and its bar names Continue alone (`help_bar::Shop::DynoMain`).
+/// Mode Select and Quit Tuning are the ways off it. On a test track BACK
+/// goes back to the run.
+pub fn back_refused(page: crate::pause_menu::Page, on_track: bool) -> bool {
+    in_dyno(on_track) && page == crate::pause_menu::Page::TuneMain
 }
 
 #[cfg(test)]
@@ -634,10 +677,14 @@ mod tests {
     }
 
     fn extreme_240sx(globalb: &[u8]) -> Tuner {
+        extreme_240sx_tuned(globalb, Setup::default())
+    }
+
+    fn extreme_240sx_tuned(globalb: &[u8], setup: Setup) -> Tuner {
         let shop = Shop::parse(globalb).unwrap();
         let mut parts = shop.fit(&Levels([3; 9])).parts;
         shop.fit_aero(&mut parts, [3; 4], false);
-        Tuner::for_car(globalb, "240SX", &shop.fit_parts(parts), Setup::default()).unwrap()
+        Tuner::for_car(globalb, "240SX", &shop.fit_parts(parts), setup).unwrap()
     }
 
     fn english() -> Option<crate::language::Strings> {
@@ -721,6 +768,14 @@ mod tests {
         assert_eq!(drivetrain[0].name, "1st Gear (KM/H)");
         assert_eq!(drivetrain[6].setting, 9);
         assert_eq!(rows(&tuner, Category::Ecu, &english).len(), CURVE_POINTS);
+        for category in Category::ALL {
+            let sliders = category.settings().len();
+            let count = match category {
+                Category::Ecu | Category::Turbo | Category::Nitrous => 1,
+                _ => sliders,
+            };
+            assert_eq!(row_count(&tuner, category), count, "{category:?}");
+        }
         let stock = Shop::parse(&globalb)
             .map(|shop| shop.fit_parts([false; 68]))
             .unwrap();
@@ -728,9 +783,49 @@ mod tests {
         assert!(Category::ALL.iter().all(|c| c.locked(&stock)));
     }
 
-    /// RIGHT on the front springs runs up to the window's top in four,
-    /// 84, and one more does nothing; reset puts it back at 75. LEFT on the
-    /// bottle's duration moves the nitrous torque the other way.
+    /// A saved tuning reads as it did when every page was one plain list:
+    /// what those rows printed of these 41 bytes, setting by setting.
+    #[test]
+    fn a_saved_tuning_prints_what_it_did() {
+        let Some(globalb) = globalb() else {
+            return;
+        };
+        let mut bytes = [0u8; crate::car_tuning::SETUP_BYTES];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = (index * 37 % 201) as u8;
+        }
+        let mut tuner = extreme_240sx_tuned(&globalb, Setup(bytes));
+        tuner.metric = true;
+        let kept = tuner.setup;
+        let printed: [&[&str]; 7] = [
+            &[
+                "-3.01", "-4.11", "0.05", "9.96", "3.03", "10.00", "5.92", "0.05", "1.09",
+            ],
+            &["55.9", "186.2", "224.5", "235.7", "248.0", "294.1", "4.15"],
+            &["10.00", "0.20"],
+            &["10.00", "10.00", "-0.39"],
+            &[
+                "141.10", "204.20", "267.30", "345.40", "374.00", "268.80", "278.90", "259.52",
+                "262.86",
+            ],
+            &[
+                "19.75", "0.00", "3.60", "42.85", "96.90", "160.95", "205.00", "154.40", "149.11",
+            ],
+            &["11.00", "0.10"],
+        ];
+        let none = crate::language::Strings::default();
+        for (category, printed) in Category::ALL.into_iter().zip(printed) {
+            let rows = rows(&tuner, category, &none);
+            let values: Vec<&str> = rows.iter().map(|row| row.value.as_str()).collect();
+            assert_eq!(values, printed, "{category:?}");
+        }
+        assert_eq!(tuner.setup, kept);
+    }
+
+    /// RIGHT on the front springs runs up to the window's top, 84, in
+    /// five, a thirtieth of the window a press less what the byte rounds
+    /// off, and one more does nothing; reset puts it back at 75. LEFT on
+    /// the bottle's duration moves the nitrous torque the other way.
     #[test]
     fn a_slider_steps_to_its_window_and_resets() {
         let Some(globalb) = globalb() else {
@@ -743,8 +838,9 @@ mod tests {
             moved += 1;
             assert!(moved < 100);
         }
-        // From rest at 8.75 of the 0 to 10 window, a thirtieth a press.
-        assert_eq!(moved, 4);
+        // From rest at 8.75 of the 0 to 10 window: 0.33 a press, 3 of the
+        // byte's hundredths (`0x5B3E40` read back, `0x564F10`).
+        assert_eq!(moved, 5);
         let lane =
             |t: &Tuner, at: usize| f32::from_le_bytes(t.record[at..at + 4].try_into().unwrap());
         assert!(
@@ -757,6 +853,14 @@ mod tests {
         assert_eq!(tuner.setup.byte(0, 0), 100);
         assert!((lane(&tuner, 0x284) - 75.0).abs() < 1e-3);
 
+        // The brake bias goes the way of its value, whatever its ends'
+        // words say (`0x5B2800` has no case of its own for it).
+        let bias = tuner.byte_value(18, 0, true);
+        assert!(widgets.step(&mut tuner, 18, 0, 1));
+        assert!(tuner.byte_value(18, 0, true) > bias);
+        widgets.reset(&mut tuner, 18);
+        assert_eq!(tuner.byte_value(18, 0, true), bias);
+
         let torque = lane(&tuner, 0x3BC);
         assert!(widgets.step(&mut tuner, 16, 0, -1));
         assert!(lane(&tuner, 0x3B0) < 6.0 && lane(&tuner, 0x3BC) > torque);
@@ -764,6 +868,31 @@ mod tests {
             u16::from(tuner.setup.byte(16, 0)) + u16::from(tuner.setup.byte(17, 0)),
             200
         );
+        // The nitrous's control keeps its own value, a tenth of its window
+        // a press, until the pair is reset.
+        let (low, high) = tuner.display_window(16, 0).unwrap();
+        let mut presses = 1;
+        while widgets.step(&mut tuner, 16, 0, -1) {
+            presses += 1;
+        }
+        assert!(presses <= 10, "{presses}");
+        assert_eq!(widgets.nitrous(&tuner), low);
+        assert!(widgets.step(&mut tuner, 16, 0, 1));
+        assert!((widgets.nitrous(&tuner) - low - (high - low) * 0.1).abs() < 1e-4);
+        widgets.reset(&mut tuner, 16);
+        assert_eq!(
+            (tuner.setup.byte(16, 0), tuner.setup.byte(17, 0)),
+            (100, 100)
+        );
+        assert_eq!(widgets.nitrous(&tuner), tuner.byte_value(16, 0, true));
+
+        // A curve's point moves a tenth of its window, taking its
+        // neighbours along.
+        let before = tuner.setup;
+        assert!(widgets.step(&mut tuner, ECU_CURVE, 4, 1));
+        assert!(tuner.setup.byte(ECU_CURVE, 4) > before.byte(ECU_CURVE, 4));
+        widgets.reset(&mut tuner, ECU_CURVE);
+        assert_eq!(tuner.setup, before);
     }
 
     /// The tuning's questions as `0x55A580` and `0x5647E0` ask them: the
@@ -827,34 +956,34 @@ mod tests {
         assert!(!Leave::Dropped.puts_on_car() && !Leave::Dropped.saves());
     }
 
-    /// `start_rebuilds` on the exe: Tune Settings' and the sliders'
-    /// START branches call `0x5F6C20` with 1, the graphs' through
-    /// `0x50FDD0`, which is `0x5F6C20(1)`; Mode Select's and MAIN's call
-    /// neither.
+    /// The dyno's pages against the executable: the flag's writers, each
+    /// START branch's test of it, and MAIN's BACK and bar.
     #[test]
-    fn start_rebuilds_the_car_on_the_settings() {
+    fn the_dyno_s_pages_take_no_start_nor_main_back() {
         use crate::pause_menu::Page;
-        for page in [Page::TuneCategories, Page::TuneSliders] {
-            assert!(start_rebuilds(page), "{page:?}");
+        for page in [
+            Page::TuneModes,
+            Page::TuneMain,
+            Page::TuneCategories,
+            Page::TuneSliders,
+            Page::Dyno,
+        ] {
+            assert!(start_refused(page, false), "{page:?}");
+            assert!(!start_refused(page, true), "{page:?} on a track");
+            assert_eq!(
+                back_refused(page, false),
+                page == Page::TuneMain,
+                "{page:?}"
+            );
+            assert!(!back_refused(page, true), "{page:?} on a track");
         }
-        for page in [Page::TuneModes, Page::TuneMain, Page::Dyno, Page::Garage] {
-            assert!(!start_rebuilds(page), "{page:?}");
+        for page in [Page::Garage, Page::Options, Page::Root] {
+            assert!(!start_refused(page, false), "{page:?}");
+            assert!(!back_refused(page, false), "{page:?}");
         }
-    }
-
-    /// `start_closes` on the exe: each page's `0xB5AF2461` branch, its
-    /// gates and what it calls, none of them Quit Tuning's `0x50FAE0`.
-    #[test]
-    fn start_closes_the_pages_and_keeps_tuning() {
-        use crate::pause_menu::Page;
-        assert_eq!(start_closes(Page::TuneModes, false, true), Some(false));
-        assert_eq!(start_closes(Page::TuneModes, true, false), Some(true));
-        assert_eq!(start_closes(Page::TuneMain, true, true), Some(true));
-        assert_eq!(start_closes(Page::TuneMain, true, false), Some(false));
-        for page in [Page::TuneCategories, Page::TuneSliders] {
-            assert_eq!(start_closes(page, true, false), Some(true), "{page:?}");
+        // The rows that lead off MAIN with BACK gone.
+        for row in [MainRow::ModeSelect, MainRow::QuitTuning] {
+            assert!(MainRow::rows(false).contains(&row), "{row:?}");
         }
-        assert_eq!(start_closes(Page::Dyno, true, true), Some(false));
-        assert_eq!(start_closes(Page::Garage, true, true), None);
     }
 }

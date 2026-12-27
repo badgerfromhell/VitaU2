@@ -425,10 +425,9 @@ pub fn stock_hash(globalb: &[u8], car_name: &str) -> Option<u32> {
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// A car's stock paint, when the database has it.
-pub fn stock(globalb: &[u8], car_name: &str) -> Option<Paint> {
+/// A car's stock paint, when the database `db`, `globalb`'s, has it.
+pub fn stock(db: &PartsDatabase, globalb: &[u8], car_name: &str) -> Option<Paint> {
     let hash = stock_hash(globalb, car_name)?;
-    let db = PartsDatabase::parse(globalb)?;
     let part = db.find(hash)?;
     let brand = db
         .attribute(part, attr::BRAND_NAME)
@@ -443,7 +442,7 @@ pub fn stock(globalb: &[u8], car_name: &str) -> Option<Paint> {
         hash,
         name: db.name(part).to_string(),
         rgb,
-        display: display_of(&db, part, rgb),
+        display: display_of(db, part, rgb),
         gloss: byte(db.attribute(part, attr::GLOSS)),
         material: db.attribute(part, MATERIAL)?,
         brand,
@@ -490,12 +489,13 @@ mod tests {
         let Some(bytes) = globalb() else {
             return;
         };
-        let silver = stock(&bytes, "240SX").expect("the 240SX's paint");
+        let db = PartsDatabase::parse(&bytes).expect("the database");
+        let silver = stock(&db, &bytes, "240SX").expect("the 240SX's paint");
         assert_eq!(silver.name, "METAL_L3_TEST08");
         assert_eq!(silver.rgb, [116, 114, 112]);
         assert_eq!(silver.gloss, 128);
         assert_eq!(silver.material, bstring_hash("METPAINTSILVER"));
-        let blue = stock(&bytes, "SKYLINE").expect("the Skyline's paint");
+        let blue = stock(&db, &bytes, "SKYLINE").expect("the Skyline's paint");
         assert_eq!(blue.name, "GLOSS_L1_COLOR03");
         assert_eq!(blue.rgb, [8, 60, 161]);
         assert_eq!(blue.material, bstring_hash("REGPAINTBLUE"));

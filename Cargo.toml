@@ -2,7 +2,7 @@ cargo-features = ["trim-paths"]
 
 [package]
 name = "nfsu2-vita"
-version = "0.91.4"
+version = "0.92.3"
 edition = "2021"
 build = "build.rs"
 license = "GPL-3.0-or-later"
@@ -46,7 +46,7 @@ assets = "./static"
 # The app version the system shows, the version's first two parts
 # (0.90.x is 00.90). ATTRIBUTE2=12 is cargo-vita's own default, which
 # naming the flags replaces.
-vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=00.91"]
+vita_mksfoex_flags = ["-d", "ATTRIBUTE2=12", "-s", "APP_VER=00.92"]
 
 # Build paths (the user name, the cargo cache) never reach the binaries.
 [profile.release]

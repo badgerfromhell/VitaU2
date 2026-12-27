@@ -1332,6 +1332,29 @@ impl Mellow {
         self.write_back();
     }
 
+    /// The body put where a remote car's snapshots have it and brought in
+    /// step (`0x5F8810`, then `0x5A2A60`): the state written, the body and
+    /// the wheels updated twice, the wheels' spins kept. The bump stops'
+    /// impulses are the placing's, not a landing's.
+    pub fn place(
+        &mut self,
+        position: V3,
+        matrix: &Mat,
+        velocity: V3,
+        spin: V3,
+        car: &Car,
+        ground: &dyn Ground,
+    ) {
+        let shock = self.bottom_shock;
+        for _ in 0..2 {
+            self.rigid.set_state(position, matrix, velocity, spin);
+            self.update_and_force(SUBSTEP, car, ground);
+        }
+        self.rigid.set_state(position, matrix, velocity, spin);
+        self.write_back();
+        self.bottom_shock = shock;
+    }
+
     fn update_all(&mut self, h: f32, ground: &dyn Ground) {
         self.rigid.update();
         self.wheels.update(&self.rigid, &self.spec, ground, h);

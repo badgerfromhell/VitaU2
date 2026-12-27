@@ -1,7 +1,7 @@
 // The allocation error hook (`std::alloc::set_alloc_error_hook`): an
 // abort out of memory says so in the run log (item 193).
 #![feature(alloc_error_hook)]
-use region_geometry::{DriveSurfaceGrid, PhysicsTri, SourceTri};
+use region_geometry::{DriveSurfaceGrid, PhysicsTri, SourceTri, Triangles};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt::Write;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
-use vecmath::{cross, dot, multiply_matrix, normalize, wrapped_angle_delta};
+use vecmath::{cross, dot, multiply_matrix, normalize, triangle_normal, wrapped_angle_delta};
 
 mod accel_trans;
 mod aems;
@@ -164,6 +164,7 @@ mod crc32;
 mod credits;
 mod custom_hud;
 mod debug;
+mod decal_view;
 mod depth_of_field;
 mod dev_list;
 mod dialog_focus;
@@ -186,6 +187,7 @@ mod dyno_rollers;
 mod dyno_run;
 #[allow(dead_code)]
 mod dyno_scene;
+mod dyno_screens;
 #[allow(dead_code)]
 mod dyno_setup;
 #[allow(dead_code)]
@@ -211,12 +213,14 @@ mod frame_hold;
 mod frame_spread;
 mod free_run;
 mod front_end;
+mod front_end_icons;
 mod front_end_menu;
 mod g_meter;
 mod garage_camera;
 mod garage_views;
 mod gear_change;
 mod generic_dialog;
+mod geometry_pieces;
 mod gps;
 mod gps_arrow;
 mod gpu_heap;
@@ -224,7 +228,10 @@ mod gpu_span;
 mod gpu_timer;
 mod graphics_cart;
 mod headlight_pool;
+mod heap_room;
 mod help_bar;
+mod horizon_fog;
+mod hud_lines;
 mod hud_mask;
 mod hud_options;
 mod human_pedals;
@@ -246,12 +253,20 @@ mod jump_trigger;
 mod jump_world;
 mod lamp_trail;
 mod lan_bridge;
+mod lan_cost;
+mod lan_hud;
+mod lan_outrun;
+#[allow(dead_code)]
+mod lan_race;
 #[allow(dead_code)]
 mod lan_screens;
+mod lan_touch;
 mod language;
 mod launch_timer;
+mod light_trails;
 #[allow(dead_code)]
 mod magazine_task;
+mod mem_move;
 mod microtalk;
 mod minimap;
 #[allow(dead_code)]
@@ -271,6 +286,7 @@ mod mp3;
 mod mp3_tables;
 mod music_decode;
 mod music_map;
+mod music_pages;
 mod music_playlist;
 mod music_runtime;
 mod music_tap;
@@ -327,6 +343,7 @@ mod original_barriers;
 mod original_ground;
 mod outrun_hud;
 mod overturn_reset;
+mod owed;
 mod pad_analog;
 mod pad_bindings;
 // The rear touchpad's two zones (ours, the Author's of 2026-12-13).
@@ -376,9 +393,11 @@ mod race_results;
 mod race_route;
 mod race_stats;
 mod race_walk;
+mod racer_colour;
 mod racer_dress;
 mod racer_look;
 mod racer_look_back;
+mod racer_props;
 #[allow(dead_code)]
 mod rain;
 #[allow(dead_code)]
@@ -407,10 +426,15 @@ mod region_geometry;
 mod region_scenes;
 #[allow(dead_code)]
 mod regional_grid;
+mod render_cell;
 #[allow(dead_code)]
 mod replay;
 #[allow(dead_code)]
+mod replay_director;
+#[allow(dead_code)]
 mod replay_pause;
+#[allow(dead_code)]
+mod replay_shots;
 #[allow(dead_code)]
 mod replay_snapshots;
 mod reset_ghost;
@@ -432,6 +456,7 @@ mod save_manual;
 mod save_names;
 mod savegame;
 mod scenery_groups;
+mod scenery_woosh;
 mod screen_contrast;
 mod screen_fx;
 mod settings_store;
@@ -440,6 +465,7 @@ mod shader_programs;
 #[allow(dead_code)]
 mod shop_access;
 mod shop_prices;
+mod shop_purge;
 mod shop_saves;
 mod shop_scene;
 mod shop_set;
@@ -467,6 +493,7 @@ mod sound_tables;
 #[allow(dead_code)]
 mod sponsor_pages;
 mod stability_control;
+mod start_fault;
 mod status_screen;
 mod stream_errors;
 mod surface_height;
@@ -486,11 +513,13 @@ mod traffic_driver;
 mod traffic_horn;
 mod traffic_junction;
 mod traffic_lanes;
+mod traffic_look;
 mod traffic_models;
 mod traffic_race;
 mod traffic_struck;
 mod trax_screen;
 mod tuning_menu;
+mod tuning_screens;
 mod user_art;
 mod vecmath;
 mod view_cone;
@@ -508,6 +537,7 @@ mod wall_contact;
 mod weather;
 #[allow(dead_code)]
 mod weather_sound;
+mod worker_guard;
 mod world;
 mod world_anim;
 mod world_collision;
@@ -524,13 +554,13 @@ mod world_sounds;
 mod world_texture_decode;
 mod world_topology;
 mod world_tpk;
+mod zone_map;
 
 use car_light_job::{CarLight, CarLightJob, CarLightResult, CarPart, CarPartColours, CarPartLight};
 use chassis_ground::{
     place_car_point, resolve_chassis_ground_contact, surface_height_any, surface_height_near,
     SUSPENSION_TRAVEL_DOWN,
 };
-use collision_source::CollisionSourceNames;
 use player_physics::{
     car_vehicle_config, ground_offset_of, original_wheel_heights, resolve_chassis_collision,
     wheel_surfaces, ChassisFace, WheelQueryStats,
@@ -540,6 +570,7 @@ use region_cook::{
     prepare_retained_world, rgba8, shade, ColorVertex, PreparedRetainedWorld, RetainedBatch,
     TextureVertex, MAX_TRIANGLES_PER_DRAW,
 };
+use render_cell::RenderCell;
 use std::sync::atomic::AtomicBool;
 
 /// The system allocator, counted, with a small block's `realloc` copied
@@ -583,13 +614,25 @@ unsafe impl std::alloc::GlobalAlloc for CountedAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         count_alloc(layout.size());
         alloc_sample::note();
-        std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout)
+        let block = std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout);
+        if block.is_null() {
+            return last_room(layout.size(), layout.align());
+        }
+        block
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         count_alloc(layout.size());
         alloc_sample::note();
-        std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout)
+        let block = std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout);
+        if block.is_null() {
+            let block = last_room(layout.size(), layout.align());
+            if !block.is_null() {
+                std::ptr::write_bytes(block, 0, layout.size());
+            }
+            return block;
+        }
+        block
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
@@ -600,7 +643,18 @@ unsafe impl std::alloc::GlobalAlloc for CountedAlloc {
         if size.max(layout.size()) > REALLOC_OUTSIDE_LOCK {
             BIG_REALLOCS.fetch_add(1, Ordering::Relaxed);
             BIG_REALLOC_BYTES.fetch_add(size as u32, Ordering::Relaxed);
-            return std::alloc::GlobalAlloc::realloc(&std::alloc::System, pointer, layout, size);
+            let grown =
+                std::alloc::GlobalAlloc::realloc(&std::alloc::System, pointer, layout, size);
+            if !grown.is_null() {
+                return grown;
+            }
+            // Refused, the old block stands: moved into the last room.
+            let moved = last_room(size, layout.align());
+            if !moved.is_null() {
+                std::ptr::copy_nonoverlapping(pointer, moved, layout.size().min(size));
+                std::alloc::GlobalAlloc::dealloc(self, pointer, layout);
+            }
+            return moved;
         }
         let grown = std::alloc::Layout::from_size_align_unchecked(size, layout.align());
         let moved = std::alloc::GlobalAlloc::alloc(self, grown);
@@ -612,14 +666,29 @@ unsafe impl std::alloc::GlobalAlloc for CountedAlloc {
     }
 }
 
-/// The allocator's counts since the last call, for the `frame_laps` line.
+/// What the heap refused, out of its last room (`vita_heap_lock.c`); null
+/// with none left.
+#[cold]
+fn last_room(size: usize, align: usize) -> *mut u8 {
+    unsafe { nfsu2_heap_last_room(size, align).cast::<u8>() }
+}
+
+/// The allocator's counts since the last call, and the main thread's waits
+/// for the heap's one lock (`vita_heap_lock.c`), the longest's holder by the
+/// id the `thread` lines give, for the `frame_laps` line.
 fn take_alloc_counts() -> String {
+    let mut waits = [0u32; 4];
+    unsafe { nfsu2_take_heap_waits(waits.as_mut_ptr()) };
     format!(
-        "allocs {} alloc_kib {} big_reallocs {} big_realloc_kib {}",
+        "allocs {} alloc_kib {} big_reallocs {} big_realloc_kib {} heap_waits {} {:.2}ms worst {:.2}ms holder 0x{:08X}",
         ALLOCS.swap(0, Ordering::Relaxed),
         ALLOC_BYTES.swap(0, Ordering::Relaxed) / 1024,
         BIG_REALLOCS.swap(0, Ordering::Relaxed),
         BIG_REALLOC_BYTES.swap(0, Ordering::Relaxed) / 1024,
+        waits[0],
+        waits[1] as f32 / 1000.0,
+        waits[2] as f32 / 1000.0,
+        waits[3],
     )
 }
 
@@ -646,7 +715,7 @@ const GLOBAL_TEXTURE_PACKS: [&str; 3] = [
 /// Where the game data lives on the memory card.
 const GAME_ROOT: &str = "ux0:data/nfsu2";
 #[cfg(not(feature = "public"))]
-const BUILD_LABEL: &str = "v91.4";
+const BUILD_LABEL: &str = "v92.3";
 /// A public build's label: its release version (the public manifest's).
 #[cfg(feature = "public")]
 const BUILD_LABEL: &str = env!("CARGO_PKG_VERSION");
@@ -835,7 +904,7 @@ struct GarageView {
     /// The platform's base (`shop_set::MIRRORED_ONLY`), which only the
     /// floor's mirror draws, turned with the platform (`0x4A7330`).
     platform_base: Option<RetainedWorld>,
-    /// The floor, `DISC01` and `BACKDROP_FLOOR`, whose effect is
+    /// The floor, the discs and `BACKDROP_FLOOR`, whose effect is
     /// `IDI_WORLDREFLECT_FX` (`shop_set`, `floor_reflection`): drawn after
     /// the room, its alpha the frame's reflectivity. `None` for a set with
     /// no such solid.
@@ -843,6 +912,9 @@ struct GarageView {
     textures: Vec<Rc<GpuTexture>>,
     batches: Vec<usize>,
     floor_batches: Vec<usize>,
+    /// The platform, where this set's turns (`shop_set::TURNS`): its discs
+    /// are apart then, and the floor is without them.
+    turning: Option<SetPlatform>,
     /// Where the set's origin stands: the car on `DISC01`, at
     /// `garage_camera::CAR_SPOT` from it, the disc's top at the ground under
     /// the car.
@@ -865,17 +937,237 @@ struct GarageView {
     cube_atlas: Option<Vec<u8>>,
 }
 
+/// The car lot's and the crib's platform (item 70): GarageMain's, as the
+/// main menu's showroom turns it (`showroom::Platform`, `0x4D82D0`), the
+/// three discs turned with it. The player's car stands on the disc in front,
+/// or none does on an empty slot's (`showroom::Platform::car`).
+struct SetPlatform {
+    discs: [Option<RetainedWorld>; 3],
+    batches: [Vec<usize>; 3],
+    platform: showroom::Platform,
+    /// The padlock of a locked slot's disc (`shop_set::Lock`), once one has
+    /// come round, and its batches.
+    lock: Option<(RetainedWorld, Vec<usize>)>,
+    /// The turntable's heading, radians, which the padlocks turn with.
+    heading: f32,
+}
+
+impl SetPlatform {
+    fn build(set: &shop_set::ShopSet) -> Result<Self, String> {
+        let mut discs = [None, None, None];
+        let mut batches: [Vec<usize>; 3] = Default::default();
+        for (k, triangles) in set.discs.iter().enumerate() {
+            if !triangles.is_empty() {
+                let mut disc = build_retained_world(triangles)?;
+                disc.reflective = set.discs_reflect[k];
+                batches[k] = set.draw_order(&disc.batches);
+                discs[k] = Some(disc);
+            }
+        }
+        Ok(Self {
+            discs,
+            batches,
+            platform: showroom::Platform::default(),
+            lock: None,
+            heading: 0.0,
+        })
+    }
+
+    /// The padlocks shown, in one of the set's passes, as [`Self::draw`].
+    /// Before the floor, whose alpha is the frame's reflectivity: what
+    /// stands over it draws first.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_locks(
+        &self,
+        refusals: &mut draw_refusals::DrawRefusals,
+        set: [f32; 16],
+        textures: &[Rc<GpuTexture>],
+        tint: u32,
+        pass: Option<RetainedPass>,
+        lighting: Option<LightingConfig>,
+        dev_view: DevView,
+        spans: &mut Vec<(usize, usize)>,
+    ) -> (usize, usize) {
+        let mut drawn = (0, 0);
+        let Some((lock, batches)) = self.lock.as_ref() else {
+            return drawn;
+        };
+        for disc in (0..3).filter(|&disc| self.platform.locks[disc]) {
+            _vita2d_ortho_matrix = multiply_matrix(
+                set,
+                affine_matrix_from_transform(|p| self.platform.lock_point(disc, self.heading, p)),
+            );
+            let (runs, skipped) = match pass {
+                Some(pass) => draw_retained_world(
+                    refusals, lock, batches, textures, tint, pass, lighting, dev_view,
+                ),
+                None => draw_world_light(refusals, lock, batches, spans),
+            };
+            drawn.0 += runs;
+            drawn.1 += skipped;
+        }
+        _vita2d_ortho_matrix = set;
+        drawn
+    }
+
+    /// The discs in one of the set's passes, `set` its matrix: `pass`'s
+    /// faces, or the light's with none. Leaves `set` for what follows.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw(
+        &self,
+        refusals: &mut draw_refusals::DrawRefusals,
+        set: [f32; 16],
+        textures: &[Rc<GpuTexture>],
+        tint: u32,
+        pass: Option<RetainedPass>,
+        lighting: Option<LightingConfig>,
+        dev_view: DevView,
+        spans: &mut Vec<(usize, usize)>,
+    ) -> (usize, usize) {
+        let (sin, cos) = self.platform.angle.to_radians().sin_cos();
+        _vita2d_ortho_matrix = multiply_matrix(
+            set,
+            affine_matrix_from_transform(|p| {
+                [cos * p[0] - sin * p[1], sin * p[0] + cos * p[1], p[2]]
+            }),
+        );
+        let mut drawn = (0, 0);
+        for (disc, batches) in self.discs.iter().zip(&self.batches) {
+            let Some(disc) = disc.as_ref() else {
+                continue;
+            };
+            let (runs, skipped) = match pass {
+                Some(pass) => draw_retained_world(
+                    refusals, disc, batches, textures, tint, pass, lighting, dev_view,
+                ),
+                None => draw_world_light(refusals, disc, batches, spans),
+            };
+            drawn.0 += runs;
+            drawn.1 += skipped;
+        }
+        _vita2d_ortho_matrix = set;
+        drawn
+    }
+}
+
+/// The car a turn of the lot's platform takes away, drawn until it ends
+/// (`0x4D82D0`'s state 2).
+struct LotLeaving {
+    /// The car; `None` for the player's own, which `lot_held_car` keeps.
+    car: Option<PlayerCar>,
+    camber_units: i32,
+    neon: Option<[[u8; 4]; 2]>,
+    disc: usize,
+    light_frame: u32,
+}
+
+/// The lot's next car in the player's place (item 188): another model comes
+/// round on the platform's next disc, `right` the way, the one before it
+/// left in `leaving` for the turn; the same model takes its disc where it
+/// stood (`0x4D8030`'s `+0x2CE0`), as every car does where no platform
+/// turns; after an empty slot any car comes round, nothing leaving. With
+/// `hold` the car it replaces is the player's own, kept in `held`. Whether
+/// the platform turns.
+#[allow(clippy::too_many_arguments)]
+fn lot_stand(
+    player: &mut PlayerCar,
+    next: PlayerCar,
+    hold: bool,
+    held: &mut Option<PlayerCar>,
+    view: Option<&mut GarageView>,
+    right: bool,
+    own_looks: (i32, Option<[[u8; 4]; 2]>),
+    leaving: &mut Option<LotLeaving>,
+) -> bool {
+    let replaced = std::mem::replace(player, next);
+    let turned = view
+        .and_then(|view| view.turning.as_mut())
+        .filter(|turning| replaced.name != player.name || turning.platform.vacant())
+        .map(|turning| {
+            let disc = turning.platform.car;
+            turning.platform.start(right);
+            disc
+        });
+    let stock = if hold {
+        *held = Some(replaced);
+        None
+    } else {
+        Some(replaced)
+    };
+    let (camber_units, neon) = if hold { own_looks } else { (0, own_looks.1) };
+    match turned.flatten() {
+        Some(disc) => {
+            *leaving = Some(LotLeaving {
+                car: stock,
+                camber_units,
+                neon,
+                disc,
+                light_frame: 0,
+            });
+        }
+        // The GPU may still be drawing the car it replaces.
+        None => {
+            if stock.is_some() {
+                wait_gpu();
+            }
+        }
+    }
+    turned.is_some()
+}
+
+/// A garage slot with no car (`career_car_select::Turntable::Empty`): the
+/// next disc comes round with nothing on it, or with the padlock, and the
+/// car goes with its own. Whether the platform turns, and why the padlock
+/// could not be made where it could not.
+fn lot_empty(
+    view: &mut GarageView,
+    right: bool,
+    locked: bool,
+    lock: Option<&shop_set::Lock>,
+    globalb: Option<&[u8]>,
+    scales: &car_light::Scales,
+) -> (bool, Option<String>) {
+    let wants_lock = locked
+        && view
+            .turning
+            .as_ref()
+            .is_some_and(|turning| turning.lock.is_none());
+    let built = wants_lock
+        .then(|| view.padlock(lock.ok_or("not in FrontB")?, globalb.unwrap_or(&[]), scales));
+    let Some(turning) = view.turning.as_mut() else {
+        return (false, None);
+    };
+    turning.platform.start_empty(right, locked);
+    match built {
+        Some(Ok(world)) => {
+            let batches = (0..world.batches.len()).collect();
+            turning.lock = Some((world, batches));
+            (true, None)
+        }
+        Some(Err(error)) => (true, Some(error)),
+        None => (true, None),
+    }
+}
+
 impl GarageView {
     /// Its buffers for the retire queue, each to wait out the frames in
-    /// flight: the room with the textures, the floor and the platform's
-    /// base.
+    /// flight: the room with the textures, the floor, the platform's base
+    /// and its discs.
     fn retired(self, frame: u64) -> Vec<RetiredVisual> {
         let mut retired = vec![RetiredVisual {
             frame,
             world: self.world,
             textures: self.textures,
         }];
-        for world in [self.floor, self.platform_base].into_iter().flatten() {
+        let turning = self
+            .turning
+            .map(|turning| (turning.discs, turning.lock.map(|(lock, _)| lock)));
+        let (discs, lock) = turning.unwrap_or_default();
+        for world in [self.floor, self.platform_base, lock]
+            .into_iter()
+            .chain(discs)
+            .flatten()
+        {
             retired.push(RetiredVisual {
                 frame,
                 world,
@@ -891,6 +1183,98 @@ impl GarageView {
             self.origin[0] + garage_camera::CAR_SPOT[0],
             self.origin[1] + garage_camera::CAR_SPOT[1],
         ]
+    }
+
+    /// The padlock on the GPU, lit by the set's lights for the camera and
+    /// the turntable as they stand (`shop_set::Lock::triangles`), at the
+    /// set's origin as `0x4A7330` lights it.
+    fn padlock(
+        &mut self,
+        lock: &shop_set::Lock,
+        globalb: &[u8],
+        scales: &car_light::Scales,
+    ) -> Result<RetainedWorld, String> {
+        let (eye, look_at, _) = self.camera();
+        let camera = camera_from_shot(car_camera::Shot {
+            eye,
+            look_at,
+            up: [0.0, 0.0, 1.0],
+        });
+        let (sin, cos) = self.mover.heading().sin_cos();
+        let origin = self.origin;
+        let model = affine_matrix_from_transform(|p| {
+            [
+                origin[0] + cos * p[0] - sin * p[1],
+                origin[1] + sin * p[0] + cos * p[1],
+                origin[2] + p[2],
+            ]
+        });
+        let frame = car_light::Frame {
+            forward: [cos, sin, 0.0],
+            left: [-sin, cos, 0.0],
+            up: [0.0, 0.0, 1.0],
+        };
+        let camera_frame = car_light::Frame {
+            forward: camera.forward,
+            left: camera.right.map(|axis| -axis),
+            up: camera.up,
+        };
+        let harmonic = match self.lights {
+            Some(lights) => {
+                car_light::car_harmonic_keys(&lights, &camera_frame, &frame, origin, &[], scales)
+            }
+            None => car_light::car_harmonic_scaled(&camera_frame, &frame, origin, &[], scales),
+        };
+        let slot = match lock.texture.as_ref() {
+            Some(texture) => {
+                self.textures.push(Rc::new(upload_world_texture(
+                    texture,
+                    false,
+                    &mut UploadTiming::default(),
+                )?));
+                Some(self.textures.len() - 1)
+            }
+            None => None,
+        };
+        build_retained_world(&lock.triangles(
+            &harmonic,
+            &car_materials::parse_material_table(globalb),
+            car_envmap::local_eye(&model, camera.eye, true),
+            scales.specular,
+            slot,
+        ))
+    }
+
+    /// Whether the platform is turning.
+    fn platform_turns(&self) -> bool {
+        self.turning
+            .as_ref()
+            .is_some_and(|turning| turning.platform.leaving().is_some())
+    }
+
+    /// Whether an empty slot's disc has taken the car away: it is not drawn.
+    fn car_away(&self) -> bool {
+        self.turning
+            .as_ref()
+            .is_some_and(|turning| turning.platform.car.is_none())
+    }
+
+    /// Where it is drawn and how far round: on its disc of the platform,
+    /// which a turn brings to [`GarageView::car_spot`] or takes from it.
+    fn car_stand(&self) -> ([f32; 2], f32) {
+        let Some(turning) = self.turning.as_ref() else {
+            return (self.car_spot(), 0.0);
+        };
+        let disc = turning.platform.car.unwrap_or(turning.platform.front);
+        let ([x, y], yaw) = turning.platform.place(disc);
+        ([self.origin[0] + x, self.origin[1] + y], yaw)
+    }
+
+    /// How far its platform has turned, degrees.
+    fn platform_turn(&self) -> f32 {
+        self.turning
+            .as_ref()
+            .map_or(0.0, |turning| turning.platform.angle)
     }
 
     /// The camera's eye and look-at in the world, and its field of view.
@@ -921,6 +1305,7 @@ fn garage_aim(
     specialty_browse: car_specialties::Row,
     body_carbon: bool,
     garage: bool,
+    lift: f32,
 ) -> (Option<garage_views::View>, Option<garage_camera::Focus>) {
     use car_body::{BodySlot, Category};
     use pause_menu::Page;
@@ -973,7 +1358,23 @@ fn garage_aim(
             None,
         )
     };
-    let decal_zone = |zone: usize| (view(u32::from(car_decals::layout_slot(zone))), None);
+    // The windshield's from over the hood, off the lamps the original's
+    // shows in the glass (ours, `decal_view`).
+    let decal_zone = |zone: usize| {
+        let view = view(u32::from(car_decals::layout_slot(zone)));
+        let glass = player
+            .asset
+            .windshield
+            .filter(|_| zone == car_decals::WINDSHIELD);
+        let turned = |view: garage_views::View| match glass {
+            Some(glass) => {
+                let heading = view.turntable.to_radians();
+                decal_view::windshield(view, garage_camera::place(glass, heading, lift))
+            }
+            None => view,
+        };
+        (view.map(turned), None)
+    };
     match page {
         // The Carbon Fiber row's items aim by their ids, car slots
         // (`0x545D30`).
@@ -1184,7 +1585,7 @@ fn customize_cars(
     parts: &[bool; car_upgrades::PART_COUNT],
 ) -> Option<my_cars::MyCars> {
     let (slot, ..) = CARRIED.lock().ok()?.customize?;
-    let mut cars = read_my_cars();
+    let mut cars = my_cars_for_change()?;
     cars.keep(slot, car_save_of(player, shop, parts));
     Some(cars)
 }
@@ -1206,6 +1607,8 @@ fn shop_state(
     }
     let mut save = save.clone();
     capture_game(&mut save, player, shop, parts, None, bank);
+    // The dyno's start and a save from the crib write the place anew.
+    save.resume = None;
     savegame::write(&save)
 }
 
@@ -1303,6 +1706,8 @@ fn save_flow_profile(
         return Ok(());
     }
     let globalb = globalb.ok_or("GLOBALB.BUN did not read")?;
+    // The career's records move into the profile's folder with it.
+    settle_race_records(runlog, true);
     let before = outrun_career_key(true);
     save_profile(name, false, false, overwrite, globalb, runlog)?;
     rekey_outrun_cooldown(before, outrun_career_key(true));
@@ -1323,6 +1728,14 @@ fn outrun_career_key(career: bool) -> u32 {
 fn carry_outrun_cooldown(key: u32, seconds: f32) {
     if let Ok(mut carried) = CARRIED.lock() {
         carried.outrun_cooldown = Some((key, seconds.to_bits()));
+    }
+}
+
+/// The career messages' text counters for the runtime's next start
+/// (`Carried::sms`), after what may step them.
+fn carry_sms(messages: &career_messages::CareerMessages) {
+    if let Ok(mut carried) = CARRIED.lock() {
+        carried.sms = messages.counted();
     }
 }
 
@@ -1361,6 +1774,9 @@ fn relaunch(
     runlog: &mut vita_runlog::RunLogger,
     globalb: Option<&[u8]>,
 ) {
+    // First, whatever the start comes to: a request that cannot be written
+    // returns below, and its caller may end the process.
+    settle_race_records(runlog, true);
     let mut carried = CARRIED
         .lock()
         .map_or(boot_request::Carried::START, |carried| *carried);
@@ -1562,6 +1978,29 @@ fn clocks_now() -> [i32; 4] {
     }
 }
 
+// The move of overlapping memory every `ptr::copy` of ours and the standard
+// library's calls: newlib's goes a byte at a time (`mem_move`).
+extern "C" {
+    fn sceClibMemmove(to: *mut c_void, from: *const c_void, bytes: usize) -> *mut c_void;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __aeabi_memmove(to: *mut u8, from: *const u8, bytes: usize) {
+    mem_move::move_bytes(to, from, bytes, |to, from, bytes| {
+        sceClibMemmove(to.cast(), from.cast(), bytes);
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __aeabi_memmove4(to: *mut u8, from: *const u8, bytes: usize) {
+    __aeabi_memmove(to, from, bytes);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __aeabi_memmove8(to: *mut u8, from: *const u8, bytes: usize) {
+    __aeabi_memmove(to, from, bytes);
+}
+
 // The C library's `open`, which every `std::fs` open reaches: the link
 // wraps it (`build.rs`, `--wrap=open`) so each game file opened is noted
 // for the run log's `files` lines (`file_census`) before it opens. The
@@ -1649,6 +2088,7 @@ pub unsafe extern "C" fn __wrap_sceIoOpen(file: *const c_char, flags: i32, mode:
 
 #[no_mangle]
 pub unsafe extern "C" fn __wrap_sceIoClose(fd: i32) -> i32 {
+    sleep_wake::if_unread(fd, file_census::closed_unread);
     __real_sceIoClose(sleep_wake::forget(fd))
 }
 
@@ -1707,9 +2147,13 @@ pub unsafe extern "C" fn __wrap_sceIoPread(
     size: u32,
     offset: i64,
 ) -> i32 {
-    sleep_wake::call(&sleep_wake::TABLE, &VitaCard, fd, |handle| {
+    let read = sleep_wake::call(&sleep_wake::TABLE, &VitaCard, fd, |handle| {
         i64::from(__real_sceIoPread(handle, data, size, offset))
-    }) as i32
+    });
+    if read > 0 {
+        sleep_wake::touched(fd);
+    }
+    read as i32
 }
 
 #[no_mangle]
@@ -1968,7 +2412,89 @@ const LOADING_KEYS_GROUP: u32 = 0xAF4A_85EB;
 /// [`LoadingScreen`] out of GLOBALB's bytes, its art uploaded; `None`
 /// without the art, when the text notice stands in.
 fn pc_loading_screen(globalb: Option<&[u8]>) -> Option<LoadingScreen> {
-    let globalb = globalb?;
+    let mut textures = HashMap::new();
+    let parts = loading_parts(globalb?, &mut |art| art.upload(&mut textures))?;
+    loading_screen_of(parts, textures)
+}
+
+/// The loading screen's package, fonts and text, plain data.
+type LoadingParts = (feng::Package, HashMap<u32, feng::Font>, language::Strings);
+
+/// One of the loading screen's textures decoded, off the GPU.
+struct LoadingArt {
+    name: String,
+    hash: u32,
+    size: [u32; 2],
+    blend: u8,
+    rgba: Vec<u8>,
+}
+
+impl LoadingArt {
+    /// Onto the GPU, into `textures`; whether it went.
+    fn upload(self, textures: &mut HashMap<u32, FrontEndTexture>) -> bool {
+        let [width, height] = self.size;
+        let Ok(gpu) = upload_rgba_image(&self.name, self.hash, width, height, &self.rgba) else {
+            return false;
+        };
+        textures.insert(
+            self.hash,
+            FrontEndTexture {
+                gpu,
+                blend: self.blend,
+                height,
+                width,
+            },
+        );
+        true
+    }
+}
+
+/// The race-end scene's loading screen being made on a worker from the
+/// player's result on (ours, item 62: made where it goes up, at the close,
+/// it held the frame 233 to 240 ms, runs 0401 and 0427); its textures
+/// uploaded where it goes up.
+type LoadingAhead = thread::JoinHandle<Option<(LoadingParts, Vec<LoadingArt>)>>;
+
+fn loading_screen_ahead(globalb: &Arc<Vec<u8>>) -> Option<LoadingAhead> {
+    let globalb = Arc::clone(globalb);
+    thread::Builder::new()
+        .name("ending-art".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            place_thread(
+                "ending-art",
+                STREAM_READ_PRIORITY,
+                SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2,
+            );
+            let mut art = Vec::new();
+            let parts = loading_parts(&globalb, &mut |texture| {
+                art.push(texture);
+                true
+            })?;
+            Some((parts, art))
+        })
+        .ok()
+}
+
+/// [`loading_screen_ahead`]'s, waited for where it is not done, on the GPU;
+/// made here where no worker made one.
+fn loading_screen_up(ahead: Option<LoadingAhead>, globalb: Option<&[u8]>) -> Option<LoadingScreen> {
+    match ahead.map(thread::JoinHandle::join) {
+        Some(Ok(made)) => {
+            let (parts, art) = made?;
+            let mut textures = HashMap::new();
+            for texture in art {
+                texture.upload(&mut textures);
+            }
+            loading_screen_of(parts, textures).or_else(|| pc_loading_screen(globalb))
+        }
+        Some(Err(_)) | None => pc_loading_screen(globalb),
+    }
+}
+
+/// [`LoadingScreen`]'s parts out of GLOBALB's bytes, each texture handed to
+/// `put` as it is decoded, which says whether it took it.
+fn loading_parts(globalb: &[u8], put: &mut dyn FnMut(LoadingArt) -> bool) -> Option<LoadingParts> {
     let globala = fs::read(format!("{GAME_ROOT}/GLOBAL/GLOBALA.BUN")).ok()?;
     let package = feng::packages(globalb)
         .into_iter()
@@ -1998,28 +2524,18 @@ fn pc_loading_screen(globalb: Option<&[u8]>) -> Option<LoadingScreen> {
         .filter_map(feng::Resource::texture_hash)
         .collect::<BTreeSet<_>>();
     wanted.extend(fonts.values().map(|font| feng::feng_hash(&font.texture)));
-    let mut textures = HashMap::new();
     // The widescreen art in place of `PC_LOAD` (ours, chosen on
     // 2026-10-03): a 16:9 picture squeezed into a 2048 square in the
     // original's mod, resampled offline to the screen's 960 x 544 with 0.37%
     // of the width off each side, so it fills the screen unstretched.
     if let Some(rgba) = wide_title_rgba() {
-        if let Ok(gpu) = upload_rgba_image(
-            "PC_LOAD_WIDE",
-            wide_title_hash(),
-            WIDE_TITLE_SIZE[0],
-            WIDE_TITLE_SIZE[1],
-            &rgba,
-        ) {
-            textures.insert(
-                wide_title_hash(),
-                FrontEndTexture {
-                    gpu,
-                    blend: 0,
-                    height: WIDE_TITLE_SIZE[1],
-                    width: WIDE_TITLE_SIZE[0],
-                },
-            );
+        if put(LoadingArt {
+            name: "PC_LOAD_WIDE".to_string(),
+            hash: wide_title_hash(),
+            size: WIDE_TITLE_SIZE,
+            blend: 0,
+            rgba,
+        }) {
             wanted.remove(&feng::feng_hash("PC_LOAD"));
         }
     }
@@ -2029,24 +2545,22 @@ fn pc_loading_screen(globalb: Option<&[u8]>) -> Option<LoadingScreen> {
         else {
             continue;
         };
-        if let Ok(gpu) = upload_rgba_image(
-            &format!("{hash:08X}"),
+        put(LoadingArt {
+            name: format!("{hash:08X}"),
             hash,
-            texture.width,
-            texture.height,
-            &texture.rgba,
-        ) {
-            textures.insert(
-                hash,
-                FrontEndTexture {
-                    gpu,
-                    blend: texture.blend,
-                    height: texture.height,
-                    width: texture.width,
-                },
-            );
-        }
+            size: [texture.width, texture.height],
+            blend: texture.blend,
+            rgba: texture.rgba,
+        });
     }
+    Some((package, fonts, strings))
+}
+
+/// [`LoadingScreen`] of its parts and its textures; `None` without the art.
+fn loading_screen_of(
+    (package, fonts, strings): LoadingParts,
+    textures: HashMap<u32, FrontEndTexture>,
+) -> Option<LoadingScreen> {
     (textures.contains_key(&feng::feng_hash("PC_LOAD"))
         || textures.contains_key(&wide_title_hash()))
     .then(|| LoadingScreen {
@@ -2248,6 +2762,7 @@ fn front_end_data(
         ))
     }));
     let store = profiles::Store::new(savegame::SAVE_DIR);
+    let my_cars = my_cars_for_change();
     front_end_menu::Data {
         named: profile_name().is_some(),
         started,
@@ -2261,7 +2776,8 @@ fn front_end_data(
         profiles: store.list(),
         active: store.active(),
         memcard: memcard_locale(),
-        my_cars_free: read_my_cars().free().is_some(),
+        my_cars_free: my_cars.as_ref().is_some_and(|cars| cars.free().is_some()),
+        my_cars_unread: my_cars.is_none(),
         my_cars_pending: read_carry().is_some_and(|carry| carry.pending),
         records: store.read_held_records(),
         logos: logos.clone(),
@@ -2414,32 +2930,56 @@ fn save_problems(path: &str, runlog: &mut vita_runlog::RunLogger) -> Vec<savegam
 }
 
 /// The saves the boot reads made whole before it reads them (`save_file`):
-/// the settings and the active profile's name first (`career` false, before
-/// the clocks read the settings), then (`career` true, the profile known)
-/// its career, Quick Race choices and My Cars, and the Developer's save.
+/// the settings, the active profile's name and any profile's career that is
+/// missing with a copy there first (`career` false, before the clocks read
+/// the settings and the profiles are listed), then (`career` true, the
+/// profile known) its career, Quick Race choices, My Cars and race records,
+/// and the Developer's save.
 /// A career's own check is item 207's, at [`save_problems`].
 fn recover_saves(runlog: &mut vita_runlog::RunLogger, career: bool) {
     let store = profiles::Store::new(savegame::SAVE_DIR);
-    let paths: Vec<std::path::PathBuf> = if career {
+    // The career's reader takes any bytes, the others' only text.
+    type Check = fn(&str) -> Result<(), String>;
+    let paths: Vec<(std::path::PathBuf, Check)> = if career {
         let active = store.active();
         vec![
-            store.career(active.as_deref()),
-            store.held(profiles::QUICK_RACE),
-            store.held(my_cars::FILE),
-            store.held(race_records::FILE),
-            savegame::SAVEGAME_PATH.into(),
+            (store.career(active.as_deref()), save_file::any),
+            (store.held(profiles::QUICK_RACE), save_file::text),
+            (store.held(my_cars::FILE), save_file::text),
+            (store.held(race_records::FILE), save_file::text),
+            (savegame::SAVEGAME_PATH.into(), save_file::any),
         ]
     } else {
         vec![
-            settings_store::SETTINGS_PATH.into(),
-            std::path::Path::new(savegame::SAVE_DIR).join(profiles::ACTIVE_FILE),
+            (settings_store::SETTINGS_PATH.into(), save_file::text),
+            (
+                std::path::Path::new(savegame::SAVE_DIR).join(profiles::ACTIVE_FILE),
+                save_file::text,
+            ),
         ]
     };
-    for path in paths {
-        if let Some(line) = save_file::recover(&path, &save_file::any) {
+    for (path, check) in paths {
+        if let Some(line) = save_file::recover(&path, &check) {
             runlog.event("save_backup", &line);
         }
     }
+    if !career {
+        for line in store.recover_careers() {
+            runlog.event("save_backup", &line);
+        }
+    }
+}
+
+/// The settings file for the two runs that write it whole after a change,
+/// the front end's and the world's: one that does not read is set aside
+/// first (`save_file::read_or_set_aside`).
+fn read_settings(runlog: &mut vita_runlog::RunLogger) -> Option<String> {
+    let path = std::path::Path::new(settings_store::SETTINGS_PATH);
+    let (text, lines) = save_file::read_or_set_aside(path);
+    for line in lines {
+        runlog.event("settings", &line);
+    }
+    text
 }
 
 /// The problems on the runlog, one `save_check` line each (the first 20).
@@ -2488,11 +3028,10 @@ fn save_report_lines(path: &str, problems: &[savegame::Problem]) -> Vec<String> 
 /// the front end's first menu, which shows it in the save report's box.
 static SHADER_NOTICE: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
-/// Draws [`save_report_lines`] over the menu.
+/// Draws [`save_report_lines`] over the menu, in a box a tap closes.
 unsafe fn draw_save_report(font: *mut c_void, lines: &[String]) {
-    let height = 40.0 + 22.0 * lines.len() as f32;
-    let top = ((544.0 - height) / 2.0).max(8.0);
-    vita2d_draw_rectangle(24.0, top, 912.0, height, rgba8(0, 0, 0, 225));
+    let [left, top, right, bottom] = fe_touch::notice_box(lines.len());
+    vita2d_draw_rectangle(left, top, right - left, bottom - top, rgba8(0, 0, 0, 225));
     for (row, text) in lines.iter().enumerate() {
         let Ok(line) = CString::new(text.as_str()) else {
             continue;
@@ -2682,6 +3221,7 @@ fn run_front_end(
     let mut fonts = globala_fonts.clone();
     fonts.extend(feng::language_fonts(&language_file));
     drop(language_file);
+    keep_front_lights(&frontb);
     let mut packs = feng::texture_packs(&frontb);
     packs.extend(feng::texture_packs(&globala));
     packs.extend(feng::texture_packs(globalb));
@@ -2715,6 +3255,13 @@ fn run_front_end(
     wanted.extend(logo_names.iter().flat_map(|(_, hashes)| *hashes));
     wanted.insert(placeholder);
     let mut textures = HashMap::new();
+    // What the boot's screens name and no file holds, for the log: a
+    // package's screen does not open, a texture draws nothing.
+    let mut missing = names
+        .iter()
+        .filter(|name| !packages.contains_key(*name))
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>();
     let pack_index = feng::PackIndex::new(&packs);
     for hash in wanted {
         let texture = pack_index.texture(&packs, hash).or_else(|| {
@@ -2722,27 +3269,47 @@ fn run_front_end(
             feng::packed_texture(&glyphs, entry)
         });
         let Some(texture) = texture else {
+            let name = packages
+                .values()
+                .chain(help_package.as_ref())
+                .flat_map(|package| &package.resources)
+                .find(|resource| resource.texture_hash() == Some(hash))
+                .map_or("", |resource| resource.name.as_str());
+            // A car's logo has its placeholder.
+            let logo = logo_names.iter().any(|(_, hashes)| hashes.contains(&hash));
+            if !logo && !feng::absent_in_original(name) {
+                missing.push(format!("{hash:08X} {name}").trim_end().to_string());
+            }
             continue;
         };
-        if let Ok(gpu) = upload_rgba_image(
+        match upload_rgba_image(
             &format!("{hash:08X}"),
             hash,
             texture.width,
             texture.height,
             &texture.rgba,
         ) {
-            textures.insert(
-                hash,
-                FrontEndTexture {
-                    gpu,
-                    blend: texture.blend,
-                    height: texture.height,
-                    width: texture.width,
-                },
-            );
+            Ok(gpu) => {
+                textures.insert(
+                    hash,
+                    FrontEndTexture {
+                        gpu,
+                        blend: texture.blend,
+                        height: texture.height,
+                        width: texture.width,
+                    },
+                );
+            }
+            Err(error) => missing.push(format!("{hash:08X} not uploaded: {error}")),
         }
     }
     drop(packs);
+    if !missing.is_empty() {
+        runlog.event(
+            "front_end",
+            &format!("missing {} [{}]", missing.len(), missing.join("; ")),
+        );
+    }
     let logos: HashMap<String, [u32; 2]> = logo_names
         .into_iter()
         .map(|(name, hashes)| {
@@ -2784,7 +3351,7 @@ fn run_front_end(
     let mut settings = pause_menu::Settings::new();
     let mut bindings = pad_bindings::Bindings::default();
     let mut language_chosen = false;
-    if let Ok(text) = fs::read_to_string(settings_store::SETTINGS_PATH) {
+    if let Some(text) = read_settings(runlog) {
         let saved = settings_store::parse(&text);
         settings_store::apply(&saved, &mut settings);
         bindings = saved.bindings;
@@ -2926,11 +3493,9 @@ fn run_front_end(
     let _ = unsafe { sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_START) };
     let mut fe_mouse = fe_touch::Mouse::default();
     let mut help_bar_targets: Vec<([f32; 4], u32)> = Vec::new();
-    // The screen's rows and arrows as last drawn (`Menu::touch_targets`,
-    // the settings pages' list).
-    let mut menu_targets: Vec<([f32; 4], fe_touch::Tap)> = Vec::new();
-    // The settings page's greyed rows as last drawn, for a tap's steps.
-    let mut menu_greyed: Vec<bool> = Vec::new();
+    // The rows of the screen up as last drawn, or of the question over it
+    // (`Menu::touch_rows`, `Menu::dialog_rows`, the settings pages' list).
+    let mut menu_rows: Vec<fe_touch::Rows> = Vec::new();
     let mut before = pad_bindings::PadState::default();
     let mut taps = pad_bindings::Taps::default();
     // The icon row's slide, in rows (`front_end_menu::Menu::changes` turns
@@ -2951,8 +3516,13 @@ fn run_front_end(
     let mut lan_me = String::new();
     // This player's car sent to the game; the race the room started.
     let mut lan_car_sent = false;
+    let mut lan_cars = LanCars::default();
+    // The lobby's Evenly Matched: this player's car's class.
+    let mut lan_own_class: Option<Option<u8>> = None;
     let mut lan_exit: Option<front_end_menu::Exit> = None;
     let mut lan_racing = false;
+    // The room's race told to load.
+    let mut lan_going = lan_race::Leaving::default();
     let lan_ms = || started.elapsed().as_secs_f64() * 1000.0;
     // Back from a LAN race (item 203): its session carried to the room and
     // resumed there; a carry into a race that never booted is stale here.
@@ -2991,6 +3561,8 @@ fn run_front_end(
                         hosting: carry.hosting,
                     });
                     menu.lan_event(lan_screens::Event::InRoom);
+                    menu.lan_game.options =
+                        lan_bridge::options_back(&carry.room.settings, carry.room.you == 0);
                 }
                 Err(why) => runlog.event("lan", &format!("the room not resumed: {why}")),
             }
@@ -3126,9 +3698,6 @@ fn run_front_end(
         let mut clicked = 0u32;
         let mut tap_steps = Vec::new();
         let mut controls_tap = None;
-        // The boot menu's targets are its own (`Menu::touch_targets`): the
-        // rows its drawers noted go unread.
-        let _ = fe_touch::take_frame();
         // The Quit prompt closes the bar (`0x5511E0`) and takes the tap on
         // its own two buttons.
         if click.pressed
@@ -3159,23 +3728,10 @@ fn run_front_end(
                     touch.first_point(),
                     [SCREEN_W, SCREEN_H],
                 ));
-            } else if let Some(tap) = fe_touch::hit(&menu_targets, click.at) {
+            } else if let Some((tap, steps)) = fe_touch::tap(&menu_rows, click.at) {
                 // A row or an arrow (`fe_touch::Tap`): the steps to it from
                 // the selection, then its press.
-                let options_page =
-                    menu.screen == front_end_menu::Screen::OptionsPage && menu.quit.is_none();
-                let from = if options_page {
-                    Some((menu.settings_menu.selected(), false))
-                } else {
-                    menu.touch_selection()
-                };
-                if let Some((selected, across)) = from {
-                    tap_steps = if options_page {
-                        fe_touch::list_steps(tap, selected, &menu_greyed)
-                    } else {
-                        fe_touch::steps(tap, selected, across)
-                    };
-                }
+                tap_steps = steps;
                 runlog.event(
                     "touch",
                     &format!("{tap:?} at {:.0},{:.0}", click.at[0], click.at[1]),
@@ -3214,21 +3770,8 @@ fn run_front_end(
         if let Some(keyboard) = lan_keyboard.as_mut() {
             if let Some(answer) = keyboard.poll() {
                 lan_keyboard = None;
-                // A chat line is logged by its length alone.
-                let chat = menu.lan_typing_chat();
-                runlog.event(
-                    "lan",
-                    &format!(
-                        "front end: the {} box {}",
-                        if chat { "chat" } else { "name" },
-                        match &answer {
-                            Some(text) if chat =>
-                                format!("typed {} characters", text.chars().count()),
-                            Some(text) => format!("typed \"{text}\""),
-                            None => "cancelled".to_string(),
-                        }
-                    ),
-                );
+                let line = lan_bridge::typed_line(menu.lan_game.typing, answer.as_deref());
+                runlog.event("lan", &format!("front end: {line}"));
                 menu.lan_keyboard_closed(match answer {
                     Some(text) => front_end_menu::Keyboard::Accepted(text.encode_utf16().collect()),
                     None => front_end_menu::Keyboard::Cancelled,
@@ -3242,7 +3785,13 @@ fn run_front_end(
         // host under a name typed, leave, close.
         if let Some(ask) = requests.lan.clone() {
             let now_ms = lan_ms();
-            runlog.event("lan", &format!("front end: {ask:?}"));
+            let line = match &ask {
+                front_end_menu::LanAsk::Typed(text) => {
+                    format!("Typed({})", net_node::logged_typed(text))
+                }
+                ask => format!("{ask:?}"),
+            };
+            runlog.event("lan", &format!("front end: {line}"));
             // A server joined or hosted: the finder's list closed, the
             // session opened (`lan_play_open`).
             let mut open = |server: Option<std::net::SocketAddrV4>, name: &str| {
@@ -3256,7 +3805,7 @@ fn run_front_end(
                             &format!(
                                 "session: {} as \"{me}\" at {ip}",
                                 match server {
-                                    Some(to) => format!("joining {to}"),
+                                    Some(to) => format!("joining {}", net_node::logged(to)),
                                     None => format!("hosting \"{name}\"{port_line}"),
                                 }
                             ),
@@ -3334,18 +3883,27 @@ fn run_front_end(
             let now_ms = lan_ms();
             let before = play.session.snapshot(now_ms);
             if let Some(ask) = requests.lan_game.clone() {
-                runlog.event("lan", &format!("front end: {ask:?}"));
+                runlog.event("lan", &format!("front end: {}", lan_bridge::ask_line(&ask)));
                 // A car goes as its model and parts, which every console
                 // builds (`lan_car_text`).
                 let ask = match ask {
                     lan_screens::Ask::Create(mut setup) => {
                         setup.car = lan_car_text(&setup.car, globalb);
+                        setup.class = lan_cars
+                            .car(setup.car.as_bytes(), globalb, &strings)
+                            .and_then(|car| car.class);
                         lan_car_sent = true;
                         lan_screens::Ask::Create(setup)
                     }
                     lan_screens::Ask::Car(handle) => {
                         lan_car_sent = true;
                         lan_screens::Ask::Car(lan_car_text(&handle, globalb))
+                    }
+                    // The lobby opened or its games asked again: the car
+                    // rated anew.
+                    lan_screens::Ask::Games => {
+                        lan_own_class = None;
+                        lan_screens::Ask::Games
                     }
                     other => other,
                 };
@@ -3358,7 +3916,7 @@ fn run_front_end(
             }
             let hosting = play.session.hosting();
             for event in play.session.take_events() {
-                runlog.event("lan", &format!("session: {event:?}"));
+                runlog.event("lan", &format!("session: {}", event.line()));
                 match &event {
                     // In a game without a car chosen: Quick Race's.
                     net_session::SessionEvent::JoinedGame { .. } if !lan_car_sent => {
@@ -3373,48 +3931,67 @@ fn run_front_end(
                     }
                     // The room's race: the session carried across the
                     // runtime's start, Quick Race's run of the room's game.
-                    net_session::SessionEvent::LoadRace { .. } => {
-                        if let Some(carry) = play.session.carry() {
-                            let written = std::fs::write(LAN_CARRY_PATH, carry.to_text());
-                            runlog.event(
-                                "lan",
-                                &format!(
-                                    "the race's carry: {}",
-                                    written.map_or_else(|e| e.to_string(), |()| "kept".into())
-                                ),
-                            );
-                            let car = menu
-                                .lan_game
-                                .car
-                                .clone()
-                                .unwrap_or_else(|| menu.remembered.car.clone());
-                            lan_racing = true;
-                            lan_exit = Some(front_end_menu::Exit::QuickRace {
-                                setup: lan_bridge::race_setup(&carry.room.settings),
-                                car,
-                                manual: false,
-                            });
-                        }
-                    }
+                    net_session::SessionEvent::LoadRace { .. } => lan_going.told(now_ms),
                     _ => {}
                 }
                 if let Some(event) = lan_bridge::event_of(&event, hosting) {
                     menu.lan_event(event);
                 }
             }
+            // Gone once the others have the room's word to load; a game left
+            // or a race called off meanwhile has no race.
+            if let Some(carry) = lan_going.goes(now_ms, &play.session) {
+                if lan_race::to_race(&carry) {
+                    let written = std::fs::write(LAN_CARRY_PATH, carry.to_text());
+                    runlog.event(
+                        "lan",
+                        &format!(
+                            "the race's carry: {}",
+                            written.map_or_else(|e| e.to_string(), |()| "kept".into())
+                        ),
+                    );
+                    let car = menu
+                        .lan_game
+                        .car
+                        .clone()
+                        .unwrap_or_else(|| menu.remembered.car.clone());
+                    lan_racing = true;
+                    lan_exit = Some(front_end_menu::Exit::QuickRace {
+                        setup: lan_bridge::race_setup(&carry.room.settings),
+                        car,
+                        manual: false,
+                    });
+                }
+            }
             let snapshot = play.session.snapshot(now_ms);
-            menu.lan_game.lobby = lan_bridge::lobby_view(&snapshot);
+            // The lobby's games: this player's settings' and, under Evenly
+            // Matched, their car's class's; one screen's work, read there.
+            if menu.screen == front_end_menu::Screen::LanLobby {
+                let own = lan_own_class.get_or_insert_with(|| {
+                    let handle = menu.lan_game.car.as_ref();
+                    let handle = handle.unwrap_or(&menu.remembered.car);
+                    lan_cars
+                        .car(lan_car_text(handle, globalb).as_bytes(), globalb, &strings)
+                        .and_then(|car| car.class)
+                });
+                let course = |track: u16| label(&format!("TRACK_NAME_{track}")).unwrap_or_default();
+                menu.lan_game
+                    .set_lobby(lan_bridge::lobby_view(&snapshot), *own, &course);
+            }
             if let Some(game) = &snapshot.game {
-                let session = &play.session;
-                menu.lan_game.room = lan_bridge::room_view(
-                    game,
-                    |slot| {
-                        session
-                            .car_description(slot)
-                            .map(|text| String::from_utf8_lossy(text).into_owned())
-                    },
-                    None,
-                );
+                // Each member's car once, rated when its text first comes.
+                let mut cars = Vec::with_capacity(game.members.len());
+                for member in &game.members {
+                    let text = play.session.car_description(member.slot);
+                    if let Some(car) = text.and_then(|t| lan_cars.car(t, globalb, &strings)) {
+                        cars.push((member.slot, car));
+                    }
+                }
+                let car = |slot| {
+                    let (_, car) = cars.iter().find(|(member, _)| *member == slot)?;
+                    Some(car.clone())
+                };
+                menu.lan_room(lan_bridge::room_view(game, car, None));
             }
         }
         if lan_want != 0 || lan.wanted != 0 || lan.self_test.is_some() || lan.resolving.is_some() {
@@ -3501,6 +4078,9 @@ fn run_front_end(
         if let Some(name) = requests.load {
             let store = profiles::Store::new(savegame::SAVE_DIR);
             let _ = save_file::write(front_end_path(), menu.remembered.format());
+            if let Some(line) = store.recover_career(&name) {
+                runlog.event("save_backup", &line);
+            }
             // A PC profile's career read from its file first (`pc_profile`);
             // a file that will not read is not loaded.
             let read = if profiles::pc_name(&name).is_some() {
@@ -3576,21 +4156,23 @@ fn run_front_end(
         carry_card(menu.card);
         // The latch of a My Cars change cleared (`0x50E2D0`): BUTTON1 on
         // Customize's car screen, or its way back to the main menu.
-        if requests.clear_pending && read_carry().is_some_and(|carry| carry.pending) {
-            let line = carry_my_cars(&read_my_cars(), Some(false));
+        let latched = requests.clear_pending.then(read_carry).flatten();
+        if let Some(carry) = latched.filter(|carry| carry.pending) {
+            let line = carry_my_cars(&carry.cars, Some(false));
             runlog.event("my_cars", &format!("latch cleared: {line}"));
             data.my_cars_pending = false;
         }
         // Customize's Delete Tuned Car's Yes (`0x4EF090`, `0x52A6C0`): the
         // slot emptied in the run's My Cars, not saved (no `0x4A3100`).
         if let Some(slot) = requests.delete_car {
-            let mut cars = read_my_cars();
-            let gone = cars.remove(slot).map(|car| car.model);
-            let line = carry_my_cars(&cars, None);
-            runlog.event(
-                "my_cars",
-                &format!("slot {slot} ({gone:?}) deleted: {line}"),
-            );
+            if let Some(mut cars) = my_cars_for_change() {
+                let gone = cars.remove(slot).map(|car| car.model);
+                let line = carry_my_cars(&cars, None);
+                runlog.event(
+                    "my_cars",
+                    &format!("slot {slot} ({gone:?}) deleted: {line}"),
+                );
+            }
             data = front_end_data(globalb, &menu.settings, catalogue.as_ref(), &logos);
             menu.open_customize(&data);
         }
@@ -3678,13 +4260,21 @@ fn run_front_end(
             bindings.pressed_menu(&pad_now, &before, &taps)
         };
         // The save's report holds the pad and the touch: X or CIRCLE closes
-        // it. The shader compiler's notice takes the box once it is free.
+        // it, or a tap on its box. The shader compiler's notice takes the
+        // box once it is free.
         if save_report.is_none() {
             save_report = shader_notice_lines.take();
         }
         let report_up = save_report.is_some();
+        let report_tapped = click.pressed
+            && save_report.as_ref().is_some_and(|lines| {
+                let at = fe_touch::to_screen(touch.first_point(), [SCREEN_W, SCREEN_H]);
+                fe_touch::inside(fe_touch::notice_box(lines.len()), at)
+            });
         let pressed = if report_up {
-            if pressed & (pad_bindings::CTRL_CROSS | pad_bindings::CTRL_CIRCLE) != 0 {
+            if report_tapped
+                || pressed & (pad_bindings::CTRL_CROSS | pad_bindings::CTRL_CIRCLE) != 0
+            {
                 save_report = None;
             }
             tap_steps.clear();
@@ -3805,13 +4395,19 @@ fn run_front_end(
                 break;
             }
             let input = match each {
+                // An arrow that is a key of its own: the input it is.
+                fe_touch::Step::Key(bits) => {
+                    match inputs.iter().find(|(mask, _)| bits & mask != 0) {
+                        Some(&(_, input)) => input,
+                        None => continue,
+                    }
+                }
                 fe_touch::Step::Up => front_end_menu::Input::Up,
                 fe_touch::Step::Down => front_end_menu::Input::Down,
                 fe_touch::Step::Left => front_end_menu::Input::Left,
                 fe_touch::Step::Right => front_end_menu::Input::Right,
                 fe_touch::Step::Accept => front_end_menu::Input::Accept,
-                // The boot screens lay out no key words.
-                fe_touch::Step::Key(_) => continue,
+                fe_touch::Step::Head(column) => front_end_menu::Input::Head(column),
             };
             exit = if each == fe_touch::Step::Accept || Some(k) == last_move {
                 step(&mut menu, input)
@@ -3920,7 +4516,16 @@ fn run_front_end(
             showroom_row = (screen == Screen::Cars).then_some(menu.car);
             let cars_handle =
                 cars_ask.update(on_cars, menu.remembered.category, &menu.remembered.car, now);
-            let pick = if !showroom_seen {
+            // View Car (`0x4F2600`): the player's car on the platform, and
+            // this player's own again when it closes.
+            let viewed = menu.lan_viewed_slot().filter(|_| entered);
+            let pick = if from == Some(Screen::LanViewCar) && entered {
+                let own = menu.lan_game.car.as_ref().unwrap_or(&menu.remembered.car);
+                Some(
+                    showroom::selected_car(own, &data.pool)
+                        .map(|_| showroom::Pick::Selected(own.clone())),
+                )
+            } else if !showroom_seen {
                 None
             } else if screen == Screen::Main && entered {
                 Some(None)
@@ -3930,6 +4535,14 @@ fn run_front_end(
             } else {
                 cars_handle.map(|handle| Some(showroom::Pick::Selected(handle)))
             };
+            let mut ask = viewed.and_then(|slot| {
+                let text = lan_play.as_ref()?.session.car_description(slot)?;
+                let text = String::from_utf8_lossy(text);
+                Some(ShowroomAsk {
+                    key: format!("lan:{:08X}", career::bstring_hash(&text)),
+                    want: ShowroomWant::Car(lan_bridge::save_of_text(&text)?),
+                })
+            });
             if let Some(pick) = pick {
                 let save = read_save_bytes(&savegame::path(boot_career_mode()))
                     .map(|bytes| savegame::parse(&String::from_utf8_lossy(&bytes)).0)
@@ -3942,19 +4555,18 @@ fn run_front_end(
                         save.garage_in_use().map(|(slot, _)| slot),
                     )
                 });
-                if let Some(ask) =
-                    showroom_ask(&pick, &data.pool, &save.garage, &read_my_cars().slots)
+                ask = showroom_ask(&pick, &data.pool, &save.garage, &read_my_cars().slots);
+            }
+            if let Some(ask) = ask {
+                let shown = showroom.as_ref().map(Showroom::latest);
+                if !showroom_stale
+                    && (showroom_reading.as_deref() == Some(ask.key.as_str())
+                        || (showroom_reading.is_none() && shown == Some(ask.key.as_str())))
                 {
-                    let shown = showroom.as_ref().map(Showroom::latest);
-                    if !showroom_stale
-                        && (showroom_reading.as_deref() == Some(ask.key.as_str())
-                            || (showroom_reading.is_none() && shown == Some(ask.key.as_str())))
-                    {
-                        showroom_queued = None;
-                    } else {
-                        showroom_stale = false;
-                        showroom_queued = Some(ask);
-                    }
+                    showroom_queued = None;
+                } else {
+                    showroom_stale = false;
+                    showroom_queued = Some(ask);
                 }
             }
         }
@@ -4105,7 +4717,8 @@ fn run_front_end(
             sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
             clear_frame_alpha(&mut refusals, VITA2D_POOL_SLICE_BYTES);
             let help_screen = std::cell::Cell::new(0u32);
-            menu_targets.clear();
+            SCREENS_KEPT.with(|kept| kept.borrow_mut().next_frame());
+            menu_rows.clear();
             // A settings page is drawn once, below, as its list: drawn here
             // too at the package's rest, it put the consoles' colour
             // calibration, "Player 1" and a second title over every page
@@ -4115,9 +4728,7 @@ fn run_front_end(
             // selection has stood 0.3 s (`0x4EFC28`), bound to the map's
             // image (`0x4CDD40`); until then the package's own, the whole
             // city. The last one's let go.
-            let selected_track = (menu.screen == front_end_menu::Screen::Tracks)
-                .then(|| menu.tracks.get(menu.track.index).map(|row| row.track.id))
-                .flatten();
+            let selected_track = menu.map_track();
             if selected_track != track_map.map(|(id, _, _)| id) {
                 if let Some((_, _, Some(old))) = track_map.take() {
                     front.textures.remove(&old);
@@ -4189,7 +4800,7 @@ fn run_front_end(
                     }
                 }
                 let quads = screen_quads(&help_screen, package, &changes, &front.fonts, &strings);
-                menu_targets = menu.touch_targets(package, &quads, &data);
+                menu_rows = menu.touch_rows(package, &quads, fe_touch::take_frame());
                 draw_front_end(&mut refusals, &front, &quads, VITA2D_POOL_SLICE_BYTES);
                 // The Credits' lines, each a clone of the template on its
                 // roll (`0x4B886C`, `RollCredit`), the oldest drawn first.
@@ -4220,7 +4831,6 @@ fn run_front_end(
                     &bindings,
                     &shown,
                 );
-                menu_targets = Vec::new();
                 help_screen.set(0);
             } else if menu.screen == front_end_menu::Screen::OptionsPage {
                 if let Some(package) = packages.get(front_end_menu::OPTIONS_LIST) {
@@ -4270,22 +4880,11 @@ fn run_front_end(
                     front_end_menu::hide_options_page_extras(&mut changes);
                     let quads =
                         screen_quads(&help_screen, package, &changes, &front.fonts, &strings);
-                    // A value row made current by a tap, its arrows then
-                    // stepping it; the rest (a binding) pressed too.
-                    let slots: Vec<usize> = (1..=feng::list::SLOTS).collect();
-                    // A greyed setting takes no tap, and the steps to a
-                    // row pass over it as the cursor does.
-                    menu_greyed = rows.iter().map(|row| row.skip).collect();
-                    menu_targets = fe_touch::without_greyed(
-                        fe_touch::list_targets(
-                            package,
-                            &quads,
-                            &slots,
-                            first,
-                            &rows.iter().map(|row| row.arrows).collect::<Vec<_>>(),
-                        ),
-                        &menu_greyed,
-                    );
+                    // As `feng::options_list` laid it out: a value row made
+                    // current by a tap, its arrows then stepping it; the
+                    // rest (a binding) pressed too; a greyed setting passed
+                    // over, as the cursor does.
+                    menu_rows = fe_touch::take_frame();
                     draw_front_end(&mut refusals, &front, &quads, VITA2D_POOL_SLICE_BYTES);
                     // The sticks' pages: the graph under the rows, as the
                     // pause menu's list draws it (2026-11-15:
@@ -4309,57 +4908,68 @@ fn run_front_end(
                     }
                 }
             }
+            // The questions' package, by the body's length (`0x526C40`).
+            let sized = |changes: feng::Changes| {
+                let line_height = front
+                    .fonts
+                    .get(&feng::feng_hash(generic_dialog::MEASURE_FONT))
+                    .map_or(32.0, |font| font.line_height as f32);
+                let name = generic_dialog::sized(&changes, &strings, line_height);
+                Some((changes, packages.get(name)?))
+            };
             if menu.screen == front_end_menu::Screen::Transmission {
-                if let Some(dialog) = packages.get(front_end_menu::DIALOG_PACKAGE) {
-                    let changes = menu.transmission_changes(&strings, ms);
+                if let Some((changes, dialog)) = sized(menu.transmission_changes(&strings, ms)) {
                     let quads =
                         screen_quads(&help_screen, dialog, &changes, &front.fonts, &strings);
-                    menu_targets = menu.dialog_targets(dialog, &quads);
+                    menu_rows = menu.dialog_rows(dialog, &quads);
                     draw_front_end(&mut refusals, &front, &quads, VITA2D_POOL_SLICE_BYTES);
                 }
             }
             // Customize's question over its car screen.
-            if let (Some(changes), Some(dialog)) = (
-                menu.car_question_changes(&strings, ms),
-                packages.get(front_end_menu::DIALOG_PACKAGE),
-            ) {
+            if let Some((changes, dialog)) = menu
+                .car_question_changes(&strings, &data.memcard, ms)
+                .and_then(sized)
+            {
                 let quads = screen_quads(&help_screen, dialog, &changes, &front.fonts, &strings);
-                menu_targets = menu.dialog_targets(dialog, &quads);
+                menu_rows = menu.dialog_rows(dialog, &quads);
                 draw_front_end(&mut refusals, &front, &quads, VITA2D_POOL_SLICE_BYTES);
             }
             // Options > Gameplay's save question over its page.
-            if let (Some(changes), Some(dialog)) = (
-                menu.save_question_changes(&strings, ms),
-                packages.get(front_end_menu::DIALOG_PACKAGE),
-            ) {
+            if let Some((changes, dialog)) =
+                menu.save_question_changes(&strings, ms).and_then(sized)
+            {
                 let quads = screen_quads(&help_screen, dialog, &changes, &front.fonts, &strings);
-                menu_targets = menu.dialog_targets(dialog, &quads);
+                menu_rows = menu.dialog_rows(dialog, &quads);
                 draw_front_end(&mut refusals, &front, &quads, VITA2D_POOL_SLICE_BYTES);
             }
             // The LAN room's player menu, then its dialogs (item 203).
-            if let Some((name, changes)) = menu.lan_overlay_changes(&strings) {
+            if let Some((name, mut changes)) = menu.lan_overlay_changes(&strings) {
                 if let Some(overlay) = packages.get(name) {
+                    menu.lan_overlay_bar(overlay, &mut changes);
                     let quads =
                         screen_quads(&help_screen, overlay, &changes, &front.fonts, &strings);
-                    menu_targets = menu.dialog_targets(overlay, &quads);
+                    menu_rows = menu.lan_overlay_rows(overlay, &quads);
                     draw_front_end(&mut refusals, &front, &quads, VITA2D_POOL_SLICE_BYTES);
                 }
             }
-            if let (Some(changes), Some(dialog)) = (
-                menu.lan_dialog_changes(&strings, ms),
-                packages.get(front_end_menu::DIALOG_PACKAGE),
-            ) {
+            let named = menu
+                .lan_dialog_package()
+                .and_then(|name| packages.get(name));
+            if let Some((changes, dialog)) =
+                menu.lan_dialog_changes(&strings, ms)
+                    .and_then(|changes| match named {
+                        Some(dialog) => Some((changes, dialog)),
+                        None => sized(changes),
+                    })
+            {
                 let quads = screen_quads(&help_screen, dialog, &changes, &front.fonts, &strings);
-                menu_targets = menu.dialog_targets(dialog, &quads);
+                menu_rows = menu.dialog_rows(dialog, &quads);
                 draw_front_end(&mut refusals, &front, &quads, VITA2D_POOL_SLICE_BYTES);
             }
             // The Quit prompt over whatever screen it was asked on.
-            if let (Some(changes), Some(dialog)) = (
-                menu.quit_changes(&strings, ms),
-                packages.get(front_end_menu::DIALOG_PACKAGE),
-            ) {
+            if let Some((changes, dialog)) = menu.quit_changes(&strings, ms).and_then(sized) {
                 let quads = screen_quads(&help_screen, dialog, &changes, &front.fonts, &strings);
-                menu_targets = menu.dialog_targets(dialog, &quads);
+                menu_rows = menu.dialog_rows(dialog, &quads);
                 draw_front_end(&mut refusals, &front, &quads, VITA2D_POOL_SLICE_BYTES);
             }
             // The song's card over the screen (`chyron`).
@@ -4494,12 +5104,13 @@ fn run_front_end(
             let picked = quick_car_of(&car, globalb)?;
             // Quick Race's BUTTON1 into the garage clears the latch
             // (`0x4FCC21`, `shop_saves`).
-            if quick && read_carry().is_some_and(|carry| carry.pending) {
-                carry_my_cars(&read_my_cars(), Some(false));
+            let latched = quick.then(read_carry).flatten();
+            if let Some(carry) = latched.filter(|carry| carry.pending) {
+                carry_my_cars(&carry.cars, Some(false));
             }
             let (slot, from) = match picked {
                 boot_request::QuickCar::Mine(slot) => (slot, None),
-                from => (read_my_cars().free()?, Some(from)),
+                from => (my_cars_for_change()?.free()?, Some(from)),
             };
             // The car select remembers the car worked on (`0x502A40`): a
             // new one by its new slot's handle.
@@ -4518,25 +5129,67 @@ fn read_race_records() -> race_records::Records {
     profiles::Store::new(savegame::SAVE_DIR).read_held_records()
 }
 
-/// A race's close (`0x60AAA0` -> `0x551430`): the player's run into the
-/// active profile's race records, written when it changed them.
-fn record_race(globalb: &[u8], run: &race_records::Run, runlog: &mut vita_runlog::RunLogger) {
-    let path = profiles::Store::new(savegame::SAVE_DIR).held(race_records::FILE);
-    let mut records = read_race_records();
-    if !records.register(run) {
-        runlog.event("race_records", &format!("{}: not a record", run.describe()));
-        return;
+/// The race records' write under way off the frame ([`record_race`]).
+static RACE_RECORDS_WRITE: std::sync::Mutex<Option<thread::JoinHandle<String>>> =
+    std::sync::Mutex::new(None);
+
+/// The race records' write logged once it is done; waited for with `wait`:
+/// before they are read or written again, before the runtime ends, and
+/// before what says whose they are moves (the carry, a new career's files:
+/// `profiles::Store::holder`, which the write reads).
+fn settle_race_records(runlog: &mut vita_runlog::RunLogger, wait: bool) {
+    let done = RACE_RECORDS_WRITE.lock().ok().and_then(|mut held| {
+        held.as_ref()
+            .is_some_and(|write| wait || write.is_finished())
+            .then(|| held.take())
+            .flatten()
+    });
+    if let Some(write) = done {
+        let line = write.join().unwrap_or_else(|_| "not written".to_string());
+        runlog.event("race_records", &line);
     }
-    let tracks = race_records::tracks(globalb);
-    let text = records.format(&|entry| race_records::describe(&tracks, entry));
-    let written = match save_file::write(&path, text) {
-        Ok(()) => format!("{} entries to {}", records.entries().len(), path.display()),
-        Err(error) => format!("not written: {error}"),
+}
+
+/// A race's close (`0x60AAA0` -> `0x551430`): the player's run into the
+/// active profile's race records, written when it changed them; read and
+/// written on a worker (ours, item 62: the card held the close's frame 108
+/// to 619 ms, runs 0401 and 0427, and an outrun's end while driving on).
+fn record_race(
+    globalb: Option<&Arc<Vec<u8>>>,
+    run: race_records::Run,
+    runlog: &mut vita_runlog::RunLogger,
+) {
+    let Some(globalb) = globalb else {
+        return;
     };
-    runlog.event(
-        "race_records",
-        &format!("{}: a record, {written}", run.describe()),
-    );
+    settle_race_records(runlog, true);
+    let shared = Arc::clone(globalb);
+    let write = thread::Builder::new()
+        .name("race-records".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            place_thread(
+                "race-records",
+                STREAM_READ_PRIORITY,
+                SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2,
+            );
+            write_race_record(&shared, &run)
+        });
+    match write {
+        Ok(write) => {
+            if let Ok(mut held) = RACE_RECORDS_WRITE.lock() {
+                *held = Some(write);
+            }
+        }
+        Err(_) => runlog.event("race_records", &write_race_record(globalb, &run)),
+    }
+}
+
+/// [`record_race`]'s work, and its line for the run log.
+fn write_race_record(globalb: &[u8], run: &race_records::Run) -> String {
+    let tracks = race_records::tracks(globalb);
+    profiles::Store::new(savegame::SAVE_DIR)
+        .record(run, &|entry| race_records::describe(&tracks, entry))
 }
 
 /// Where `career_carry::Carry` is kept (ours).
@@ -4592,6 +5245,7 @@ fn carry_game(
     runlog: &mut vita_runlog::RunLogger,
     why: &str,
 ) {
+    settle_race_records(runlog, true);
     if QUICK_RACE_RUN.load(Ordering::Relaxed) || CUSTOMIZE_RUN.load(Ordering::Relaxed) {
         return;
     }
@@ -4624,6 +5278,16 @@ fn carry_game(
 /// none read, all empty.
 fn read_my_cars() -> my_cars::MyCars {
     read_carry().map_or_else(read_saved_my_cars, |carry| carry.cars)
+}
+
+/// [`read_my_cars`] to be changed and carried on; none, and a line in the
+/// run log, when they are there and do not read
+/// (`profiles::Store::cars_for_change`): nothing is carried then.
+fn my_cars_for_change() -> Option<my_cars::MyCars> {
+    profiles::Store::new(savegame::SAVE_DIR)
+        .cars_for_change()
+        .map_err(|error| vita_runlog::note_event("my_cars", format!("nothing carried: {error}")))
+        .ok()
 }
 
 /// The run's saved My Cars (`my_cars::FILE`): the active profile's, or the
@@ -5652,6 +6316,46 @@ const SOUND_PRIORITY: i32 = MOVIE_SOUND_PRIORITY;
 /// off the frame: on the spare cores beside the record worker.
 const STREAM_READ_PRIORITY: i32 = 8;
 
+/// How many records' lists of a view one run of the pool makes.
+const VIEW_JOBS: usize = 32;
+
+/// What a record's lists of a view read, which any thread may: its packed
+/// batches, its preculler masks, its number and whether it is held.
+type CullJob<'a> = Option<(
+    &'a record_cull::RecordCull,
+    &'a [[u8; region_cook::PRECULL_MASK_BYTES]],
+    usize,
+    bool,
+)>;
+
+/// [`CullJob`] for each of up to [`VIEW_JOBS`] records.
+fn cull_jobs(residents: &[ResidentRecord]) -> [CullJob<'_>; VIEW_JOBS] {
+    std::array::from_fn(|slot| {
+        let resident = residents.get(slot)?;
+        let visual = resident.visual.as_ref()?;
+        Some((
+            &visual.cull,
+            visual.world.precull_masks.as_slice(),
+            resident.record,
+            resident.held,
+        ))
+    })
+}
+
+/// Traffic's helpers (`fork_join`): the frame waits for the indices they
+/// hold, so they stand over all that computes for long on the spare cores,
+/// the record worker's loads and the light workers and the music, and
+/// under the sound threads alone. At the light workers' +16 (v82 to v91.4)
+/// the record worker, then with merges of its own, took the core from a
+/// helper and the frame waited it out.
+const TRAFFIC_HELPER_PRIORITY: i32 = -10;
+/// How many. While the main thread sleeps on them they stand over the sound
+/// threads too, whose mix runs up to 18 ms, for what is left of one index
+/// each: priority inheritance by hand
+/// (`fork_join::ForkJoin::with_wait_hook`), beside the heap lock's own, which
+/// can meet it on a helper (`vita_heap_lock.c`'s `nfsu2_await_helpers`).
+const TRAFFIC_HELPERS: usize = 2;
+
 /// Places the calling thread (`nfsu2_place_current_thread`) and notes where
 /// it ended up for the run log's `thread` lines.
 /// A NIS stream read off the frame (group 49): its selector's ticket and
@@ -5702,10 +6406,10 @@ fn spawn_nis_read_for(
                 STREAM_READ_PRIORITY,
                 SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2,
             );
-            let read = match seconds {
+            let read = worker_guard::answer(|| match seconds {
                 Some(seconds) => nis_audio::read_stream_prefix(&path, candidate, seconds),
                 None => nis_audio::read_stream(&path, candidate),
-            };
+            });
             let _ = tx.send(NisRead {
                 ticket,
                 kind,
@@ -5729,8 +6433,9 @@ fn note_thread_placement(name: &str, result: i32) {
     let (mut priority, mut mask) = (0i32, 0i32);
     unsafe { nfsu2_current_thread_placement(&mut priority, &mut mask) };
     vita_runlog::note_thread(format!(
-        "{name}: priority {priority} cores 0x{:05X}{}",
+        "{name}: priority {priority} cores 0x{:05X} id 0x{:08X}{}",
         mask as u32,
+        unsafe { nfsu2_current_thread() },
         if result < 0 {
             format!(" (placement refused 0x{:08X})", result as u32)
         } else {
@@ -6512,6 +7217,9 @@ impl MoviePlayback {
             match (self.stream.first_error(), self.stream.hardware_error()) {
                 (_, Some(code)) => format!(" (the decoder refused 0x{:08X})", code as u32),
                 (Some(error), None) => format!(" (first {error:?})"),
+                (None, None) if self.stream.panicked() => {
+                    " (a decode thread panicked: ended there)".to_string()
+                }
                 (None, None) => String::new(),
             },
             // A cooked movie's refused sound frames, each a frame's silence.
@@ -6853,6 +7561,55 @@ fn lot_save_point(
     }
 }
 
+/// A shop left (`shop_saves`): the state kept at its open compared with
+/// `state`, the career as it stands; a change is the save point its way out
+/// carries, none saves nothing.
+fn shop_leave_point(
+    snapshot: &mut career_garage::LotSnapshot,
+    state: &str,
+    name: &str,
+    page: Option<pause_menu::Page>,
+    runlog: &mut vita_runlog::RunLogger,
+) -> Option<savegame::Point> {
+    let leave = shop_saves::leave_of(page);
+    let kept = snapshot.kept();
+    let changed = snapshot.changed(state);
+    runlog.event(
+        "shop_save_point",
+        &format!(
+            "{name} {leave:?}: {}",
+            match (kept, changed) {
+                (false, _) => "none kept (Save Off), not saved",
+                (true, false) => "unchanged, not saved",
+                (true, true) => "changed, a save point",
+            }
+        ),
+    );
+    match shop_saves::follows(leave, changed, &mut false) {
+        shop_saves::Follows::SavePoint(_) if leave == shop_saves::Leave::Crib => {
+            Some(savegame::Point::CribLeft)
+        }
+        shop_saves::Follows::SavePoint(_) => Some(savegame::Point::ShopLeft),
+        _ => None,
+    }
+}
+
+/// The save point still owed, a purchase's in the pause menu's garage or a
+/// shop's whose way out is still playing (`door`), taken for a start that
+/// would drop it: the start waits for it (`prompt_then`). None with Save
+/// Off.
+fn owed_save_point(
+    pending: &mut Option<savegame::Point>,
+    door: &mut Option<savegame::Point>,
+    settings: &pause_menu::Settings,
+) -> Option<savegame::Point> {
+    let door = door.take();
+    pending
+        .take()
+        .or(door)
+        .filter(|&point| savegame::at(save_mode(settings), point) != savegame::Action::Nothing)
+}
+
 /// Writes the save when it says something new, and logs it either way.
 fn write_game(
     save: &savegame::SaveGame,
@@ -7005,6 +7762,13 @@ struct TuningSession {
     tuner: Option<car_tuning::Tuner>,
     widgets: tuning_menu::Widgets,
     category: tuning_menu::Category,
+    /// The first slider shown on the page open, and the page's rows as last
+    /// read off the tuner ([`TuningSession::rows`]).
+    first: std::cell::Cell<usize>,
+    read: std::cell::RefCell<TuningRead>,
+    /// What is current on the page, and since when: its highlight starts
+    /// from there (`tuning_screens::Focus`).
+    lit: std::cell::Cell<Option<(usize, Instant)>>,
     board: car_dyno::Board,
     /// When the last run started, for the chart's reveal.
     run: Option<Instant>,
@@ -7021,9 +7785,24 @@ struct TuningSession {
     /// it starts. The same moment fills the Chart's peaks and shows their
     /// legend (`0x54A620`: `MAX_TORQUE_DATA`, `MAX_HP_DATA`, then `Show` on
     /// `Chart_Legend` `#25B79B9F`, whose `Init` chains to `HIDE`), as does a
-    /// Chart opened on a finished run (`0x557A10`); this port's chart is its
-    /// own drawing, not that package.
+    /// Chart opened on a finished run (`0x557A10`).
     pending: Option<car_dyno::Results>,
+    /// The Results' three bars (`0x5103D0`): the car run, as the shops rate
+    /// it: acceleration, top speed and handling.
+    bars: [f32; 3],
+}
+
+/// A setting page's rows, kept while nothing they were read from changes
+/// (ours: a page is drawn every frame, its rows read off the car's record).
+#[derive(Default)]
+struct TuningRead {
+    of: Option<(
+        tuning_menu::Category,
+        car_tuning::Setup,
+        bool,
+        language::Language,
+    )>,
+    rows: Vec<tuning_menu::Row>,
 }
 
 /// How long the chart takes to draw itself, the rollers' rev-up (ours: the
@@ -7127,27 +7906,22 @@ fn tuning_list_rows(
                 ..named(words(category.label()))
             })
             .collect(),
+        // Drawn by its own package (`tuning_screens`); this list stands in
+        // without it.
         Page::TuneSliders => session
-            .and_then(|session| {
-                Some(tuning_menu::rows(
-                    session.tuner.as_ref()?,
-                    session.category,
-                    strings,
-                ))
+            .map(|session| {
+                session
+                    .rows(strings)
+                    .iter()
+                    .map(|row| feng::ListRow {
+                        value: row.value.clone(),
+                        arrows: true,
+                        slider: Some(row.share()),
+                        ..named(row.name.clone())
+                    })
+                    .collect()
             })
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| feng::ListRow {
-                name: row.name,
-                value: row.value,
-                arrows: true,
-                slider: Some(row.share),
-                ours: false,
-                greyed: false,
-                value_colour: None,
-                skip: false,
-            })
-            .collect(),
+            .unwrap_or_default(),
         Page::Dyno => DYNO_ROWS
             .iter()
             .enumerate()
@@ -7238,8 +8012,8 @@ fn tuning_title(
 }
 
 /// Tune Settings' SQUARE (item 130, ours): the whole profile back to rest,
-/// as each category's SQUARE does its page and each setting's X the
-/// setting. A row of the list until the screen was the original's icon row
+/// as SQUARE on a category's page does the setting that is current. A row
+/// of the list until the screen was the original's icon row
 /// (`UI_PerformanceTuning_Master`), which has no such row nor button.
 const TUNING_RESTORE: &str = "SQUARE Restore Defaults (ours)";
 
@@ -7254,14 +8028,14 @@ fn tuning_rows(page: pause_menu::Page, session: Option<&TuningSession>) -> Optio
         Page::TuneCategories => tuning_menu::Category::ALL.len(),
         Page::TuneSliders => session
             .and_then(|session| {
-                let tuner = session.tuner.as_ref()?;
-                // The count alone: no words needed.
-                Some(
-                    tuning_menu::rows(tuner, session.category, &language::Strings::default()).len(),
-                )
+                Some(tuning_menu::row_count(
+                    session.tuner.as_ref()?,
+                    session.category,
+                ))
             })
             .unwrap_or(0),
-        Page::Dyno => DYNO_ROWS.len(),
+        // The Results have nothing to pick (`0x53D510`).
+        Page::Dyno => 1,
         _ => return None,
     })
 }
@@ -7275,8 +8049,8 @@ fn dyno_value(
     metric: bool,
     strings: &language::Strings,
 ) -> String {
-    car_dyno::result_text(results, row, metric, &|(key, english)| {
-        strings.get(key).unwrap_or(english).to_string()
+    car_dyno::result_text(results, row, metric, &|key| {
+        strings.resolve(key).to_string()
     })
 }
 
@@ -7289,6 +8063,9 @@ impl TuningSession {
             tuner: None,
             widgets: tuning_menu::Widgets::default(),
             category: tuning_menu::Category::Suspension,
+            first: Default::default(),
+            read: Default::default(),
+            lit: Default::default(),
             board: car_dyno::Board::default(),
             run: None,
             chart: Vec::new(),
@@ -7296,6 +8073,53 @@ impl TuningSession {
             test_run: false,
             live_progress: None,
             pending: None,
+            bars: [0.0; 3],
+        }
+    }
+
+    /// The page's rows ([`tuning_menu::rows`]), read again only when the
+    /// tuning, the page, the units or the language has changed.
+    fn rows(&self, strings: &language::Strings) -> std::cell::Ref<'_, [tuning_menu::Row]> {
+        let of = self.tuner.as_ref().map(|tuner| {
+            (
+                self.category,
+                tuner.setup,
+                tuner.metric,
+                language::current(),
+            )
+        });
+        if self.read.borrow().of != of {
+            let rows = self.tuner.as_ref().map_or(Vec::new(), |tuner| {
+                tuning_menu::rows(tuner, self.category, strings)
+            });
+            *self.read.borrow_mut() = TuningRead { of, rows };
+        }
+        std::cell::Ref::map(self.read.borrow(), |read| read.rows.as_slice())
+    }
+
+    /// What the page's screen is drawn at, `selected` the menu's row.
+    fn focus(&self, selected: usize) -> tuning_screens::Focus {
+        let current = tuning_screens::Focus::current(self.category, selected, self.widgets.point);
+        let since = match self.lit.get() {
+            Some((lit, since)) if lit == current => since,
+            _ => Instant::now(),
+        };
+        self.lit.set(Some((current, since)));
+        let first = tuning_screens::first_row(
+            self.first.get(),
+            selected,
+            tuning_screens::visible(self.category),
+        );
+        self.first.set(first);
+        tuning_screens::Focus {
+            selected,
+            first,
+            point: self.widgets.point,
+            nitrous: self
+                .tuner
+                .as_ref()
+                .map_or(0.0, |tuner| self.widgets.nitrous(tuner)),
+            pulse_ms: since.elapsed().as_secs_f32() * 1000.0,
         }
     }
 
@@ -7340,6 +8164,7 @@ impl TuningSession {
             tuner.metric = metric;
         }
         self.widgets = tuning_menu::Widgets::default();
+        *self.read.borrow_mut() = TuningRead::default();
     }
 
     /// The tuner's bytes into the profile's working copy (`0x50FC20`).
@@ -7405,6 +8230,7 @@ impl TuningSession {
         car: &str,
         index: u32,
         fitted: Option<&car_upgrades::Fitted>,
+        normalisers: Option<&car_ratings::Normalisers>,
         metric: bool,
     ) -> Option<car_dyno::Results> {
         let tuner = self.tuner.as_mut()?;
@@ -7419,6 +8245,13 @@ impl TuningSession {
             0x2C0
         };
         let results = car_dyno::results(record, gearbox, index as usize)?;
+        let transmission =
+            (3.0 * fitted.amount(car_upgrades::Category::Transmission) + 0.5) as usize;
+        self.bars = normalisers
+            .and_then(|n| car_ratings::readouts(record, gearbox, transmission, n))
+            .map_or([0.0; 3], |r| {
+                [r.acceleration, r.top_speed, r.handling].map(|value| value as f32)
+            });
         // A run asked for over one not finished: that one's kept first.
         if let Some(earlier) = self.pending.take() {
             self.board.record(earlier);
@@ -7592,6 +8425,7 @@ fn player_readouts(
             [bool; car_upgrades::PART_COUNT],
             car_body::Fitted,
             [u8; savegame::TUNING_BYTES],
+            [u32; car_upgrades::UNIQUE_FLAGS],
         ),
         (u8, f32),
     >,
@@ -7607,6 +8441,7 @@ fn player_readouts(
             parts,
             player.asset.body,
             player.tuning[0],
+            unique_task::bonus_words(&player.unique_perf),
         ))
         .or_insert_with(|| {
             perf_readouts(
@@ -7783,6 +8618,7 @@ fn car_sound_setup(
     fitted: Option<&car_upgrades::Fitted>,
     config: &vita_vehicle::VehicleConfig,
     stock_turbo: bool,
+    drift: bool,
 ) -> car_sounds::Setup {
     let level = |category| usize::from(levels.get(category)).min(3);
     car_sounds::Setup {
@@ -7799,6 +8635,7 @@ fn car_sound_setup(
         idle: config.idle_rpm,
         limit: config.limiter_rpm,
         has_turbo: stock_turbo || levels.get(car_upgrades::Category::Turbo) > 0,
+        drift,
     }
 }
 
@@ -7813,6 +8650,7 @@ fn racer_sound_setup(
     fit_levels: &[f32; 10],
     config: &vita_vehicle::VehicleConfig,
     stock_turbo: bool,
+    drift: bool,
 ) -> car_sounds::Setup {
     let level = |category: car_upgrades::Category| {
         ((fit_levels[category as usize] + 0.5).max(0.0) as usize).min(3)
@@ -7831,6 +8669,7 @@ fn racer_sound_setup(
         idle: config.idle_rpm,
         limit: config.limiter_rpm,
         has_turbo: stock_turbo || fit_levels[car_upgrades::Category::Turbo as usize] > 0.0,
+        drift,
     }
 }
 
@@ -8182,11 +9021,6 @@ fn preview_rest(settings: &pause_menu::Settings) -> Duration {
     )
 }
 
-/// A shop's set for a garage view, loaded when its page opens.
-/// The traffic's tint (item 84): its models carry no light of their own
-/// and are not lit per vertex, so they draw at this share of their textures
-/// (ours).
-const TRAFFIC_TINT: [u8; 3] = [150, 150, 150];
 /// How far off the traffic's lamps shine (ours).
 const TRAFFIC_LAMP_REACH: f32 = 150.0;
 
@@ -8200,6 +9034,14 @@ struct TrafficModelGpu {
     lamps: Vec<(u32, [f32; 3], [f32; 3])>,
     /// How far its faces reach from its origin, for the culling.
     radius: f32,
+    /// Its `<CAR>_SHADOWIG`, and the box it lies under (`traffic_look`).
+    shadow: Option<Rc<GpuTexture>>,
+    footprint: ([f32; 2], [f32; 2]),
+    /// Its body's half box and material and how bright each of `skins` is,
+    /// for its light.
+    half: [f32; 3],
+    paint: car_materials::CarShader,
+    skin_light: Vec<f32>,
 }
 
 impl TrafficModelGpu {
@@ -8268,6 +9110,8 @@ struct TrafficStruckWorld<'a> {
     severities: &'a [Vec<f32>],
     props: &'a mut props::PropWorld,
     strikes: &'a mut Vec<props::Strike>,
+    /// The frame's seconds, what its cars moved for.
+    seconds: f32,
     /// The world contact's events this frame, for the log.
     events: u32,
     /// The frame's events left to the whole world's contact (`0x802080`).
@@ -8417,7 +9261,7 @@ impl traffic::StruckWorld for TrafficStruckWorld<'_> {
             }
         }
         if !self.props.is_empty() {
-            let response = self.props.strike(body);
+            let response = self.props.strike_over(body, self.seconds, false);
             // Its props' events (class 2, request 7; with no human in the
             // pair heard from strength 10, `0x46A670`).
             for prop in &response.hits {
@@ -8442,6 +9286,7 @@ impl traffic::StruckWorld for TrafficStruckWorld<'_> {
             hit.delta_velocity = response.delta_velocity;
             hit.delta_yaw_rate = response.delta_yaw_rate;
             hit.push = response.push;
+            hit.turn = response.turn;
             self.strikes.extend(response.strikes);
         }
         hit
@@ -8515,7 +9360,7 @@ struct TrafficSource {
 fn load_traffic(
     source: &TrafficSource,
     globalb: &[u8],
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
     race_count: Option<usize>,
     setting: Option<usize>,
     // Free roam's roads as the track load left them (`route_gates`).
@@ -8547,6 +9392,15 @@ fn load_traffic(
         .map_err(|error| format!("CARS/TEXTURES.BIN: {error}"))?;
     let directory =
         gizmo_nfs::Tpk::directory(&pack).map_err(|error| format!("CARS/TEXTURES.BIN: {error}"))?;
+    // One of the cars' own textures by its name.
+    let own_texture = |name: &str| {
+        let hash = car_materials::bstring_hash(name);
+        directory
+            .iter()
+            .find(|entry| entry.hash.0 == hash)
+            .and_then(|entry| gizmo_nfs::Tpk::decode_one(&pack, entry).ok())
+    };
+    let materials = car_materials::parse_material_table(globalb);
     let mut shared = HashMap::<u32, Option<Rc<GpuTexture>>>::new();
     let mut gpu = Vec::with_capacity(models.len());
     let mut bodies = Vec::with_capacity(models.len());
@@ -8599,14 +9453,13 @@ fn load_traffic(
             })
             .collect();
         let mut skins = Vec::new();
+        let mut skin_light = Vec::new();
         for &skin in &model.skins {
-            let hash = car_materials::bstring_hash(&traffic_models::skin_name(&model.name, skin));
-            let texture = directory
-                .iter()
-                .find(|entry| entry.hash.0 == hash)
-                .and_then(|entry| gizmo_nfs::Tpk::decode_one(&pack, entry).ok())
-                .and_then(|texture| upload_car_texture(&texture, None).ok());
-            let Some(skin_texture) = texture else {
+            let texture = own_texture(&traffic_models::skin_name(&model.name, skin));
+            let uploaded = texture
+                .as_ref()
+                .and_then(|texture| upload_car_texture(texture, None).ok());
+            let (Some(texture), Some(skin_texture)) = (texture, uploaded) else {
                 missing += 1;
                 continue;
             };
@@ -8619,6 +9472,11 @@ fn load_traffic(
                     .map(|texture| texture.clone().unwrap_or_else(|| Rc::clone(&skin_texture))),
             );
             skins.push((skin, textures));
+            skin_light.push(traffic_look::brightness(
+                mesh.painted.iter().copied(),
+                &texture.rgba,
+                (texture.width, texture.height),
+            ));
             skins_loaded += 1;
         }
         if skins.is_empty() {
@@ -8632,6 +9490,15 @@ fn load_traffic(
             .map(|(low, high)| low.abs().max(high.abs()))
             .fold(0.0f32, f32::hypot);
         faces += mesh.triangles.len();
+        let shadow = own_texture(&traffic_models::shadow_name(&model.name))
+            .and_then(|texture| upload_car_texture(&texture, None).ok());
+        missing += usize::from(shadow.is_none());
+        let footprint =
+            car_shadow::footprint([mesh.low[0], mesh.low[1]], [mesh.high[0], mesh.high[1]]);
+        let paint = materials
+            .iter()
+            .find(|material| material.hash == mesh.paint)
+            .map_or(car_materials::MISSING_SHADER, |material| material.shader());
         let mut lower: [Option<RetainedWorld>; 3] = [None, None, None];
         for (slot, triangles) in lower.iter_mut().zip(&mesh.lower) {
             if !triangles.is_empty() {
@@ -8644,6 +9511,11 @@ fn load_traffic(
             skins,
             lamps: mesh.lamps,
             radius,
+            shadow,
+            footprint,
+            half: model.half,
+            paint,
+            skin_light,
         }));
     }
     // A model that did not load never drives, rather than drive unseen.
@@ -8707,32 +9579,29 @@ fn load_traffic(
 
 /// A shop's set read ahead on a thread while its entry scene plays (ours:
 /// the set is 3 to 4 MB, half a second of the card), and the front end's
-/// lights if they were not read yet; taken when the scene ends.
+/// lights if the boot could not take them; taken when the scene ends.
 struct GaragePrefetch {
     set: &'static str,
     read: mpsc::Receiver<GarageRead>,
 }
 
-/// The shops' price object (`0x380B632`, the browser's and the package
-/// screen's): shown in the career only (`0x545510`, `0x547250`, `0x547F30`,
-/// `0x548D20`), hidden in a Customize run (`my_cars`).
-fn hide_customize_price(changes: &mut feng::Changes) {
-    if CUSTOMIZE_RUN.load(Ordering::Relaxed) {
-        changes
-            .by_hash
-            .entry(feng::browser::PART_PRICE)
-            .or_default()
-            .hidden = Some(true);
+/// The shops' prices: shown in the career's shops only (`0x850078` 1 and
+/// `0x83898C` not 1: `0x545510`, `0x547250`, `0x547F30`, `0x548D20`,
+/// `0x55D195`, `0x5623DD`), hidden in a Customize run (`my_cars`) and in the
+/// career's garage, whose lists are the parts owned; so is the cart's total
+/// (`0x545460`).
+fn hide_prices(changes: &mut feng::Changes, garage: bool) {
+    if garage || CUSTOMIZE_RUN.load(Ordering::Relaxed) {
+        feng::hide_prices(changes);
     }
 }
 
 /// The set Customize opens around the car (`my_cars`): the front end's.
 const CUSTOMIZE_SET: &str = showroom::SET;
 
-type GarageRead = (
-    Result<(Vec<u8>, Option<Vec<u8>>), String>,
-    Option<Vec<(u32, [car_light::KeyLight; 3])>>,
-);
+/// A set's file, and its lender's.
+type GarageFiles = (shop_set::SetFile, Option<shop_set::SetFile>);
+type GarageRead = Result<GarageFiles, String>;
 
 /// The set a door's garage opens: its shop's, or the front end's in a
 /// Customize run (`my_cars`).
@@ -8745,75 +9614,112 @@ fn garage_set_of(kind: shops::ShopKind, customize: bool) -> Option<&'static str>
 }
 
 /// The set's file and its lender's, as [`load_garage`] reads them.
-fn read_garage_set(name: &str) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
-    let bytes = fs::read(format!("{GAME_ROOT}/FRONTEND/PLATFORMS/{name}.BIN"))
-        .map_err(|error| format!("{name}: {error}"))?;
-    // A set that names another's textures reads that set's packs too.
-    let borrowed = shop_set::borrows(name)
-        .and_then(|lender| fs::read(format!("{GAME_ROOT}/FRONTEND/PLATFORMS/{lender}.BIN")).ok());
-    Ok((bytes, borrowed))
+fn read_garage_set(name: &str) -> GarageRead {
+    let read = |name: &str, solids: bool| {
+        shop_set::SetFile::read(format!("{GAME_ROOT}/FRONTEND/PLATFORMS/{name}.BIN"), solids)
+            .map_err(|error| format!("{name}: {error}"))
+    };
+    let file = read(name, true)?;
+    // A set that names another's textures reads that set's packs too: with
+    // none it shows without them, but one the heap had no room for is asked
+    // for again, as the set's own would be.
+    let borrowed = match shop_set::borrows(name).map(|lender| read(lender, false)) {
+        Some(Err(error)) if stream_errors::is_allocation_failure(&error) => return Err(error),
+        read => read.and_then(Result::ok),
+    };
+    Ok((file, borrowed))
 }
 
 impl GaragePrefetch {
-    fn start(kind: shops::ShopKind, lights: bool) -> Option<Self> {
-        Self::start_set(shop_set::set_for(kind)?, lights)
+    fn start(kind: shops::ShopKind) -> Option<Self> {
+        Self::start_set(shop_set::set_for(kind)?)
     }
 
     /// The set `set` read ahead.
-    fn start_set(set: &'static str, lights: bool) -> Option<Self> {
+    fn start_set(set: &'static str) -> Option<Self> {
         let (send, read) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("garage-read".to_string())
             .stack_size(64 * 1024)
             .spawn(move || {
-                let read = read_garage_set(set);
-                let lights = lights.then(front_lights);
-                let _ = send.send((read, lights));
+                // Before the set's bytes are held; the shop asks again, and
+                // logs what it is told.
+                let _ = front_lights();
+                let _ = send.send(read_garage_set(set));
             })
             .ok()?;
         Some(Self { set, read })
     }
 }
 
+/// A shop's set for a garage view, loaded when its page opens.
 fn load_garage(
     name: &'static str,
     car: &str,
     car_position: [f32; 3],
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
     world_textures: &[u8],
-    read: Option<(Vec<u8>, Option<Vec<u8>>)>,
+    read: Option<GarageFiles>,
 ) -> Result<(GarageView, String), String> {
     let started = Instant::now();
-    let (bytes, borrowed) = match read {
+    let (file, borrowed) = match read {
         Some(read) => read,
         None => read_garage_set(name)?,
     };
-    let set = shop_set::ShopSet::parse(
+    // A set that has no room costs the shop its room, not the game (item
+    // 193): the car stands where it was.
+    if !heap_room::spare_in(heap_room::SHOP_SET, heap_room::TEXTURE) {
+        return Err(heap_room::no_room(heap_room::SHOP_SET, "the set"));
+    }
+    // Each texture uploaded as it is decoded, one on the heap at a time.
+    let mut textures = Vec::new();
+    let mut set = shop_set::ShopSet::parse_with(
         name,
-        &bytes,
-        borrowed.as_deref(),
+        &file,
+        borrowed.as_ref(),
         global_texture_bytes,
         Some(world_textures),
+        &mut |texture| {
+            textures.push(Rc::new(upload_world_texture(
+                &texture,
+                texture.carries_transparency(),
+                &mut UploadTiming::default(),
+            )?));
+            Ok(())
+        },
     )?;
-    drop(borrowed);
-    let mut textures = Vec::with_capacity(set.textures.len());
-    for texture in &set.textures {
-        textures.push(Rc::new(upload_world_texture(
-            texture,
-            texture.carries_transparency(),
-            &mut UploadTiming::default(),
-        )?));
-    }
+    // The set's own cube, and its files go before its faces are laid out.
+    let environment = file.cube(CUBE_REFLECTION_SIDE).map(Arc::new);
+    let cube_atlas = match file.cube(car_envmap::FACE_SIZE as usize) {
+        Some(car_light::Environment::Cube { faces }) => {
+            car_envmap::atlas_rgba(&faces).map(|(_, rgba)| rgba)
+        }
+        _ => None,
+    };
+    drop((file, borrowed));
+    let faces = set.triangles.len() + set.floor_triangles.len() + set.platform_base.len();
     let world = build_retained_world(&set.triangles)?;
+    set.triangles = Vec::new();
     let platform_base = if set.platform_base.is_empty() {
         None
     } else {
         Some(build_retained_world(&set.platform_base)?)
     };
-    let floor = if set.floor_triangles.is_empty() {
+    // The lot's and the crib's discs apart, to turn (item 70).
+    let turning = if shop_set::TURNS.contains(&name) {
+        Some(SetPlatform::build(&set)?)
+    } else {
+        None
+    };
+    let floor_triangles = if turning.is_some() {
+        &set.floor_apart
+    } else {
+        &set.floor_triangles
+    };
+    let floor = if floor_triangles.is_empty() {
         None
     } else {
-        let mut floor = build_retained_world(&set.floor_triangles)?;
+        let mut floor = build_retained_world(floor_triangles)?;
         floor.reflective = true;
         Some(floor)
     };
@@ -8821,7 +9727,7 @@ fn load_garage(
     let class = shop_set::view_class(car);
     let line = format!(
         "{name} faces {} batches {} textures {} missing {} {:08X?} class {} disc {:.2} {:.2} in {:.0} ms floor faces {} batches {} mirror's platform base {}",
-        set.triangles.len() + set.floor_triangles.len() + set.platform_base.len(),
+        faces,
         world.batches.len() + floor_batches,
         textures.len(),
         set.missing_textures,
@@ -8836,11 +9742,12 @@ fn load_garage(
     );
     Ok((
         GarageView {
-            batches: (0..world.batches.len()).collect(),
+            batches: set.draw_order(&world.batches),
             floor_batches: (0..floor_batches).collect(),
             world,
             platform_base,
             floor,
+            turning,
             textures,
             // The car stays where it is and the set is put round it, the car
             // on `DISC01` as `0x4A6670` stands it.
@@ -8853,13 +9760,8 @@ fn load_garage(
             lift: set.disc_top,
             mover: garage_camera::Mover::new(class),
             lights: None,
-            environment: car_light::cube_from_pack(&bytes, CUBE_REFLECTION_SIDE).map(Arc::new),
-            cube_atlas: match car_light::cube_from_pack(&bytes, car_envmap::FACE_SIZE as usize) {
-                Some(car_light::Environment::Cube { faces }) => {
-                    car_envmap::atlas_rgba(&faces).map(|(_, rgba)| rgba)
-                }
-                _ => None,
-            },
+            environment,
+            cube_atlas,
         },
         line,
     ))
@@ -8895,6 +9797,10 @@ struct Showroom {
     tour: showroom::IdleTour,
     /// `NEONBLUR`, and whether it adds (`0x615A10`).
     effect_textures: HashMap<u32, (Rc<GpuTexture>, bool)>,
+    /// The set's textures that step through frames (`shop_set::Flipbook`):
+    /// the slot, the animation and its frames; and the seconds they run on.
+    flipbooks: Vec<(usize, texture_anim::TextureAnimation, Vec<Rc<GpuTexture>>)>,
+    flipbook_clock: f64,
 }
 
 /// One car of the showroom.
@@ -8914,6 +9820,15 @@ struct ShowroomCar {
     disc: usize,
 }
 
+/// A car on a platform's disc: one of the showroom's, or the one a turn of
+/// the lot's takes away.
+#[derive(Clone, Copy)]
+struct StandingCar<'a> {
+    car: &'a PlayerCar,
+    camber_units: i32,
+    disc: usize,
+}
+
 /// How a car took the showroom's turntable ([`Showroom::light`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShowroomSwap {
@@ -8930,7 +9845,7 @@ enum ShowroomSwap {
 #[derive(Clone)]
 struct ShowroomInputs {
     globalb: Arc<Vec<u8>>,
-    global_textures: Arc<Vec<Vec<u8>>>,
+    global_textures: Arc<Vec<region_cook::Pack>>,
     y0: Option<Arc<Vec<u8>>>,
     reflection_ready: bool,
 }
@@ -9029,7 +9944,8 @@ fn prepare_showroom(
                 .ok()
                 .and_then(|pack| car_light::cube_from_pack(&pack, CUBE_REFLECTION_SIDE))
         });
-        let lights = shop_set::lights_for(&front_lights(), showroom::SET);
+        let lights =
+            front_lights().map_or(None, |table| shop_set::lights_for(table, showroom::SET));
         Some((set, lights, environment))
     } else {
         None
@@ -9094,6 +10010,7 @@ impl ShowroomCar {
         .and_then(|texture| texture.mean_rgb());
         let car = finish_player_car(
             car,
+            None,
             Some(inputs.globalb.as_slice()),
             &inputs.global_textures,
             glass,
@@ -9109,6 +10026,40 @@ impl ShowroomCar {
         })
     }
 
+    fn standing(&self) -> StandingCar<'_> {
+        StandingCar {
+            car: &self.car,
+            camber_units: self.camber_units,
+            disc: self.disc,
+        }
+    }
+
+    /// Asks its light worker for a pass every other frame
+    /// ([`light_standing_car`]), and takes what it finished.
+    fn light(
+        &mut self,
+        view: &GarageView,
+        platform: &showroom::Platform,
+        spin: car_rims::FrontEndSpin,
+        camera: ChaseCamera,
+        settings: &pause_menu::Settings,
+        lighting: &LightingConfig,
+    ) {
+        let parts = self.standing().parts(view, platform, spin);
+        self.light_frame = self.light_frame.wrapping_add(1);
+        self.lit |= light_standing_car(
+            &mut self.car,
+            &parts,
+            view,
+            camera,
+            settings,
+            lighting,
+            self.light_frame % 2 == 1,
+        );
+    }
+}
+
+impl StandingCar<'_> {
     /// Where its model stands: on its disc as the platform has turned it
     /// (`showroom::Platform::place`; the front disc's at the set's
     /// `garage_camera::CAR_SPOT`), turned by the turntable.
@@ -9179,17 +10130,56 @@ impl ShowroomCar {
         }
     }
 
-    /// Asks its light worker for a pass every other frame, the set's three
-    /// lights and its cube per vertex, and takes what it finished.
-    fn light(
-        &mut self,
+    /// Its underglow's tubes (`0x615A10`) at `colour`: `NEONBLUR` between
+    /// each pair of the fitted parts' neon markers.
+    fn neon_quads(
+        &self,
         view: &GarageView,
         platform: &showroom::Platform,
+        colour: [u8; 4],
         camera: ChaseCamera,
-        settings: &pause_menu::Settings,
-        lighting: &LightingConfig,
+        quads: &mut Vec<world_effects::EffectQuad>,
     ) {
-        let body_model = self.body_model(view, platform);
+        for &[start, end] in &self.car.asset.effect_seats.neon {
+            let (a, b) = (
+                self.place(view, platform, start),
+                self.place(view, platform, end),
+            );
+            let distance = (0..3)
+                .map(|axis| ((a[axis] + b[axis]) * 0.5 - camera.eye[axis]).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            let alpha = car_neon::tube_alpha(colour[3], car_neon::tube_fade(distance));
+            if alpha == 0 {
+                continue;
+            }
+            quads.extend(world_effects::tube_quad(
+                a,
+                b,
+                NEON_HALF_WIDTH,
+                camera.eye,
+                camera.forward,
+                [colour[0], colour[1], colour[2], alpha],
+                NEON_TEXTURE,
+            ));
+        }
+    }
+}
+
+/// A standing car's light: with `ask` its worker is asked for a pass, the
+/// set's three lights and its cube per vertex, and what it finished is
+/// taken. Whether a pass reached its buffers.
+fn light_standing_car(
+    car: &mut PlayerCar,
+    parts: &ShowroomParts,
+    view: &GarageView,
+    camera: ChaseCamera,
+    settings: &pause_menu::Settings,
+    lighting: &LightingConfig,
+    ask: bool,
+) -> bool {
+    {
+        let body_model = parts.body;
         let car_frame = car_light::Frame {
             forward: [body_model[0], body_model[1], body_model[2]],
             left: [body_model[4], body_model[5], body_model[6]],
@@ -9218,8 +10208,7 @@ impl ShowroomCar {
                 &lighting.car_light,
             ),
         };
-        self.light_frame = self.light_frame.wrapping_add(1);
-        if self.light_frame % 2 == 1 {
+        if ask {
             // The eye pulled to 2.78 to 8 m from the car in a shop's set
             // (`0x48A6A0`, `0x78D790`).
             let light_eye = car_envmap::local_eye(&body_model, camera.eye, true);
@@ -9237,7 +10226,7 @@ impl ShowroomCar {
                         settings.get(pause_menu::Key::CarReflectionStrength),
                     )
                 });
-            let _ = self.car.light_worker.jobs.try_send(CarLightJob {
+            let _ = car.light_worker.jobs.try_send(CarLightJob {
                 harmonic,
                 eye: light_eye,
                 glass: lighting.glass,
@@ -9249,13 +10238,32 @@ impl ShowroomCar {
                 glass_damage: false,
                 levels: car_light_job::level_bit(0),
                 audio: Some(car_trunk_audio::lighting(&harmonic, 0.0, None).0),
+                wheels: car_light_job::StandingWheels::seen(
+                    &body_model,
+                    light_eye,
+                    &parts.wheels,
+                    &parts.spinners,
+                    &parts.brakes,
+                ),
             });
         }
-        while let Ok(result) = self.car.light_worker.results.try_recv() {
-            apply_car_light(&mut self.car.retained, &result, lighting.vertex_light);
-            self.car.light_worker.recycle(result);
-            self.lit = true;
+        let mut lit = false;
+        loop {
+            match car.light_worker.results.try_recv() {
+                Ok(result) => {
+                    apply_car_light(&mut car.retained, &result, lighting.vertex_light);
+                    car.light_worker.recycle(result);
+                    lit = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                // Its worker gone: shown unlit rather than waited for.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    lit = true;
+                    break;
+                }
+            }
         }
+        lit
     }
 }
 
@@ -9304,6 +10312,22 @@ impl Showroom {
                 discs[k] = Some(disc);
             }
         }
+        let mut flipbooks = Vec::new();
+        for book in &set.flipbooks {
+            let frames = book
+                .frames
+                .iter()
+                .map(|frame| {
+                    upload_world_texture(
+                        frame,
+                        frame.carries_transparency(),
+                        &mut UploadTiming::default(),
+                    )
+                    .map(Rc::new)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            flipbooks.push((book.slot, book.animation.clone(), frames));
+        }
         // The underglow's texture, as the main view's effects take it.
         let mut effect_textures = HashMap::new();
         let adds = world_texture_decode::find_blend_in_packs(&inputs.global_textures, NEON_TEXTURE)
@@ -9320,12 +10344,13 @@ impl Showroom {
         }
         let class = shop_set::view_class(&car.car.name);
         let line = format!(
-            "{} {} faces {} batches {} textures {} missing {} lights {} cube {} neon {}, read {ms:.0} ms, built {:.0} ms ({})",
+            "{} {} faces {} batches {} textures {} flipbooks {} missing {} lights {} cube {} neon {}, read {ms:.0} ms, built {:.0} ms ({})",
             car.key,
             car.car.name,
             set.triangles.len() + set.floor_triangles.len() + set.platform_base.len(),
             world.batches.len() + floor_batches,
             textures.len(),
+            flipbooks.len(),
             set.missing_textures,
             lights.is_some(),
             environment.is_some(),
@@ -9337,11 +10362,12 @@ impl Showroom {
         Ok((
             Showroom {
                 view: GarageView {
-                    batches: (0..world.batches.len()).collect(),
+                    batches: set.draw_order(&world.batches),
                     floor_batches: (0..floor_batches).collect(),
                     world,
                     platform_base,
                     floor,
+                    turning: None,
                     textures,
                     origin: [0.0; 3],
                     ground,
@@ -9360,6 +10386,8 @@ impl Showroom {
                 neon_clock: car_neon::Clock::default(),
                 tour: showroom::IdleTour::default(),
                 effect_textures,
+                flipbooks,
+                flipbook_clock: 0.0,
             },
             line,
         ))
@@ -9393,6 +10421,17 @@ impl Showroom {
         view.mover.aim(Some(aimed), None, view.lift, dt);
         view.mover.advance(dt);
         self.neon_clock.advance(dt, lighting.car_shadow > 0.0);
+        // The frame its moving textures show (`0x490020`).
+        self.flipbook_clock += f64::from(dt.max(0.0));
+        let ticks = (self.flipbook_clock * 60.0) as i64;
+        for (slot, animation, frames) in &self.flipbooks {
+            if let (Some(texture), Some(frame)) = (
+                view.textures.get_mut(*slot),
+                frames.get(animation.phase_at_ticks(ticks)),
+            ) {
+                *texture = Rc::clone(frame);
+            }
+        }
         // The platform's turn on; at its end the leaving car hidden and
         // let go, the GPU done with it first.
         if self.platform.advance(dt) {
@@ -9420,13 +10459,14 @@ impl Showroom {
         lighting: &LightingConfig,
         right: bool,
     ) -> Option<ShowroomSwap> {
+        let (view, platform, spin) = (&self.view, &self.platform, self.spin);
         self.car
-            .light(&self.view, &self.platform, camera, settings, lighting);
+            .light(view, platform, spin, camera, settings, lighting);
         if let Some(outgoing) = self.outgoing.as_mut() {
-            outgoing.light(&self.view, &self.platform, camera, settings, lighting);
+            outgoing.light(view, platform, spin, camera, settings, lighting);
         }
         let incoming = self.incoming.as_mut()?;
-        incoming.light(&self.view, &self.platform, camera, settings, lighting);
+        incoming.light(view, platform, spin, camera, settings, lighting);
         if !incoming.lit || self.platform.leaving().is_some() {
             return None;
         }
@@ -9465,7 +10505,7 @@ impl Showroom {
                 view_projection,
                 floor_reflection::mirror(self.view.origin[2] + floor_reflection::CAR_PLANE),
             );
-            let parts = car.parts(&self.view, &self.platform, self.spin);
+            let parts = car.standing().parts(&self.view, &self.platform, self.spin);
             let body = multiply_matrix(about, parts.body);
             MirroredCar {
                 body,
@@ -9635,87 +10675,15 @@ impl Showroom {
                 continue;
             }
             drawn_cars += 1;
-            let retained = &shown.car.retained;
-            let parts = shown.parts(view, platform, self.spin);
-            let body_model = parts.body;
-            let body_mvp = multiply_matrix(view_projection, body_model);
-            let audio =
-                retained.audio[usize::from(car_trunk_audio::real_components(true, false))].as_ref();
-            let mut solid: Vec<(&RetainedWorld, [f32; 16], [f32; 16])> =
-                vec![(&retained.body, body_mvp, body_model)];
-            let mut blended: Vec<(&RetainedWorld, [f32; 16])> = vec![(&retained.body, body_mvp)];
-            for part in [retained.hood.as_ref(), retained.hood_half.as_ref()]
-                .into_iter()
-                .chain(retained.openings.iter().map(Option::as_ref))
-                .chain([audio])
-                .flatten()
-            {
-                solid.push((part, body_mvp, body_model));
-                blended.push((part, body_mvp));
-            }
-            for k in 0..4 {
-                let wheel_mvp = multiply_matrix(view_projection, parts.wheels[k]);
-                solid.push((&retained.wheel, wheel_mvp, parts.wheels[k]));
-                blended.push((&retained.wheel, wheel_mvp));
-                if let Some(spinner) = retained.spinner.as_ref() {
-                    let spinner_mvp = multiply_matrix(view_projection, parts.spinners[k]);
-                    solid.push((spinner, spinner_mvp, parts.spinners[k]));
-                    blended.push((spinner, spinner_mvp));
-                }
-                let brake = if k >= 2 {
-                    retained.rear_brake.as_ref().or(retained.brake.as_ref())
-                } else {
-                    retained.brake.as_ref()
-                };
-                if let Some(brake) = brake {
-                    solid.push((
-                        brake,
-                        multiply_matrix(view_projection, parts.brakes[k]),
-                        parts.brakes[k],
-                    ));
-                }
-            }
-            let textures = &shown.car.gpu_textures;
-            let one_pass = car_one_pass_on() && lighting.vertex_light;
-            let solid_passes = [RetainedPass::Opaque, RetainedPass::Cutout];
-            for &(part, matrix, model) in &solid {
-                _vita2d_ortho_matrix = matrix;
-                CAR_DRAW.set(one_pass.then(|| CarDraw {
-                    cube: std::ptr::null_mut(),
-                    turn: model,
-                    scale: 0.0,
-                }));
-                draw_retained_car_part(refusals, part, textures, white, &solid_passes);
-            }
-            CAR_DRAW.set(None);
-            if lighting.vertex_light && !one_pass {
-                sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
-                sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
-                nfsu2_set_light_bias(1);
-                let add_specular = SPECULAR_PASS_READY.load(std::sync::atomic::Ordering::Relaxed);
-                for &(part, matrix, _) in &solid {
-                    let batches: Vec<usize> = (0..part.batches.len()).collect();
-                    _vita2d_ortho_matrix = matrix;
-                    draw_world_light(refusals, part, &batches, spans);
-                    if add_specular {
-                        draw_world_specular(refusals, part, &batches, spans);
-                    }
-                }
-                nfsu2_set_light_bias(0);
-                sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
-                sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
-            }
-            // What blends: the glass, then the decals over the body.
-            for (part, matrix) in blended {
-                _vita2d_ortho_matrix = matrix;
-                draw_retained_car_part(refusals, part, textures, white, &[RetainedPass::Blend]);
-            }
-            if let Some(decals) = retained.decals.as_ref() {
-                draw_car_decals(refusals, decals, textures, white, body_mvp);
-            }
-            for decals in retained.opening_decals.iter().flatten() {
-                draw_car_decals(refusals, decals, textures, white, body_mvp);
-            }
+            let parts = shown.standing().parts(view, platform, self.spin);
+            draw_standing_car(
+                refusals,
+                &shown.car,
+                &parts,
+                view_projection,
+                lighting,
+                spans,
+            );
         }
         // Each car drawn: the spinners' counter on (`0x6311AA`), the
         // underglow's colour written (`car_neon::Written`).
@@ -9798,31 +10766,9 @@ impl Showroom {
             else {
                 continue;
             };
-            for &[start, end] in &shown.car.asset.effect_seats.neon {
-                let (a, b) = (
-                    shown.place(view, &self.platform, start),
-                    shown.place(view, &self.platform, end),
-                );
-                let distance = (0..3)
-                    .map(|axis| ((a[axis] + b[axis]) * 0.5 - camera.eye[axis]).powi(2))
-                    .sum::<f32>()
-                    .sqrt();
-                let alpha = car_neon::tube_alpha(colour[3], car_neon::tube_fade(distance));
-                if alpha == 0 {
-                    continue;
-                }
-                if let Some(quad) = world_effects::tube_quad(
-                    a,
-                    b,
-                    NEON_HALF_WIDTH,
-                    camera.eye,
-                    camera.forward,
-                    [colour[0], colour[1], colour[2], alpha],
-                    NEON_TEXTURE,
-                ) {
-                    quads.push(quad);
-                }
-            }
+            shown
+                .standing()
+                .neon_quads(view, &self.platform, colour, camera, &mut quads);
         }
         {
             if !quads.is_empty() {
@@ -9859,7 +10805,101 @@ impl Showroom {
     }
 }
 
-/// The showroom car's parts' model matrices ([`ShowroomCar::parts`]).
+/// A standing car into the frame, each part with its matrices, as the main
+/// view draws the player's: its solid faces (one pass where on) and their
+/// light, then what blends on it.
+unsafe fn draw_standing_car(
+    refusals: &mut draw_refusals::DrawRefusals,
+    car: &PlayerCar,
+    parts: &ShowroomParts,
+    view_projection: [f32; 16],
+    lighting: LightingConfig,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    let context = vita2d_get_context();
+    let white = rgba8(255, 255, 255, 255);
+    let retained = &car.retained;
+    let body_model = parts.body;
+    let body_mvp = multiply_matrix(view_projection, body_model);
+    let audio = retained.audio[usize::from(car_trunk_audio::real_components(true, false))].as_ref();
+    let mut solid: Vec<(&RetainedWorld, [f32; 16], [f32; 16])> =
+        vec![(&retained.body, body_mvp, body_model)];
+    let mut blended: Vec<(&RetainedWorld, [f32; 16])> = vec![(&retained.body, body_mvp)];
+    for part in [retained.hood.as_ref(), retained.hood_half.as_ref()]
+        .into_iter()
+        .chain(retained.openings.iter().map(Option::as_ref))
+        .chain([audio])
+        .flatten()
+    {
+        solid.push((part, body_mvp, body_model));
+        blended.push((part, body_mvp));
+    }
+    for k in 0..4 {
+        let wheel_mvp = multiply_matrix(view_projection, parts.wheels[k]);
+        solid.push((&retained.wheel, wheel_mvp, parts.wheels[k]));
+        blended.push((&retained.wheel, wheel_mvp));
+        if let Some(spinner) = retained.spinner.as_ref() {
+            let spinner_mvp = multiply_matrix(view_projection, parts.spinners[k]);
+            solid.push((spinner, spinner_mvp, parts.spinners[k]));
+            blended.push((spinner, spinner_mvp));
+        }
+        let brake = if k >= 2 {
+            retained.rear_brake.as_ref().or(retained.brake.as_ref())
+        } else {
+            retained.brake.as_ref()
+        };
+        if let Some(brake) = brake {
+            solid.push((
+                brake,
+                multiply_matrix(view_projection, parts.brakes[k]),
+                parts.brakes[k],
+            ));
+        }
+    }
+    let textures = &car.gpu_textures;
+    let one_pass = car_one_pass_on() && lighting.vertex_light;
+    let solid_passes = [RetainedPass::Opaque, RetainedPass::Cutout];
+    for &(part, matrix, model) in &solid {
+        _vita2d_ortho_matrix = matrix;
+        CAR_DRAW.set(one_pass.then(|| CarDraw {
+            cube: std::ptr::null_mut(),
+            turn: model,
+            scale: 0.0,
+        }));
+        draw_retained_car_part(refusals, part, textures, white, &solid_passes);
+    }
+    CAR_DRAW.set(None);
+    if lighting.vertex_light && !one_pass {
+        sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+        sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+        nfsu2_set_light_bias(1);
+        let add_specular = SPECULAR_PASS_READY.load(std::sync::atomic::Ordering::Relaxed);
+        for &(part, matrix, _) in &solid {
+            let batches: Vec<usize> = (0..part.batches.len()).collect();
+            _vita2d_ortho_matrix = matrix;
+            draw_world_light(refusals, part, &batches, spans);
+            if add_specular {
+                draw_world_specular(refusals, part, &batches, spans);
+            }
+        }
+        nfsu2_set_light_bias(0);
+        sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
+        sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
+    }
+    // What blends: the glass, then the decals over the body.
+    for (part, matrix) in blended {
+        _vita2d_ortho_matrix = matrix;
+        draw_retained_car_part(refusals, part, textures, white, &[RetainedPass::Blend]);
+    }
+    if let Some(decals) = retained.decals.as_ref() {
+        draw_car_decals(refusals, decals, textures, white, body_mvp);
+    }
+    for decals in retained.opening_decals.iter().flatten() {
+        draw_car_decals(refusals, decals, textures, white, body_mvp);
+    }
+}
+
+/// A standing car's parts' model matrices ([`StandingCar::parts`]).
 struct ShowroomParts {
     body: [f32; 16],
     wheels: [[f32; 16]; 4],
@@ -9889,13 +10929,44 @@ fn showroom_ask(
     })
 }
 
-/// The front end's car lights (`FrontB.lzc`, `shop_set::set_lights`).
-fn front_lights() -> Vec<(u32, [car_light::KeyLight; 3])> {
-    fs::read(format!("{GAME_ROOT}/FRONTEND/FrontB.lzc"))
-        .ok()
-        .and_then(|raw| gizmo_nfs::compression::decompress(&raw).ok())
-        .map(|frontb| shop_set::set_lights(&frontb))
-        .unwrap_or_default()
+/// The front end's car lights by their sets, once they are read.
+static FRONT_LIGHTS: std::sync::OnceLock<Vec<(u32, [car_light::KeyLight; 3])>> =
+    std::sync::OnceLock::new();
+
+/// Keeps the front end's car lights out of `frontb`, unpacked for something
+/// else: the bundle is 1.7 MB and unpacks to over 4, which a shop late in a
+/// run may have no room for. Nothing out of a bundle that did not load.
+fn keep_front_lights(frontb: &[u8]) {
+    if FRONT_LIGHTS.get().is_none() {
+        let table = shop_set::set_lights(frontb);
+        if !table.is_empty() {
+            let _ = FRONT_LIGHTS.set(table);
+        }
+    }
+}
+
+/// The front end's car lights (`FrontB.lzc`, `shop_set::set_lights`): the
+/// boot's, or read here where the boot's bundle did not load. What was
+/// refused is not kept, so that the next set asks again.
+fn front_lights() -> Result<&'static [(u32, [car_light::KeyLight; 3])], String> {
+    if FRONT_LIGHTS.get().is_none() {
+        let raw = fs::read(format!("{GAME_ROOT}/FRONTEND/FrontB.lzc"))
+            .map_err(|error| format!("FrontB.lzc: {error}"))?;
+        // Its unpacked size, the header's third word.
+        let size = raw
+            .get(8..12)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        if !heap_room::spare(size) {
+            return Err(heap_room::no_room(size, "FrontB.lzc"));
+        }
+        let frontb = gizmo_nfs::compression::decompress(&raw)
+            .map_err(|error| format!("FrontB.lzc: {error}"))?;
+        keep_front_lights(&frontb);
+    }
+    FRONT_LIGHTS
+        .get()
+        .map(Vec::as_slice)
+        .ok_or_else(|| "FrontB.lzc: no lights in it".to_string())
 }
 
 /// A shop scene playing: into the shop or out of it, at which door, how far
@@ -10270,6 +11341,15 @@ impl GpuVertexBuffer {
         })
     }
 
+    /// `bytes` of zeroes, written where they stand.
+    fn zeroed(bytes: usize) -> Result<Self, String> {
+        let buffer = Self::allocate(bytes)?;
+        if bytes > 0 {
+            unsafe { std::ptr::write_bytes(buffer.ptr as *mut u8, 0, bytes) };
+        }
+        Ok(buffer)
+    }
+
     fn allocate(bytes: usize) -> Result<Self, String> {
         if bytes == 0 {
             return Ok(Self::empty());
@@ -10510,6 +11590,7 @@ fn start_car_light_worker(mut light: CarLight, priority: i32) -> Result<CarLight
                     nfsu2_place_current_thread(CAR_LIGHT_PRIORITY, cores);
                 }
             };
+            note_thread_placement("car-light", 0);
             // At most a pass being built, two results waiting, one on the
             // main thread and two on the way back are ever out; `light`
             // holds every level's parts.
@@ -10612,11 +11693,7 @@ fn apply_part_light(world: &mut RetainedWorld, colours: &CarPartColours, per_ver
                 world.lights.bytes / mem::size_of::<u32>(),
             )
         };
-        for &(slot, colour) in &colours.lights {
-            if let Some(light) = lights.get_mut(slot as usize) {
-                *light = colour;
-            }
-        }
+        colours.lights.put(lights);
     }
     if !world.speculars.ptr.is_null() && world.speculars.bytes > 0 {
         let speculars = unsafe {
@@ -10625,26 +11702,16 @@ fn apply_part_light(world: &mut RetainedWorld, colours: &CarPartColours, per_ver
                 world.speculars.bytes / mem::size_of::<u32>(),
             )
         };
-        for &(slot, colour) in &colours.speculars {
-            if let Some(specular) = speculars.get_mut(slot as usize) {
-                *specular = colour;
-            }
-        }
+        colours.speculars.put(speculars);
     }
     if !world.envmap.ptr.is_null() && world.envmap.bytes > 0 {
-        let words = unsafe {
+        let pairs = unsafe {
             std::slice::from_raw_parts_mut(
-                world.envmap.ptr as *mut u32,
-                world.envmap.bytes / mem::size_of::<u32>(),
+                world.envmap.ptr as *mut [u32; 2],
+                world.envmap.bytes / mem::size_of::<[u32; 2]>(),
             )
         };
-        for &(slot, weight, vector) in &colours.envmap {
-            let at = 2 * slot as usize;
-            if let Some(pair) = words.get_mut(at..at + 2) {
-                pair[0] = weight;
-                pair[1] = vector;
-            }
-        }
+        colours.envmap.put(pairs);
     }
     // The damaged windows' glass (item 192), each pass while one shows.
     if !colours.glass.is_empty()
@@ -10812,26 +11879,83 @@ const LAN_LOST_PATH: &str = concat!(env!("NFSU2_DATA_ROOT"), "/save/lan_lost.txt
 /// preset's their own. A career car (none in LAN's car list) goes as its
 /// handle.
 fn lan_car_text(handle: &str, globalb: &[u8]) -> String {
-    let car = match quick_car_of(handle, globalb) {
+    let text = match quick_car_of(handle, globalb) {
         Some(boot_request::QuickCar::Stock(index)) => car_suspension::player_car_names(globalb)
             .into_iter()
             .find(|(i, _)| *i == index)
-            .map(|(_, name)| (name, Vec::new())),
-        Some(boot_request::QuickCar::Mine(slot)) => read_my_cars().get(slot).map(|car| {
-            (
-                car.model.clone(),
-                car.parts.iter().map(|(_, hash)| *hash).collect(),
-            )
-        }),
+            .map(|(_, name)| lan_bridge::save_text(&savegame::CarSave::stock(&name))),
+        Some(boot_request::QuickCar::Mine(slot)) => {
+            read_my_cars().get(slot).map(lan_bridge::save_text)
+        }
         Some(boot_request::QuickCar::Sponsor(hash)) => {
-            career_dday::preset(globalb, hash).map(|preset| (preset.model, preset.parts))
+            career_dday::preset(globalb, hash).map(|preset| {
+                lan_bridge::car_text(&preset.model, &preset.parts)
+                    + &lan_bridge::performance_text(&career_dday::preset_car(&preset))
+            })
         }
         Some(boot_request::QuickCar::Career(_)) | None => None,
     };
-    car.map_or_else(
-        || handle.to_string(),
-        |(model, parts)| lan_bridge::car_text(&model, &parts),
-    )
+    text.unwrap_or_else(|| handle.to_string())
+}
+
+/// The LAN room's cars as their players sent them, each rated once: its
+/// class for the room's Challenge and its bars for View Car.
+#[derive(Default)]
+struct LanCars {
+    tables: Option<(Option<car_upgrades::Shop>, Option<car_ratings::Normalisers>)>,
+    rated: HashMap<Vec<u8>, Option<(Option<u8>, lan_screens::CarLook)>>,
+}
+
+impl LanCars {
+    /// The car a text describes; none for a model the game has not.
+    fn car(
+        &mut self,
+        text: &[u8],
+        globalb: &[u8],
+        strings: &language::Strings,
+    ) -> Option<lan_bridge::RoomCar> {
+        if !self.rated.contains_key(text) {
+            // A room's few cars; another console's texts never pile up.
+            if self.rated.len() >= 32 {
+                self.rated.clear();
+            }
+            let rated = self.rate(text, globalb);
+            self.rated.insert(text.to_vec(), rated);
+        }
+        let (class, look) = self.rated.get(text)?.clone()?;
+        Some(lan_bridge::RoomCar {
+            name: career_garage::car_name(strings, &look.model),
+            class,
+            look,
+        })
+    }
+
+    fn rate(&mut self, text: &[u8], globalb: &[u8]) -> Option<(Option<u8>, lan_screens::CarLook)> {
+        let car = lan_bridge::save_of_text(&String::from_utf8_lossy(text))?;
+        car_suspension::car_index(globalb, &car.model)?;
+        let (shop, normalisers) = self.tables.get_or_insert_with(|| {
+            (
+                car_upgrades::Shop::parse(globalb),
+                car_ratings::Normalisers::parse(globalb),
+            )
+        });
+        let readouts = perf_readouts(
+            Some(globalb),
+            shop.as_ref(),
+            normalisers.as_ref(),
+            &car.model,
+            perf_parts_of(shop.as_ref(), Some(&car)),
+            None,
+        );
+        let bars = readouts.as_ref().map_or([0.0; 3], |r| {
+            [r.acceleration as f32, r.top_speed as f32, r.handling as f32]
+        });
+        let look = lan_screens::CarLook {
+            model: car.model,
+            bars,
+        };
+        Some((readouts.map(|r| r.class), look))
+    }
 }
 
 /// The LAN session's clock, the caller's ms (`net_session`): one for the
@@ -10975,10 +12099,12 @@ fn lan_host_port() -> (u16, &'static str) {
             Some(port) => (port, FROM_FILE),
             None => (net_wire::SERVER_PORT, UNREADABLE),
         },
-        Err(_) => {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let _ = std::fs::write(LAN_FILE_PATH, net_session::LAN_FILE);
             (net_wire::SERVER_PORT, WRITTEN)
         }
+        // There and not read: the player's own file, left as it is.
+        Err(_) => (net_wire::SERVER_PORT, UNREADABLE),
     }
 }
 
@@ -11026,7 +12152,11 @@ fn lan_test_start(
     )
     .map_err(|e| format!("sockets: {e}"))?;
     let line = format!(
-        "{mode:?} at {} mask {} broadcast {} as \"{}\" build {:08X} content {:08X}",
+        "{} at {} mask {} broadcast {} as \"{}\" build {:08X} content {:08X}",
+        match mode {
+            net_test::Mode::Direct(to) => format!("Direct({})", net_node::logged(to)),
+            mode => format!("{mode:?}"),
+        },
         std::net::Ipv4Addr::from(inet.ip),
         std::net::Ipv4Addr::from(inet.netmask),
         std::net::Ipv4Addr::from(broadcast),
@@ -11145,7 +12275,7 @@ impl LanTestRow {
         match net_node::parse_address(&text) {
             Some(net_node::Typed::Address(to)) => {
                 self.target = Some(to);
-                lines.push(format!("address {to}"));
+                lines.push(format!("address {}", net_node::logged(to)));
             }
             Some(net_node::Typed::Name(host, port)) => {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -11169,13 +12299,14 @@ impl LanTestRow {
                 lines.push(match spawned {
                     Ok(_) => {
                         self.resolving = Some(rx);
-                        format!("looking up {text}")
+                        "looking up the name typed".to_string()
                     }
-                    Err(error) => format!("could not look up {text}: {error}"),
+                    Err(error) => format!("could not look up the name typed: {error}"),
                 });
             }
             None => lines.push(format!(
-                "not an address: \"{text}\" (a.b.c.d or a.b.c.d:port)"
+                "not an address: {} (a.b.c.d or a.b.c.d:port)",
+                net_node::logged_typed(&text)
             )),
         }
         self.shown = lines.last().cloned().unwrap_or_default();
@@ -11191,7 +12322,7 @@ impl LanTestRow {
             match found {
                 Ok(to) => {
                     self.target = Some(to);
-                    lines.push(format!("found {to}"));
+                    lines.push(format!("found {}", net_node::logged(to)));
                 }
                 Err(error) => lines.push(format!("not found: {error}")),
             }
@@ -11412,6 +12543,18 @@ impl CameraMode {
             Self::Motion => None,
         }
     }
+
+    /// The car's own view of a POV.
+    fn of_pov(pov: u16) -> Option<Self> {
+        match pov {
+            car_camera::BUMPER => Some(Self::Bumper),
+            car_camera::HOOD => Some(Self::Hood),
+            car_camera::CLOSE => Some(Self::Close),
+            car_camera::FAR => Some(Self::Far),
+            car_camera::SUPER_FAR => Some(Self::SuperFar),
+            _ => None,
+        }
+    }
 }
 
 /// How quickly a look round a chase view comes back once the stick is let
@@ -11551,6 +12694,10 @@ struct GpuTexture {
     /// A road uploaded with its reflectivity in its alpha (item 57): it
     /// draws with blending off, as the skin does, whatever its pass.
     reflective: bool,
+    /// Its pack's blend byte is 1, 3 or 4 (`world_semantics::
+    /// draws_translucent`): the cutout pass blends it untested and writes no
+    /// depth.
+    translucent: bool,
     /// Its storage in the textures' heap (item 8), offset and bytes, given
     /// back when it drops.
     heap_range: Option<(usize, usize)>,
@@ -12042,18 +13189,21 @@ fn import_pc_profile(
     // Its Career Difficulty (`0x83AC30`, the profile's own) onto the card's
     // option, which the port keeps for every profile (ours).
     {
-        let mut settings = pause_menu::Settings::new();
-        let mut bindings = pad_bindings::Bindings::default();
-        if let Ok(text) = fs::read_to_string(settings_store::SETTINGS_PATH) {
-            let saved = settings_store::parse(&text);
-            settings_store::apply(&saved, &mut settings);
-            bindings = saved.bindings;
+        let path = std::path::Path::new(settings_store::SETTINGS_PATH);
+        match save_file::read_for_change(path) {
+            Ok(text) => {
+                let mut settings = pause_menu::Settings::new();
+                let mut bindings = pad_bindings::Bindings::default();
+                if let Some(text) = text {
+                    let saved = settings_store::parse(&text);
+                    settings_store::apply(&saved, &mut settings);
+                    bindings = saved.bindings;
+                }
+                settings.set(pause_menu::Key::CareerDifficulty, profile.difficulty as f32);
+                let _ = save_file::write(path, settings_store::write(&settings, &bindings));
+            }
+            Err(error) => runlog.event("settings", &format!("nothing written: {error}")),
         }
-        settings.set(pause_menu::Key::CareerDifficulty, profile.difficulty as f32);
-        let _ = save_file::write(
-            settings_store::SETTINGS_PATH,
-            settings_store::write(&settings, &bindings),
-        );
         career_field::set_difficulty(profile.difficulty as usize);
     }
     runlog.event(
@@ -12149,19 +13299,13 @@ fn save_profile(
             hold_profile_name(Some(name.to_string()));
             carry_my_cars_to(cars, Some(name));
             // The career carried unsaved (`career_carry`): the unnamed one's
-            // follows it into the profile it is adopted by; a new career
-            // drops it, as loading a profile replaces the one held, and
-            // an unsaved new career's files with it.
+            // follows it into the profile it is adopted by
+            // (`profiles::Store::adopt`); a new career drops it, as loading
+            // a profile replaces the one held, and an unsaved new career's
+            // files with it.
             if fresh {
                 store.drop_new_career();
-            }
-            if let Some(mut carry) = read_career_carry() {
-                if fresh {
-                    let _ = fs::remove_file(career_carry_path());
-                } else if carry.of(&career_before) {
-                    carry.path = savegame::career_path();
-                    let _ = save_file::write(career_carry_path(), carry.format());
-                }
+                let _ = fs::remove_file(career_carry_path());
             }
             runlog.event(
                 "profile",
@@ -12279,6 +13423,8 @@ fn new_career_to_profile(runlog: &mut vita_runlog::RunLogger) -> Result<bool, St
         return Ok(false);
     }
     let name = profile_name().ok_or("a new career carried with no name held")?;
+    // Its records move with it: not under their own write.
+    settle_race_records(runlog, true);
     let store = profiles::Store::new(savegame::SAVE_DIR);
     let before = outrun_career_key(true);
     adopt_new_career(&name, &store)?;
@@ -12297,8 +13443,7 @@ fn new_career_to_profile(runlog: &mut vita_runlog::RunLogger) -> Result<bool, St
 struct ResidentRecord {
     record: usize,
     name: String,
-    physics: Option<Arc<Vec<PhysicsTri>>>,
-    names: Option<Arc<CollisionSourceNames>>,
+    physics: Option<Arc<record_residency::RecordPhysics>>,
     original_collision_triangles: usize,
     visual: Option<RecordVisual>,
     added_at: Instant,
@@ -12316,9 +13461,9 @@ struct ResidentRecord {
 
 impl ResidentRecord {
     fn physics_bytes(&self) -> usize {
-        self.physics
-            .as_ref()
-            .map_or(0, |physics| physics.len() * mem::size_of::<PhysicsTri>())
+        self.physics.as_ref().map_or(0, |physics| {
+            physics.triangles.len() * mem::size_of::<PhysicsTri>()
+        })
     }
 
     fn gpu_bytes(&self) -> usize {
@@ -12432,14 +13577,6 @@ struct VisualUpload {
 
 enum RecordJob {
     Load(record_residency::LoadRequest),
-    /// The buffer to bring up to date, and what to bring it up to. The buffer
-    /// travels with the job because the merge is incremental: it diffs the
-    /// world it is given against the parts asked for, so a stale buffer costs
-    /// more work and never a wrong answer.
-    Merge(
-        Box<record_residency::MergedPhysics>,
-        Vec<record_residency::PhysicsPart>,
-    ),
     /// World setup run again within the run (`0x5F8490`): the tags the
     /// loads that follow keep (`race_barriers::RaceBarriers::sections_changed`).
     Barriers(race_barriers::On),
@@ -12450,14 +13587,6 @@ enum RecordResult {
     Loaded(
         Result<record_residency::LoadedRecord, String>,
         record_residency::LoadRequest,
-    ),
-    /// A failed merge hands its world back, emptied, so the next one builds
-    /// inside the same block instead of asking the heap for a new one.
-    Merged(
-        Result<
-            Box<record_residency::MergedPhysics>,
-            (Box<record_residency::MergedPhysics>, String),
-        >,
     ),
 }
 
@@ -12529,6 +13658,20 @@ const HELD_CAP_BYTES: usize = 12 * 1024 * 1024;
 const LOAD_RETRY_SECONDS: f32 = 2.0;
 /// After an allocation failure, once the main thread has made room.
 const ALLOCATION_RETRY_SECONDS: f32 = 0.3;
+
+/// When a load that failed now counts as having failed, for the retry
+/// [`LOAD_RETRY_SECONDS`] after it, or [`ALLOCATION_RETRY_SECONDS`] where
+/// the heap refused it.
+fn load_retry_since(allocation: bool) -> Instant {
+    let now = Instant::now();
+    if !allocation {
+        return now;
+    }
+    now.checked_sub(Duration::from_secs_f32(
+        LOAD_RETRY_SECONDS - ALLOCATION_RETRY_SECONDS,
+    ))
+    .unwrap_or(now)
+}
 /// A frame whose stream slice took longer than this logs where it went.
 const FRAME_SPIKE_MS: f32 = 20.0;
 /// How often the free-memory query runs, in frames.
@@ -12565,6 +13708,9 @@ fn vita_free_memory() -> Option<(usize, usize, usize)> {
 /// The game files first opened since the last call (`file_census`), on
 /// `files` lines of 16 paths each, with the run's count so far.
 fn log_file_census(runlog: &mut vita_runlog::RunLogger) {
+    if let Some(line) = file_census::take_unread() {
+        runlog.event("files_unread", &line);
+    }
     let (new, seen) = file_census::take();
     if new.is_empty() {
         return;
@@ -12617,23 +13763,26 @@ extern "C" {
 }
 
 /// The Rust heap as newlib sees it. `user_kib` is the system's free memory
-/// outside the heap's fixed 208 MiB block (192 until 2026-10-31) and says
+/// outside the heap's fixed 240 MiB block (`vita_texture_bridge.c`) and says
 /// nothing about the heap itself, which is where run 0039's merges failed.
 /// `arena_kib` is how far
 /// into that block the heap has grown, `used_kib` and `free_kib` what is
 /// allocated and free inside it, `free_chunks` how many pieces the free part
 /// is in, and `top_kib` the free end that can still grow. A failure with
 /// `free_kib` large and `free_chunks` many is fragmentation; one with the
-/// arena at the block's size and little free is exhaustion.
+/// arena at the block's size and little free is exhaustion. `largest_kib` is
+/// the largest block it would give now, its last room apart: run 0449 had
+/// 35 MiB free and not 1 MiB in one piece.
 fn heap_summary() -> String {
     let info = unsafe { mallinfo() };
     format!(
-        "heap arena_kib={} used_kib={} free_kib={} free_chunks={} top_kib={}",
+        "heap arena_kib={} used_kib={} free_kib={} free_chunks={} top_kib={} largest_kib={}",
         info.arena / 1024,
         info.uordblks / 1024,
         info.fordblks / 1024,
         info.ordblks,
         info.keepcost / 1024,
+        unsafe { nfsu2_heap_largest() } / 1024,
     )
 }
 
@@ -12659,14 +13808,12 @@ struct SafeRespawn {
 }
 
 /// Whether the car can be put into `record` now: its physics loaded **and**
-/// merged into the world the contact code reads.
+/// in the world the contact code reads.
 ///
-/// Every placement used to test only the first. A record whose physics had
-/// just arrived but whose merge was still on the worker put the car over
-/// ground that was not in the world yet, and it fell for as long as the merge
-/// took. Loaded-but-evicted is the other half: still in the world, about to
-/// leave it with the next merge. Both queue now, and the queued path already
-/// waits for a merge that holds the record.
+/// Every placement used to test only the first. A record that has just
+/// arrived is not in the world before the next `MergedPhysics::update`, and
+/// one evicted is still in it until then; a car put over either would fall.
+/// Both queue, and the queued path waits for the world that holds the record.
 fn physics_ready(
     physics: &record_residency::MergedPhysics,
     records: &[ResidentRecord],
@@ -12772,6 +13919,25 @@ extern "C" {
     fn nfsu2_bloom_five_ready() -> i32;
     fn nfsu2_bloom_five_active() -> i32;
     fn nfsu2_bloom_run(params: *const f32) -> i32;
+    /// The light trails (item 215, `light_trails`): their programs made
+    /// once the row is on; the coronas' codes into the frame's alpha, the
+    /// coronas staged for the target; and the target's scene alone, without
+    /// Over Bright's chain.
+    fn nfsu2_trails_create(vertex: *const c_void, fragment: *const c_void) -> i32;
+    fn nfsu2_trails_ready() -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn nfsu2_trails_mask(
+        positions: *const [f32; 5],
+        lights: *const u32,
+        indices: *const u16,
+        quads: usize,
+        textures: *const *const c_void,
+        counts: *const u32,
+        scale: *const f32,
+        failed_call: *mut u32,
+    ) -> i32;
+    fn nfsu2_trails_run(params: *const f32) -> i32;
+    fn nfsu2_trails_drop();
     // The rearview mirror's target (`vita_mirror.c`, item 108).
     fn nfsu2_mirror_create() -> i32;
     fn nfsu2_mirror_begin() -> i32;
@@ -13109,6 +14275,19 @@ extern "C" {
     ) -> *mut c_void;
 
     fn nfsu2_place_current_thread(priority_delta: i32, cpu_mask: u32) -> i32;
+    fn nfsu2_current_thread() -> i32;
+    fn nfsu2_heap_lock_main();
+    /// The heap's last room (`vita_heap_lock.c`, item 193): kept as large as
+    /// the heap has it, the KiB held; a refused block out of it; how often it
+    /// was given up since the last call and the bytes it was for; the
+    /// largest block the heap has beside it.
+    fn nfsu2_heap_keep_room() -> i32;
+    fn nfsu2_heap_last_room(size: usize, align: usize) -> *mut c_void;
+    fn nfsu2_heap_room_given(bytes: *mut u32) -> u32;
+    fn nfsu2_heap_largest() -> u32;
+    fn nfsu2_heap_lock_helper(k: i32);
+    fn nfsu2_await_helpers(waiting: i32);
+    fn nfsu2_take_heap_waits(out: *mut u32);
     fn nfsu2_main_stack(asked: *mut u32) -> i32;
     fn nfsu2_current_thread_placement(priority: *mut i32, cpu_mask: *mut i32);
     fn nfsu2_set_parameter_buffer_size(bytes: u32);
@@ -13190,6 +14369,12 @@ extern "C" {
     fn nfsu2_set_pool_add(enable: i32);
     /// The horizon's depth back to the far plane (item 90).
     fn nfsu2_reset_depth(failed_call: *mut u32) -> i32;
+    /// The city's glow in the sky (item 215, `horizon_fog`).
+    fn nfsu2_draw_horizon_fog(
+        vertices: *const horizon_fog::Vertex,
+        count: usize,
+        failed_call: *mut u32,
+    ) -> i32;
 
     /// Whether the textured draws blend SRCALPHA/ONE, while the program
     /// exists.
@@ -13201,6 +14386,9 @@ extern "C" {
     /// SRCALPHA/ONE, 0 vita2d's own.
     fn nfsu2_create_fe_programs() -> i32;
     fn nfsu2_set_fe_blend(mode: i32);
+    /// Whether blend 8 has its program: a texture's alpha in place of the
+    /// target's, the rearview mirror's shape (item 108).
+    fn nfsu2_fe_shape_ready() -> i32;
 
     /// The lean draw path (item 62): the setting, and the stretch of the
     /// frame it may act in, which holds nothing but the bridge's own draws.
@@ -13379,6 +14567,7 @@ fn upload_world_texture(
         height: texture.height as u32,
         alpha: car_materials::TextureAlpha::Whole,
         reflective: preserve_alpha && texture.reflective(),
+        translucent: world_semantics::draws_translucent(texture.hash, texture.blend),
         heap_range: None,
     };
     // A road's palette carries its reflectivity when its alpha is kept.
@@ -13715,46 +14904,166 @@ fn log_texture_pipeline_entries(
     }
 }
 
-fn texture_pipeline_hud(gpu_textures: &[Rc<GpuTexture>]) -> (String, bool) {
-    let p8 = gpu_textures
-        .iter()
-        .filter(|texture| !texture.p8_ptr.is_null())
-        .count();
-    let ubc = gpu_textures
-        .iter()
-        .filter(|texture| !texture.ubc_ptr.is_null())
-        .count();
-    let failed = gpu_textures
-        .iter()
-        .filter(|texture| texture.ubc_attempted && texture.ubc_ptr.is_null())
-        .count();
+/// Status lines' account of the loaded textures. Only for a frame that shows
+/// it: it reads every texture of every loaded record (item 62).
+fn texture_pipeline_hud<'a>(textures: impl Iterator<Item = &'a GpuTexture>) -> (String, bool) {
+    let (mut all, mut p8, mut ubc, mut failed) = (0, 0, 0, 0);
+    let mut p8_missing = false;
+    for texture in textures {
+        all += 1;
+        p8 += usize::from(!texture.p8_ptr.is_null());
+        ubc += usize::from(!texture.ubc_ptr.is_null());
+        failed += usize::from(texture.ubc_attempted && texture.ubc_ptr.is_null());
+        p8_missing |= texture.p8_attempted && texture.p8_ptr.is_null();
+    }
     (
-        format!("P8 {} UBC {}/{} F{}", p8, ubc, gpu_textures.len(), failed),
-        failed == 0
-            && gpu_textures
-                .iter()
-                .all(|texture| !texture.p8_attempted || !texture.p8_ptr.is_null()),
+        format!("P8 {p8} UBC {ubc}/{all} F{failed}"),
+        failed == 0 && !p8_missing,
     )
 }
 
+/// The region and the player's car this start loads, once each is chosen,
+/// for the files [`fatal`] looks for.
+static START_REGION: std::sync::OnceLock<&'static track_region::Region> =
+    std::sync::OnceLock::new();
+static START_CAR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The game's files a start stands on (`start_fault`): its region's and its
+/// car's first, then the packs every start reads and the other regions', so
+/// that a copy with holes is named whole.
+fn start_needs() -> Vec<start_fault::Need> {
+    let need = |path: String, chunks: bool| start_fault::Need {
+        path,
+        instead: None,
+        chunks,
+    };
+    // A region's stream, or what the cook keeps of it, all the setup copies.
+    let stream = |region: &track_region::Region, chunks: bool| start_fault::Need {
+        path: region.stream.to_string(),
+        instead: Some(format!(
+            "{}/{}",
+            record_cook::COOKED_RECORD_DIRECTORY,
+            vita_stream::excerpt_name(region.stream)
+        )),
+        chunks,
+    };
+    let loaded = START_REGION
+        .get()
+        .copied()
+        .unwrap_or(&track_region::BAYVIEW);
+    let mut needs = vec![need(loaded.bundle.to_string(), true), stream(loaded, true)];
+    if let Some(car) = START_CAR.get() {
+        needs.push(need(car_file(car, "GEOMETRY.BIN"), true));
+        needs.push(need(car_file(car, "TEXTURES.BIN"), true));
+    }
+    for name in ["GLOBALB.BUN", "GLOBALA.BUN"] {
+        needs.push(need(format!("{GAME_ROOT}/GLOBAL/{name}"), true));
+    }
+    needs.push(need(format!("{GAME_ROOT}/FRONTEND/FrontB.lzc"), false));
+    needs.push(need(
+        format!("{GAME_ROOT}/{}/TrackPosMarkersAll.bin", loaded.routes),
+        false,
+    ));
+    for region in track_region::HELD {
+        if region.name != loaded.name {
+            needs.push(need(region.bundle.to_string(), true));
+            needs.push(stream(region, false));
+        }
+    }
+    needs
+}
+
+/// A start that cannot go on: the reason in the log, then a page that says
+/// which of the game's files are missing or cut short and what to do
+/// (`start_fault`), until the player closes the game. In the loading
+/// screen's font, the system's own; before the GPU's start, or without that
+/// font, in the debug screen's, which is part of the program.
 fn fatal(message: &str) -> ! {
-    // The log first: once the GPU owns the display the debug screen below
-    // may never show (runs 0241 and 0242 stood on the loading screen).
+    // The log first, whatever the screen comes to (runs 0241 and 0242 stood
+    // on the loading screen).
     vita_runlog::last_resort("fatal", message);
-    // The loading screen's dots stopped, so the screen shows the start has.
+    // The loading screen's dots stopped: one thread draws at a time.
     stop_painter();
+    let report = start_fault::look(GAME_ROOT, "ux0:ux0/data/nfsu2", &start_needs());
+    vita_runlog::last_resort("fatal_files", &report.line());
+    let page = start_fault::page(
+        env!("NFSU2_APP_NAME"),
+        GAME_ROOT,
+        if cfg!(feature = "public") {
+            concat!(env!("NFSU2_DATA_ROOT"), "/log.csv")
+        } else {
+            concat!(env!("NFSU2_DATA_ROOT"), "'s newest runlog")
+        },
+        &report,
+        message,
+    );
+    let font = LOADING_FONT.load(Ordering::Relaxed);
+    if !font.is_null() {
+        wait_gpu();
+        OVERLAY_HELD.store(false, Ordering::Relaxed);
+        // Drawn again each second, so that nothing queued before it, nor a
+        // sleep, leaves another picture up.
+        loop {
+            draw_fault_page(font, &page);
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
     let mut screen = debug::screen::DebugScreen::new();
-
-    writeln!(screen, concat!(env!("NFSU2_APP_CAPS"), " - ERROR")).ok();
-
-    writeln!(screen, "=================").ok();
-
-    writeln!(screen).ok();
-
-    writeln!(screen, "{}", message).ok();
-
+    let fits = |line: &str| line.chars().count() <= 110;
+    for line in &page {
+        for row in start_fault::wrap(&line.text, &fits) {
+            let indent = if line.kind == start_fault::Kind::File {
+                "    "
+            } else {
+                "  "
+            };
+            writeln!(screen, "{indent}{row}").ok();
+        }
+        writeln!(screen).ok();
+    }
     loop {
         thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// [`fatal`]'s page in `font`, one frame.
+fn draw_fault_page(font: *mut c_void, page: &[start_fault::Line]) {
+    const LEFT: i32 = 60;
+    let width = |line: &str, scale: f32| {
+        CString::new(line).map_or(0, |line| unsafe {
+            vita2d_pgf_text_width(font, scale, line.as_ptr())
+        })
+    };
+    unsafe {
+        vita2d_start_drawing();
+        vita2d_clear_screen();
+    }
+    let mut y = 50;
+    for line in page {
+        let (scale, indent, colour) = match line.kind {
+            start_fault::Kind::Title => (1.5, 0, rgba8(240, 200, 60, 255)),
+            start_fault::Kind::Text => (1.0, 0, rgba8(220, 225, 235, 255)),
+            start_fault::Kind::File => (1.0, 30, rgba8(255, 170, 90, 255)),
+            start_fault::Kind::Detail => (0.8, 0, rgba8(150, 155, 165, 255)),
+        };
+        let room = SCREEN_W as i32 - 2 * LEFT - indent;
+        for row in start_fault::wrap(&line.text, &|text| width(text, scale) <= room) {
+            if let Ok(row) = CString::new(row) {
+                unsafe {
+                    vita2d_pgf_draw_text(font, LEFT + indent, y, colour, scale, row.as_ptr());
+                }
+            }
+            y += (24.0 * scale) as i32;
+        }
+        y += if line.kind == start_fault::Kind::File {
+            2
+        } else {
+            10
+        };
+    }
+    unsafe {
+        vita2d_end_drawing();
+        vita2d_swap_buffers();
     }
 }
 
@@ -13823,15 +15132,15 @@ impl TranslucentFog {
     }
 }
 
-thread_local! {
-    static TRANSLUCENT_FOG: std::cell::Cell<Option<TranslucentFog>> =
-        const { std::cell::Cell::new(None) };
-    /// While an added pass draws (the main view's, the far rows' and a
-    /// shop set's): the Emissive glow level its glows take per vertex, and
-    /// whether the garage beam is told apart (`world_lit::AddedDraw`).
-    static ADDED_DRAW: std::cell::Cell<Option<world_lit::AddedDraw>> =
-        const { std::cell::Cell::new(None) };
-}
+// Safety, for each of these: only what draws or sets a draw up uses them,
+// all of it on the render thread, which owns GXM's context.
+static TRANSLUCENT_FOG: RenderCell<std::cell::Cell<Option<TranslucentFog>>> =
+    unsafe { RenderCell::new(std::cell::Cell::new(None)) };
+/// While an added pass draws (the main view's, the far rows' and a
+/// shop set's): the Emissive glow level its glows take per vertex, and
+/// whether the garage beam is told apart (`world_lit::AddedDraw`).
+static ADDED_DRAW: RenderCell<std::cell::Cell<Option<world_lit::AddedDraw>>> =
+    unsafe { RenderCell::new(std::cell::Cell::new(None)) };
 /// Whether the car's one-pass program was made (item 62, A6,
 /// `shaders/car_lit_*.cg`): a car part's lit batches draw through it while
 /// `CAR_DRAW` is set; without it, the passes over each other.
@@ -13853,9 +15162,8 @@ struct CarDraw {
     scale: f32,
 }
 
-thread_local! {
-    static CAR_DRAW: std::cell::Cell<Option<CarDraw>> = const { std::cell::Cell::new(None) };
-}
+static CAR_DRAW: RenderCell<std::cell::Cell<Option<CarDraw>>> =
+    unsafe { RenderCell::new(std::cell::Cell::new(None)) };
 
 /// The player's damaged windows as the blend pass draws them (item 192,
 /// `car_damage`): each window's tier's texture, null where it shows
@@ -13866,9 +15174,8 @@ struct GlassDraw {
     textures: [*const c_void; car_damage::WINDOWS],
 }
 
-thread_local! {
-    static GLASS_DRAW: std::cell::Cell<Option<GlassDraw>> = const { std::cell::Cell::new(None) };
-}
+static GLASS_DRAW: RenderCell<std::cell::Cell<Option<GlassDraw>>> =
+    unsafe { RenderCell::new(std::cell::Cell::new(None)) };
 
 /// One opaque or cut-out draw of the display's scene, kept for Depth of
 /// Field's depth pass (N86): its matrix, its buffer's first vertex, which
@@ -13882,12 +15189,10 @@ struct DepthDraw {
     cutout: bool,
 }
 
-thread_local! {
-    /// While a Depth of Field frame's world is drawn: every opaque and
-    /// cut-out batch drawn, for the depth pass before the break.
-    static DEPTH_DRAWS: std::cell::RefCell<Option<Vec<DepthDraw>>> =
-        const { std::cell::RefCell::new(None) };
-}
+/// While a Depth of Field frame's world is drawn: every opaque and
+/// cut-out batch drawn, for the depth pass before the break.
+static DEPTH_DRAWS: RenderCell<std::cell::RefCell<Option<Vec<DepthDraw>>>> =
+    unsafe { RenderCell::new(std::cell::RefCell::new(None)) };
 
 /// Keeps a batch's draw for the depth pass when one is being gathered.
 fn keep_depth_draw(vertices: *const c_void, colored: bool, count: usize, cutout: bool) {
@@ -13935,24 +15240,23 @@ struct BeamDraw {
     colour: [f32; 4],
 }
 
-thread_local! {
-    static BEAM_DRAW: std::cell::Cell<Option<BeamDraw>> = const { std::cell::Cell::new(None) };
-}
+static BEAM_DRAW: RenderCell<std::cell::Cell<Option<BeamDraw>>> =
+    unsafe { RenderCell::new(std::cell::Cell::new(None)) };
 
-thread_local! {
-    /// This frame's texture for each animated base texture (`texture_anim`):
-    /// its hash, and the frame uploaded opaque and with its alpha kept. The
-    /// render thread's own, set once a frame and read by every batch drawn.
-    static ANIMATED_TEXTURES: std::cell::RefCell<Vec<(u32, [*mut c_void; 2])>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
+/// This frame's texture for each animated base texture (`texture_anim`):
+/// its hash, and the frame uploaded opaque and with its alpha kept. The
+/// render thread's own, set once a frame and read by every batch drawn.
+static ANIMATED_TEXTURES: RenderCell<std::cell::RefCell<Vec<(u32, [*mut c_void; 2])>>> =
+    unsafe { RenderCell::new(std::cell::RefCell::new(Vec::new())) };
 
-thread_local! {
-    /// This frame's offset for each scrolling texture (`texture_scroll`, item
-    /// 59), by hash; the render thread's own, set once a frame.
-    static SCROLLED_TEXTURES: std::cell::RefCell<Vec<(u32, [f32; 2])>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
+/// This frame's offset for each scrolling texture (`texture_scroll`, item
+/// 59), by hash; the render thread's own, set once a frame.
+static SCROLLED_TEXTURES: RenderCell<std::cell::RefCell<Vec<(u32, [f32; 2])>>> =
+    unsafe { RenderCell::new(std::cell::RefCell::new(Vec::new())) };
+
+/// Both lists' hashes, asked before either is searched.
+static MOVING_TEXTURES: RenderCell<render_cell::HashSieve> =
+    unsafe { RenderCell::new(render_cell::HashSieve::new()) };
 
 /// Where this frame's pool slice ends, for the draws that copy vertices into
 /// it mid-pass (the scrolled batches).
@@ -13967,6 +15271,9 @@ unsafe fn scrolled_vertices(
     vertices: *const region_cook::TextureVertex,
     count: usize,
 ) -> Option<*const region_cook::TextureVertex> {
+    if !MOVING_TEXTURES.may_hold(hash) {
+        return None;
+    }
     let offset = SCROLLED_TEXTURES.with(|scrolls| {
         scrolls
             .borrow()
@@ -14005,6 +15312,9 @@ unsafe fn scrolled_vertices(
 /// The frame to draw in place of `hash`, when it is an animated texture:
 /// the variant with its alpha kept for a pass that blends or cuts out.
 fn animated_texture(hash: u32, keep_alpha: bool) -> Option<*mut c_void> {
+    if !MOVING_TEXTURES.may_hold(hash) {
+        return None;
+    }
     ANIMATED_TEXTURES.with(|frames| {
         frames
             .borrow()
@@ -14164,173 +15474,106 @@ unsafe fn draw_line(x0: f32, y0: f32, x1: f32, y1: f32, color: u32) {
     }
 }
 
-/// The dyno's chart (`0x53D0A0`, item 80) under the Results rows: 0 to
-/// 10,000 rpm across, the torque and the power up to the screen's tops, in
-/// the original's colours (`0xFFAA8000`, `0xFF1A95AF`), the first run's
-/// pair dimmed behind (alpha `0x82`); each line drawn out to the run's
-/// progress with the yellow cursor there. The Previous and First Run
-/// columns under it. The placement is ours: the original's Chart is a
-/// screen of its own.
+/// The dyno's Chart (item 80, `dyno_screens`): the original's package, then
+/// the curves and the cursor over it at the run's progress (`0x5378C0`),
+/// lines of one pixel. The runs of the draw and those skipped; none without
+/// the package.
 unsafe fn draw_dyno_chart(
-    font: *mut c_void,
+    refusals: &mut draw_refusals::DrawRefusals,
+    front_end: &FrontEnd,
+    help: &std::cell::Cell<u32>,
     session: &TuningSession,
     metric: bool,
     strings: &language::Strings,
-    [left, bottom, width, height]: [f32; 4],
-    chart: bool,
-) {
-    let white = rgba8(255, 255, 255, 255);
-    if chart {
-        // The Chart's box, `UI_PerformanceDyno_Chart`'s 564 by 422 at the
-        // canvas's centre, behind its chart.
-        let screen = [SCREEN_W, SCREEN_H];
-        let at = feng::canvas::to_screen([38.0, 29.0], screen, feng::canvas::Anchor::Centre);
-        let scale = feng::canvas::scale(screen);
-        draw_rectangle(
-            at[0],
-            at[1],
-            564.0 * scale,
-            422.0 * scale,
-            rgba8(10, 12, 16, 200),
-        );
-    }
-    draw_rectangle(left, bottom - height, width, height, rgba8(20, 24, 30, 220));
-    let (top_torque, top_power) = car_dyno::chart_top(metric);
+    pool_slice_end: u32,
+) -> Option<(usize, usize)> {
+    let package = front_end
+        .shop
+        .get(&dyno_screens::CHART.to_ascii_lowercase())?;
     let progress = session.progress();
-    let x_of = |rpm: f64| left + width * (rpm / 10_000.0).clamp(0.0, 1.0) as f32;
-    let y_of = |value: f64, top: f64| bottom - height * (value / top).clamp(0.0, 1.0) as f32;
-    let series = |samples: &[car_dyno::Sample], alpha: u8, reveal: f32| {
-        let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
-            return None;
-        };
-        let end = first.rpm + (last.rpm - first.rpm) * f64::from(reveal);
-        let torque = rgba8(0xAA, 0x80, 0x00, alpha);
-        let power = rgba8(0x1A, 0x95, 0xAF, alpha);
-        for pair in samples.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if a.rpm > end {
-                break;
-            }
-            let t = if b.rpm > end {
-                ((end - a.rpm) / (b.rpm - a.rpm)).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let rpm = a.rpm + (b.rpm - a.rpm) * t;
-            let at = |from: f64, to: f64| from + (to - from) * t;
-            draw_line(
-                x_of(a.rpm),
-                y_of(a.torque, top_torque),
-                x_of(rpm),
-                y_of(at(a.torque, b.torque), top_torque),
-                torque,
-            );
-            draw_line(
-                x_of(a.rpm),
-                y_of(a.power, top_power),
-                x_of(rpm),
-                y_of(at(a.power, b.power), top_power),
-                power,
-            );
-        }
-        Some(end)
-    };
-    // The first run's curves dim behind any later run's (`0x50DE90`).
-    if session.board.previous.is_some()
-        || (session.pending.is_some() && session.board.first.is_some())
-    {
-        series(&session.first_chart, 0x82, 1.0);
-    }
-    if let Some(end) = series(&session.chart, 0xFF, progress) {
-        if progress < 1.0 {
-            draw_rectangle(
-                x_of(end) - 1.0,
-                bottom - height,
-                2.0,
-                height,
-                rgba8(255, 255, 0, 255),
-            );
-        }
-    }
-    // The chart's captions (`0x53D0A0`, `car_dyno::caption_units`): each
-    // format and unit fetched with the default string where a file lacks
-    // it (`0x53D163`, `0x53D18A`, `0x53D1D5`, `0x53D1FC`).
-    let (torque_unit, power_unit) = car_dyno::caption_units(metric);
-    let (torque_unit, power_unit) = (strings.resolve(torque_unit), strings.resolve(power_unit));
-    draw_text(
-        font,
-        left as i32,
-        (bottom + 18.0) as i32,
-        rgba8(0xAA, 0x80, 0x00, 255),
-        MENU_NOTE_SCALE,
-        &car_dyno::caption(strings.resolve(car_dyno::TORQUE_CAPTION), torque_unit),
+    let changes = dyno_screens::chart(metric, progress, session.board.current.as_ref(), strings);
+    let quads = screen_quads(help, package, &changes, &front_end.fonts, strings);
+    let drawn = draw_front_end(refusals, front_end, &quads, pool_slice_end);
+    // The first run's curves behind any later run's.
+    let first = (session.board.previous.is_some()
+        || (session.pending.is_some() && session.board.first.is_some()))
+    .then_some(session.first_chart.as_slice());
+    let screen = [SCREEN_W, SCREEN_H];
+    let place = |point| feng::canvas::to_screen(point, screen, feng::canvas::Anchor::Centre);
+    dyno_screens::curves(
+        &session.chart,
+        first,
+        metric,
+        progress,
+        |a, b, [red, green, blue, alpha]| {
+            let ([x0, y0], [x1, y1]) = (place(a), place(b));
+            unsafe { draw_line(x0, y0, x1, y1, rgba8(red, green, blue, alpha)) };
+        },
     );
-    draw_text(
-        font,
-        (left + width * 0.5) as i32,
-        (bottom + 18.0) as i32,
-        rgba8(0x1A, 0x95, 0xAF, 255),
-        MENU_NOTE_SCALE,
-        &car_dyno::caption(strings.resolve(car_dyno::POWER_CAPTION), power_unit),
+    Some(drawn)
+}
+
+/// A tuning category's page (item 80, `tuning_screens`), the original's
+/// package over the tuner's rows, and its targets for a finger.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_tuning_page(
+    refusals: &mut draw_refusals::DrawRefusals,
+    front_end: &FrontEnd,
+    help: &std::cell::Cell<u32>,
+    session: &TuningSession,
+    selected: usize,
+    strings: &language::Strings,
+    pool_slice_end: u32,
+) -> Option<(usize, usize)> {
+    let metric = session.tuner.as_ref()?.metric;
+    let category = session.category;
+    let package = front_end
+        .shop
+        .get(&tuning_screens::package(category).to_ascii_lowercase())?;
+    let rows = session.rows(strings);
+    let focus = session.focus(selected);
+    let changes = tuning_screens::changes(
+        package,
+        category,
+        &rows,
+        &focus,
+        metric,
+        &front_end.fonts,
+        strings,
     );
-    // The Chart whole: its peaks in its own window (`0x54A620`,
-    // `MAX_TORQUE_DATA` and `MAX_HP_DATA` under "Max Torque:" and "Max
-    // Power:"), the run's Results as kept at progress 1.
-    if chart {
-        if let Some(results) = session.board.current.filter(|_| progress >= 1.0) {
-            for (line, (key, row)) in [("DYNO_MAX_TORQUE", 3), ("DYNO_MAX_HP", 4)]
-                .into_iter()
-                .enumerate()
-            {
-                // The Chart's own caption, or the Results' row's name.
-                let (label, row_key) = DYNO_ROWS[row];
-                let caption = strings.label(key).map(str::to_string).unwrap_or_else(|| {
-                    format!(
-                        "{}:",
-                        row_key.and_then(|k| strings.label(k)).unwrap_or(label)
-                    )
-                });
-                draw_text(
-                    font,
-                    left as i32,
-                    (bottom + 40.0 + 20.0 * line as f32) as i32,
-                    white,
-                    MENU_NOTE_SCALE,
-                    &format!(
-                        "{caption} {}",
-                        dyno_value(&results, row, metric, strings).replace('^', " "),
-                    ),
-                );
-            }
-        }
-        return;
-    }
-    for (line, (label, key, results)) in [
-        ("Previous", "IG_PREV", session.board.previous),
-        ("First Run", "IG_FIRST_RUN", session.board.first),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let Some(results) = results else {
-            continue;
-        };
-        draw_text(
-            font,
-            left as i32,
-            (bottom + 38.0 + 18.0 * line as f32) as i32,
-            white,
-            MENU_NOTE_SCALE,
-            &format!(
-                "{}: {}  {}  {}",
-                strings.label(key).unwrap_or(label),
-                dyno_value(&results, 0, metric, strings),
-                dyno_value(&results, 2, metric, strings),
-                // One line here: the format's break a space.
-                dyno_value(&results, 4, metric, strings).replace('^', " "),
-            ),
-        );
-    }
+    let quads = screen_quads(help, package, &changes, &front_end.fonts, strings);
+    let tip = fe_touch::menu_bits(fe_touch::message::PAD_BUTTON4);
+    fe_touch::push_rows(tuning_screens::touch(
+        package, &quads, category, &rows, &focus, tip,
+    ));
+    Some(draw_front_end(refusals, front_end, &quads, pool_slice_end))
+}
+
+/// The dyno's Results (item 80, `dyno_screens`), the original's package:
+/// the Current, Previous and First Run columns over the car's three bars.
+unsafe fn draw_dyno_results(
+    refusals: &mut draw_refusals::DrawRefusals,
+    front_end: &FrontEnd,
+    help: &std::cell::Cell<u32>,
+    session: &TuningSession,
+    metric: bool,
+    strings: &language::Strings,
+    pool_slice_end: u32,
+) -> Option<(usize, usize)> {
+    let package = front_end
+        .shop
+        .get(&dyno_screens::RESULTS.to_ascii_lowercase())?;
+    let changes = dyno_screens::results(
+        package,
+        metric,
+        session.board.current.as_ref(),
+        session.board.previous.as_ref(),
+        session.board.first.as_ref(),
+        session.bars,
+        strings,
+    );
+    let quads = screen_quads(help, package, &changes, &front_end.fonts, strings);
+    Some(draw_front_end(refusals, front_end, &quads, pool_slice_end))
 }
 
 /// The stick's calibration from the Controls page (ours).
@@ -15154,6 +16397,7 @@ fn record_cull_of(world: &RetainedWorld) -> record_cull::RecordCull {
         center: batch.center,
         radius: batch.radius,
         backdrop: batch.backdrop,
+        alpha_mode: batch.alpha_mode,
         anim_part: batch.anim_part.is_some(),
         prop: batch.prop,
         section: batch.section,
@@ -15813,6 +17057,9 @@ struct PlayerCar {
     /// Its neon's colour, its render object's `+0x358`: none from its
     /// build until it is drawn with Car Shadow on (`car_neon::Written`).
     neon_written: car_neon::Written,
+    /// Its model as it is now, refused by the heap, for the main loop to
+    /// build again.
+    model_owed: owed::Owed,
 }
 
 /// `0x593BF0`'s point for a hit at `point` in the world (item 192): the
@@ -15965,14 +17212,18 @@ struct OpponentCar {
     record: Option<Vec<u8>>,
     /// A sphere round the body, for the view's cull.
     radius: f32,
+    /// The body's corners in its own frame, for the props it strikes.
+    bounds: ([f32; 3], [f32; 3]),
     /// Its hull and body for meeting the other cars (`car_contact`, N10 c):
     /// the player car's own contact world's.
     contact: Option<(car_hull::BodyShape, car_hull::RigidBody)>,
-    /// Its paint's shader (`CARSKIN`), for its one colour of light
-    /// (`car_light::car_tint`).
-    paint: car_materials::CarShader,
+    /// Where its colours are taken until its first pass, and the last taken
+    /// (`racer_colour`).
+    spots: racer_colour::Spots,
+    colours: std::cell::Cell<racer_colour::Held>,
     /// Its `<CAR>_SHADOWIG` texture's slot and the body's footprint, for
-    /// its shadow on the ground (N41: `0x622103`'s grid takes every car).
+    /// its damage and, padded, its shadow on the ground (N41: `0x622103`'s
+    /// grid takes every car).
     shadow_slot: Option<usize>,
     footprint: ([f32; 2], [f32; 2]),
     /// Its lamps' markers, for its coronas (N41, `0x615630`).
@@ -16002,12 +17253,8 @@ struct OpponentCar {
     /// ([`OpponentCar::drawn_level`]) and lit only once drawn.
     levels: [Option<RacerLevel>; 3],
     /// Which levels a pass has reached, a bit a level (A the lowest): until
-    /// then a level draws in the car's one colour.
+    /// one has, the car draws in one colour (`racer_colour`).
     lit: u8,
-    /// A step of the frame rate's bias holding the main view at its nearest
-    /// lit level until the level it wants is lit (ours,
-    /// `frame_hold::RacerDetail`).
-    bias_hold: car_light_job::BiasHold,
     /// The level the rearview mirror drew it at last frame, `None` where
     /// the mirror did not: its light job lights it beside the main view's
     /// (item 160), the mirror drawing after the jobs go.
@@ -16036,7 +17283,11 @@ impl OpponentCar {
     /// worker kept (lighting only what a racer draws, `load_player_car`'s
     /// `racer`) and the rest of what a `PlayerCar` holds let go (the heap
     /// it held comes back).
-    fn lean(car: PlayerCar, record: Option<Vec<u8>>) -> OpponentCar {
+    fn lean(
+        car: PlayerCar,
+        record: Option<Vec<u8>>,
+        spots: racer_colour::Spots,
+    ) -> (OpponentCar, RacerLeftovers) {
         let asset = &car.asset;
         // The body's half diagonal and how far its middle stands from the
         // origin the pose places it by.
@@ -16056,21 +17307,8 @@ impl OpponentCar {
             asset.wheel_source_radius,
             asset.wheel_lateral_stretch,
         );
-        // The paint's shader: the one most of the body's faces take
-        // (`CARSKIN` covers most of a car).
-        let paint = {
-            let mut counts = std::collections::HashMap::<u16, usize>::new();
-            for triangle in &asset.body_model {
-                *counts.entry(triangle.shader).or_default() += 1;
-            }
-            counts
-                .into_iter()
-                .max_by_key(|&(shader, count)| (count, std::cmp::Reverse(shader)))
-                .and_then(|(shader, _)| asset.shaders.get(usize::from(shader)).copied())
-                .unwrap_or(car_materials::MISSING_SHADER)
-        };
         let retained = car.retained;
-        OpponentCar {
+        let opponent = OpponentCar {
             index: car.index,
             name: car.name,
             handling,
@@ -16088,6 +17326,7 @@ impl OpponentCar {
             ground_offset: car.ground_offset,
             record,
             radius,
+            bounds: (low, high),
             shadow_slot: asset.shadow_slot,
             lamp_markers: asset.lamp_markers.clone(),
             neon_slot: asset.neon_slot,
@@ -16097,16 +17336,21 @@ impl OpponentCar {
             effect_seats: asset.effect_seats.clone(),
             footprint: ([low[0], low[1]], [high[0], high[1]]),
             contact: car.contact.map(|world| (world.shape, world.rigid)),
-            paint,
+            spots,
+            colours: Default::default(),
             light_worker: car.light_worker,
             light_size: car.light_size,
             levels: retained.levels,
             lit: 0,
-            bias_hold: car_light_job::BiasHold::default(),
             mirror_level: std::cell::Cell::new(None),
             look: String::new(),
             finish_laps: car.finish_laps,
-        }
+        };
+        let leftovers = RacerLeftovers {
+            _asset: car.asset,
+            _source: car.source,
+        };
+        (opponent, leftovers)
     }
 
     /// The level it is drawn at for R6's body level `level` (0 A to 3 D):
@@ -16153,12 +17397,11 @@ impl OpponentCar {
         self.lit & car_light_job::level_bit(level) != 0
     }
 
-    /// The level the rearview mirror draws it at for its own R6 level there
-    /// (`wanted`, [`OpponentCar::drawn_level`]'s): that level once a pass
-    /// has lit it; until then, the mirror having no one-colour draw of the
-    /// main view's, the nearest level a pass has lit, or `wanted` where none
+    /// The level a view draws it at for its own R6 level there (`wanted`,
+    /// [`OpponentCar::drawn_level`]'s): that level once a pass has lit it;
+    /// until then the nearest level a pass has lit, or `wanted` where none
     /// has (`car_light_job::nearest_lit`, ours).
-    fn mirror_draws(&self, wanted: usize) -> usize {
+    fn lit_level(&self, wanted: usize) -> usize {
         car_light_job::nearest_lit(self.lit, wanted)
     }
 
@@ -16188,15 +17431,24 @@ impl OpponentCar {
 /// it).
 /// The racers' drift totals by their order (item 180), 0 for one with no
 /// manager yet.
-fn racer_totals(drifts: &[Option<drift_score::Drift>], racers: usize) -> Vec<f64> {
-    (0..racers)
-        .map(|index| {
-            drifts
-                .get(index)
-                .and_then(Option::as_ref)
-                .map_or(0.0, |drift| f64::from(drift.total()))
-        })
+fn racer_totals(drifts: &[Option<drift_score::Drift>], opponents: &[RacingOpponent]) -> Vec<f64> {
+    opponents
+        .iter()
+        .enumerate()
+        .map(|(index, racer)| racer_total(drifts, index, racer))
         .collect()
+}
+
+/// One racer's drift total: its manager's, or a LAN racer's as its console
+/// sent it (SCORE, DRIVERFINISH; item 203).
+fn racer_total(drifts: &[Option<drift_score::Drift>], index: usize, racer: &RacingOpponent) -> f64 {
+    if let Some(lan) = racer.lan {
+        return lan.points;
+    }
+    drifts
+        .get(index)
+        .and_then(Option::as_ref)
+        .map_or(0.0, |drift| f64::from(drift.total()))
 }
 
 /// A racer's drift banked by its result (`race_stats::settle_racers`): its
@@ -16254,6 +17506,12 @@ fn reset_opponents(
 /// THE_PRESENT restores the rest).
 struct ReplayView {
     playback: replay::Playback,
+    /// The camera while the button's index is 0 (`replay_director`,
+    /// `replay_shots`), the game's clock its shots run on, seconds, and the
+    /// most a frame of it took, microseconds.
+    director: replay_shots::Stage,
+    clock: f64,
+    camera_us: u32,
     seek: replay_snapshots::Seek,
     back: ReplayBack,
     tallies: Vec<race_stats::Tally>,
@@ -16264,6 +17522,143 @@ struct ReplayView {
     /// The farthest the replay's car has strayed from the race's at the
     /// checks since the last seek, metres.
     worst: f32,
+}
+
+/// A replay's director as it opens, its draws seeded by the clock (ours).
+fn open_director(run_clock: Instant) -> replay_shots::Stage {
+    let elapsed = run_clock.elapsed();
+    replay_shots::Stage::new(elapsed.subsec_nanos() | 1, elapsed.as_secs_f64())
+}
+
+/// The world as the replay's cameras ask it, the camera's own buffers with
+/// it.
+struct ReplayWorld<'a> {
+    physics: &'a record_residency::MergedPhysics,
+    candidates: &'a mut Vec<usize>,
+    polygons: &'a mut Vec<chassis_contact::Polygon>,
+    /// The car's, for the ground ahead of it.
+    speed: f32,
+    velocity: [f32; 3],
+    support_origin: [f32; 3],
+    mass: f32,
+    records: &'a [ResidentRecord],
+    index: &'a vita_residency::VitaResidencyIndex,
+}
+
+impl replay_shots::World for ReplayWorld<'_> {
+    fn polygons(
+        &mut self,
+        centre: [f32; 3],
+        radius: f32,
+        out: &mut Vec<camera_constraint::CamPoly>,
+    ) {
+        self.candidates.clear();
+        // The original's polygons alone, as the chase camera's.
+        gather_contact_candidates(
+            self.physics,
+            false,
+            [centre[0] - radius, centre[1] - radius],
+            [centre[0] + radius, centre[1] + radius],
+            self.candidates,
+        );
+        self.polygons.clear();
+        chassis_contact::Polygon::collect(&self.physics.triangles, self.candidates, self.polygons);
+        out.extend(
+            self.polygons
+                .iter()
+                .filter(|polygon| polygon.original)
+                .map(camera_constraint::CamPoly::from_polygon),
+        );
+    }
+
+    fn jump(&mut self) -> (f32, f32) {
+        let ground = |x: f32, y: f32, near: f32| {
+            surface_height_any(
+                &self.physics.triangles,
+                &self.physics.drive_surface_grid,
+                [x, y],
+                near,
+            )
+        };
+        let ahead = jump_trigger::walk(
+            self.speed,
+            replay_shots::JUMP_HORIZON,
+            self.support_origin,
+            self.velocity,
+            // The rolling terms left out, as the Jump Camera's.
+            jump_trigger::Geometry {
+                rolling_a: 0.0,
+                rolling_b: 0.0,
+                mass: self.mass,
+            },
+            &jump_world::Ground { height: &ground },
+            true,
+            (0.0, 0.0),
+            &mut |_| (),
+        );
+        (ahead.maximum, ahead.airtime)
+    }
+
+    fn drawn(&mut self, at: [f32; 2]) -> bool {
+        self.index
+            .target_record_at_position(at)
+            .is_some_and(|record| {
+                self.records
+                    .iter()
+                    .any(|resident| resident.record == record && resident.visual.is_some())
+            })
+    }
+}
+
+/// The traffic as the cameras' lift reads it (`0x44AC10`).
+fn camera_traffic(live: &TrafficWorld, out: &mut Vec<camera_constraint::OtherCar>) {
+    for car in live.traffic.cars.iter().filter(|car| car.drawn()) {
+        let Some(model) = live
+            .traffic
+            .models
+            .get(car.model)
+            .filter(|model| model.half != [0.0; 3])
+        else {
+            continue;
+        };
+        let flat = car.velocity();
+        let rise = match car.state {
+            traffic::State::Struck { velocity, .. } => velocity[2],
+            _ => 0.0,
+        };
+        out.push(camera_constraint::OtherCar {
+            eligible: true,
+            class: camera_constraint::TRAFFIC_CLASS,
+            position: car.position,
+            velocity: [flat[0], flat[1], rise],
+            axes: car.axes,
+            low: std::array::from_fn(|k| model.centre[k] - model.half[k]),
+            high: std::array::from_fn(|k| model.centre[k] + model.half[k]),
+            centre: model.centre,
+        });
+    }
+}
+
+/// The racers likewise, their boxes their hulls' (class 1: not traffic).
+fn camera_racers(opponents: &[RacingOpponent], out: &mut Vec<camera_constraint::OtherCar>) {
+    for racer in opponents {
+        let (Some(drive), Some((shape, _))) = (racer.entrant.drive.as_ref(), &racer.car.contact)
+        else {
+            continue;
+        };
+        let pose = drive.pose();
+        let centre: [f32; 3] = std::array::from_fn(|k| shape.box_centre[k] + shape.cog[k]);
+        out.push(camera_constraint::OtherCar {
+            eligible: true,
+            class: 1,
+            position: pose.origin,
+            velocity: drive.velocity(),
+            axes: pose.axes,
+            low: std::array::from_fn(|k| centre[k] - shape.box_half[k]),
+            high: std::array::from_fn(|k| centre[k] + shape.box_half[k]),
+            centre,
+        });
+    }
 }
 
 /// The real seconds a replay's seek waits for its ground at the most (ours).
@@ -16303,6 +17698,8 @@ struct RacerSnapshot {
 struct RaceWorld {
     // The player's car.
     vehicle: vita_vehicle::VehicleState,
+    hydraulics: car_hydraulics::Controls,
+    hydraulic_lift: car_hydraulics::Lift,
     test_position: [f32; 2],
     physics_accumulator: f32,
     previous_grounded: bool,
@@ -16402,6 +17799,9 @@ struct RaceWorld {
     // neither changed (ours to keep them here).
     world_frame: u32,
     damage: car_damage::Damage,
+    // The rain's clock, by which it comes and goes over the road and so
+    // under the player's tyres (`rain::Rain::road_grip`).
+    rain_clock: f32,
 }
 
 /// What the replay's snapshots cost (ours, for the runlog): how many were
@@ -16495,9 +17895,9 @@ struct RacingOpponent {
     /// Its purge's lists and nozzles (`0x634800`, its own slot 162), none
     /// for a car with no purge part.
     purge: Option<RacerPurge>,
-    /// A LAN race's other player it is (item 203): the network slot whose
-    /// console drives it, its own controller not run.
-    lan_slot: Option<u8>,
+    /// A LAN race's other player it is (item 203): its console drives it,
+    /// its own controller not run.
+    lan: Option<lan_race::Racer>,
     /// Its damage object (`car+0x958`, `0x601110`), this frame's impacts,
     /// the frame's largest hit (a wall's speed into, a pair's closing speed
     /// and strength, as the player's) and the bursts waiting to be drawn.
@@ -16553,6 +17953,10 @@ struct OpponentCost {
     /// the controller's view, the world contact's start, the racer's own
     /// step, the contact's end, the lines, and the cars' contact.
     parts_us: [u64; 6],
+    /// Those steps, and what the spare cores' helpers did of them
+    /// ([`racers_advance`]).
+    steps: usize,
+    helped: fork_join::Tally,
 }
 
 /// The names of [`OpponentCost::parts_us`].
@@ -16569,13 +17973,36 @@ const RACER_PARTS: [&str; 6] = [
 /// 0239 put 100 to 240 ms frames in the racers' step, which the window's
 /// means hide): each part's milliseconds this frame, `before` the step's
 /// counters as it began.
-fn racer_parts_note(before: [u64; 6], after: [u64; 6]) -> String {
+/// The slowest racer of the frame is named with how long its own step took,
+/// where, and what it was doing: run 0434 had steps of 64 to 147 ms on the
+/// main thread, no wait for a helper or the heap in them, and nothing in the
+/// log said whose.
+fn racer_parts_note(
+    before: [u64; 6],
+    after: [u64; 6],
+    begun: &[Option<RacerBegun>],
+    opponents: &[RacingOpponent],
+) -> String {
     let mut note = String::from("racer_parts");
     for (k, name) in RACER_PARTS.iter().enumerate() {
         let us = after[k].saturating_sub(before[k]);
         if us >= 500 {
             note.push_str(&format!(" {name}={:.1}", us as f32 / 1000.0));
         }
+    }
+    let slowest = begun
+        .iter()
+        .zip(opponents)
+        .filter_map(|(begun, racer)| Some((begun.as_ref()?, racer)))
+        .max_by_key(|(begun, _)| begun.us);
+    if let Some((begun, racer)) = slowest {
+        note.push_str(&format!(
+            " slowest={:.1} on {} ({}{})",
+            begun.us as f32 / 1000.0,
+            if begun.helped { "a helper" } else { "main" },
+            racer.entrant.status(),
+            racer.entrant.plan_note()
+        ));
     }
     note
 }
@@ -16596,7 +18023,7 @@ impl OpponentCost {
         let frames = self.frames.max(1);
         let passes = self.light_passes.max(1);
         let line = format!(
-            "cost over {} frames: stepped {:.2} ms, drawn {:.2} ms and {} draw calls a frame ({} the light passes'); lit {} passes, {:.2} ms each on their workers (worst {:.2} ms), {:.2} ms a frame putting them in; drawn at A/B/C/D {}/{}/{}/{}, lit at A/B/C/D {} passes at {} ms each; the world met {} times, walls {}; traffic pairs {} tested, {} near, {} met, {:.2} ms a frame; the step's parts a frame {}",
+            "cost over {} frames: stepped {:.2} ms, drawn {:.2} ms and {} draw calls a frame ({} the light passes'); lit {} passes, {:.2} ms each on their workers (worst {:.2} ms), {:.2} ms a frame putting them in; drawn at A/B/C/D {}/{}/{}/{}, lit at A/B/C/D {} passes at {} ms each; the world met {} times, walls {}; traffic pairs {} tested, {} near, {} met, {:.2} ms a frame; {} of {} steps on the helpers, {}; the step's parts a frame {}",
             self.frames,
             self.step_us as f32 / 1000.0 / frames as f32,
             self.draw_us as f32 / 1000.0 / frames as f32,
@@ -16624,6 +18051,9 @@ impl OpponentCost {
             self.traffic_near,
             self.traffic_hits,
             self.traffic_us as f32 / 1000.0 / frames as f32,
+            self.helped.helped,
+            self.steps,
+            self.helped.waited(frames as usize),
             RACER_PARTS
                 .iter()
                 .zip(self.parts_us)
@@ -16771,21 +18201,18 @@ impl RacingOpponent {
         placement: &OpponentPlacement,
         solid: bool,
     ) -> Vec<(&'a RetainedWorld, [f32; 16], [f32; 16])> {
-        let (level, wheel_level) = self.main_levels(placement);
+        let (level, wheel_level) = self.view_levels(placement);
         self.drawn_parts_at(placement, solid, level, wheel_level)
     }
 
-    /// The levels the main view draws its body and its wheels at: R6's
-    /// with the frame rate's bias; save that after a step of the bias it
-    /// stays at the nearest lit level until the level wanted is lit, the
-    /// light job asking for that level (`car_light_job::BiasHold`, ours),
-    /// so a step either way moves every racer in view without a frame
-    /// drawn in one colour. Outside such a hold a level its size moved it
-    /// to draws in one colour until lit, as before.
-    fn main_levels(&self, placement: &OpponentPlacement) -> (usize, usize) {
+    /// The levels a view, the main one or the rearview mirror, draws its
+    /// body and its wheels at: R6's of that view (the main one's with the
+    /// frame rate's bias), or until a pass has lit that one, the light job
+    /// asking for it, the nearest level lit ([`OpponentCar::lit_level`]).
+    fn view_levels(&self, placement: &OpponentPlacement) -> (usize, usize) {
         let car = &self.car;
         let wanted = car.drawn_level(placement.lod.body);
-        let level = car.bias_hold.draws(car.lit, wanted);
+        let level = car.lit_level(wanted);
         let wheel_level = if level == wanted {
             car.drawn_level(placement.lod.wheel)
         } else {
@@ -16846,7 +18273,7 @@ impl RacingOpponent {
 
     /// What the rearview mirror draws, each part with its matrix: the
     /// parts at the mirror's own R6 levels where a pass has lit them, else
-    /// at the level [`OpponentCar::mirror_draws`] gives, its wheels at that
+    /// at the level [`OpponentCar::lit_level`] gives, its wheels at that
     /// level's (item 160). The level the mirror wanted is kept for the next
     /// light job ([`OpponentCar::mirror_level`]).
     fn mirror_parts<'a>(
@@ -16856,12 +18283,7 @@ impl RacingOpponent {
         let car = &self.car;
         let wanted = car.drawn_level(placement.lod.body);
         car.mirror_level.set(Some(wanted as u8));
-        let level = car.mirror_draws(wanted);
-        let wheel_level = if level == wanted {
-            car.drawn_level(placement.lod.wheel)
-        } else {
-            car.drawn_level(Some(car_lod::wheel_level(level) as i32))
-        };
+        let (level, wheel_level) = self.view_levels(placement);
         self.drawn_parts_at(placement, true, level, wheel_level)
             .into_iter()
             .map(|(world, matrix, _)| (world, matrix))
@@ -16879,7 +18301,7 @@ impl RacingOpponent {
 
     /// Its decals at the level the main view draws it at.
     fn decals(&self, placement: &OpponentPlacement) -> Option<&RetainedWorld> {
-        self.car.level_parts(self.main_levels(placement).0).decals
+        self.car.level_parts(self.view_levels(placement).0).decals
     }
 }
 
@@ -17490,6 +18912,84 @@ fn setup_part(custom: &[(u16, u32)], cart: &[(u16, Option<u32>)], slot: u16) -> 
         .map_or_else(|| custom_part(custom, slot), |(_, part)| *part)
 }
 
+/// The car as it was bought, as the Graphics shop's cart asks of it
+/// (`graphics_cart::Car`): its own parts, a zone's first layout and a
+/// layer's stock colours where it has none, and which vinyls are uniques.
+fn with_cart_car<R>(player: &PlayerCar, act: impl FnOnce(&graphics_cart::Car) -> R) -> R {
+    let stock = |slot: u16| {
+        let zone = (0..car_decals::ZONES).find(|&zone| car_decals::layout_slot(zone) == slot);
+        match zone {
+            Some(zone) => {
+                let wide = player
+                    .asset
+                    .body_catalogue
+                    .widebody_number(&player.asset.body)
+                    .is_some();
+                let layouts = player.source.decal_layouts().of_zone(zone, wide);
+                layouts.first().map(|layout| layout.hash)
+            }
+            None => car_vinyls::stock_colour(slot),
+        }
+    };
+    act(&graphics_cart::Car {
+        own: &|slot| custom_part(&player.custom, slot).or_else(|| stock(slot)),
+        unique: &|hash| {
+            let vinyl = player.source.vinyls().0.find(hash);
+            vinyl.is_some_and(|vinyl| vinyl.unique)
+        },
+    })
+}
+
+/// Whether the part under the cursor is a vinyl shown on its layer alone
+/// (`graphics_cart::browsed_alone`).
+fn vinyl_browsed_alone(
+    player: &PlayerCar,
+    cart: &[(u16, Option<u32>)],
+    (slot, part): (u16, Option<u32>),
+) -> bool {
+    car_vinyls::LAYER_SLOTS.contains(&slot)
+        && part.is_some_and(|hash| {
+            with_cart_car(player, |car| graphics_cart::browsed_alone(cart, car, hash))
+        })
+}
+
+/// Whether the layers' Repaint opens on `layer`: its vinyl
+/// (`graphics_cart::repainted`) has colours of its own (`REMAP`).
+fn layer_repaints(player: &PlayerCar, cart: &[(u16, Option<u32>)], layer: usize) -> bool {
+    let slot = car_vinyls::LAYER_SLOTS[layer];
+    with_cart_car(player, |car| graphics_cart::repainted(cart, car, slot))
+        .and_then(|hash| player.source.vinyls().0.find(hash))
+        .is_some_and(|vinyl| vinyl.remap)
+}
+
+/// The swatch a vinyl's colours open on: the layer's first colour, or its
+/// default.
+fn first_vinyl_colour(player: &PlayerCar, cart: &[(u16, Option<u32>)], layer: usize) -> usize {
+    let chosen = setup_part(&player.custom, cart, car_vinyls::colour_slots(layer)[0])
+        .unwrap_or(car_vinyls::default_colours()[0]);
+    let colours = &player.source.vinyls().0.colours;
+    colours
+        .iter()
+        .position(|colour| colour.hash == chosen)
+        .unwrap_or(0)
+}
+
+/// The vinyl a layer's browser opens on (`0x546030`): the layer's, or with a
+/// unique on, that one whichever layer it is on (`0x50EFD0`, `0x521850`).
+fn browsed_vinyl(player: &PlayerCar, cart: &[(u16, Option<u32>)], layer: usize) -> Option<u32> {
+    let part = |slot: u16| setup_part(&player.custom, cart, slot);
+    let unique = |hash: &u32| {
+        let vinyl = player.source.vinyls().0.find(*hash);
+        vinyl.is_some_and(|vinyl| vinyl.unique)
+    };
+    part(car_vinyls::LAYER_SLOTS[layer]).or_else(|| {
+        car_vinyls::LAYER_SLOTS
+            .iter()
+            .filter_map(|&slot| part(slot))
+            .find(unique)
+    })
+}
+
 /// What the Graphics shop's cart costs (`graphics_cart`, `0x521530`,
 /// `0x547570`): each car slot's last word in it, the body paint's
 /// (`paint`) among them, at its price (`0x514280`) whether or not the car
@@ -17849,6 +19349,10 @@ fn collision_fx_key(burst: &collision_fx::Burst) -> usize {
     usize::MAX - 4096 - (burst.kind.slot() * 29 + usize::from(burst.surface))
 }
 
+/// The key of the struck props' particles, one an emitter (`collision_fx::
+/// PropBursts`).
+const PROP_FX_KEY: usize = usize::MAX - 12_288;
+
 /// One collision burst of `key.1`'s emitter (`collision_fx`, `0x491E50`):
 /// born in `frame`, nothing beyond the emitter's radius of the view
 /// (`+0x80`), `collision_fx::births` at `t`, `random` the draws.
@@ -18161,6 +19665,171 @@ impl OutrunCar {
     }
 }
 
+/// A LAN outrun on this console (item 203, `lan_outrun`): what the room says
+/// of it, the host's judge and this player's HUD.
+struct LanOutrun {
+    /// This console judges, its player the host.
+    judges: bool,
+    limit: Option<u32>,
+    judge: lan_outrun::Judge,
+    hud: outrun_hud::Hud,
+    /// The slot in the lead, and those still in it by bit.
+    leader: u8,
+    running: u8,
+    /// This player's result, its time in ms and its place.
+    own: (u8, u32, u8),
+    /// The place and the racers on the HUD.
+    place: (u32, u32),
+    /// A leader on another console followed along the roads by the judge's
+    /// (ours: with this player's collection; the original follows every car
+    /// with its own).
+    follow: Option<(u8, player_tracker::Tracker)>,
+}
+
+impl LanOutrun {
+    fn new(room: &net_wire::RoomState) -> LanOutrun {
+        let mut race = LanOutrun {
+            judges: room.you == 0,
+            limit: lan_outrun::limit_ms(room.settings.outrun_time),
+            judge: lan_outrun::Judge::default(),
+            hud: outrun_hud::Hud::default(),
+            leader: 0,
+            running: 0,
+            own: (net_session::RESULT_NONE, 0, 0),
+            place: (1, 1),
+            follow: None,
+        };
+        race.take(room);
+        race
+    }
+
+    /// The room as the server last said it.
+    fn take(&mut self, room: &net_wire::RoomState) {
+        self.leader = room.leader;
+        self.running = 0;
+        for row in &room.results {
+            if row.slot == room.you {
+                self.own = (row.result, row.race_ms, row.order);
+            }
+            if row.result == net_session::RESULT_NONE {
+                self.running |= 1u8.checked_shl(u32::from(row.slot)).unwrap_or(0);
+            }
+        }
+    }
+
+    fn still_in(&self, slot: u8) -> bool {
+        self.running & 1u8.checked_shl(u32::from(slot)).unwrap_or(0) != 0
+    }
+
+    /// The host's frame, `now` ms into the race: `own` its own car, the
+    /// others' as their consoles left them.
+    fn judged(
+        &mut self,
+        now: u32,
+        own: lan_outrun::Car,
+        own_road: Option<([f32; 3], [f32; 2])>,
+        opponents: &[RacingOpponent],
+        routes: Option<&ai_route::RouteFile>,
+        far: f64,
+    ) -> Vec<lan_outrun::Verdict> {
+        let mut cars = [lan_outrun::Car::default(); net_wire::MAX_SLOTS];
+        let mut count = 0;
+        let others = opponents.iter().filter_map(|racer| {
+            let slot = racer.lan?.slot;
+            let car = OutrunCar::racer(racer, None)?;
+            let axis = racer.entrant.drive.as_ref()?.pose().axes[0];
+            Some(lan_outrun::Car {
+                slot,
+                position: car.position,
+                forward: car.forward,
+                velocity: car.velocity,
+                heading: [axis[0], axis[1]],
+            })
+        });
+        for car in std::iter::once(own).chain(others) {
+            if self.still_in(car.slot) && count < cars.len() {
+                cars[count] = car;
+                count += 1;
+            }
+        }
+        let leader = self.judge.leader(self.leader);
+        let road = if leader == own.slot {
+            own_road
+        } else {
+            self.follow
+                .as_ref()
+                .filter(|(slot, _)| *slot == leader)
+                .and_then(|(_, tracker)| {
+                    OutrunCar::route_point(routes?, tracker.node()?, tracker.forward())
+                })
+        };
+        let road = road.map(|(point, way)| lan_outrun::Road { point, way });
+        self.judge
+            .step(now, self.leader, &cars[..count], road, self.limit, far)
+    }
+
+    /// The HUD's frame (`0x4DABD0`): every racer's gap its straight distance
+    /// to the leader (`0x5FC510`).
+    fn view(
+        &mut self,
+        now: f32,
+        you: u8,
+        at: [f32; 3],
+        opponents: &[RacingOpponent],
+        racing: bool,
+        feet: bool,
+    ) -> outrun_hud::View {
+        let place_of = |racer: &RacingOpponent| {
+            let drive = racer.entrant.drive.as_ref()?;
+            Some((racer.lan?.slot, drive.position()))
+        };
+        let leader_at = opponents
+            .iter()
+            .filter_map(place_of)
+            .find(|(slot, _)| *slot == self.leader)
+            .map_or(at, |(_, at)| at);
+        let own = lan_outrun::gap(at, leader_at);
+        let others: Vec<Option<f32>> = opponents
+            .iter()
+            .filter_map(place_of)
+            .map(|(slot, at)| self.still_in(slot).then(|| lan_outrun::gap(at, leader_at)))
+            .collect();
+        let leads = self.leader == you;
+        let ahead = others.iter().flatten().filter(|&&gap| gap < own).count() as u32;
+        self.place = (
+            if leads { 1 } else { ahead + 1 },
+            self.running.count_ones().max(1),
+        );
+        self.hud.step(&outrun_hud::Frame {
+            now,
+            player_gap: own,
+            others,
+            leader: leads,
+            racing,
+            feet,
+        })
+    }
+}
+
+/// A racer's car as a controller following it reads it
+/// (`player_tracker`); none with no car.
+fn racer_tracker_car(racer: &RacingOpponent) -> Option<player_tracker::TrackerCar> {
+    let drive = racer.entrant.drive.as_ref()?;
+    let other = drive.as_other((racer.entrant.clock * 4000.0) as u32);
+    let heading = [other.heading[0], other.heading[1]];
+    Some(player_tracker::TrackerCar {
+        position: other.position,
+        velocity: other.velocity,
+        accel: other.accel,
+        heading,
+        heading_word: car_reset::word(heading[1].atan2(heading[0])),
+        forward_speed: other.signed_speed,
+        speed: other.speed,
+        half_width: racer.car.config.body[1] * 0.5,
+        coord: 0.0,
+    })
+}
+
 /// An outrun car's id in the racers' view of the cars (the player 0, a
 /// racer its slot from 1).
 fn outrun_car_id(car: career_outrun::Car) -> i32 {
@@ -18204,12 +19873,14 @@ fn outrun_drop_finished(
 }
 
 /// What the player's car is built with: its name, the parts fitted, its body
-/// kit and its free roam tuning (the shop's readouts' key).
+/// kit, its free roam tuning and its unique performance parts (the shop's
+/// readouts' key).
 type BuiltCar = (
     String,
     [bool; car_upgrades::PART_COUNT],
     car_body::Fitted,
     [u8; savegame::TUNING_BYTES],
+    [u32; car_upgrades::UNIQUE_FLAGS],
 );
 
 /// The player's car as its controller reads it (item 160, N87 c,
@@ -18441,6 +20112,77 @@ fn racer_world_begin(racer: &mut RacingOpponent, dt: f32) -> Option<[f32; 3]> {
     Some(cog)
 }
 
+/// The racers' steps of a frame on this thread and `pool`'s (ours, item 62):
+/// `advance` for each of `opponents` whose place in `begun` is filled, over
+/// its own ground context, its step left there. An entrant's step writes
+/// nothing but the entrant (`career_field::Entrant::advance`, `roam`), so it
+/// comes to the same on any thread and in any order.
+fn racers_advance(
+    pool: Option<&fork_join::ForkJoin>,
+    opponents: &mut [RacingOpponent],
+    begun: &mut [Option<RacerBegun>],
+    physics: &record_residency::MergedPhysics,
+    sections: &SectionRecords,
+    advance: &(dyn Fn(usize, &mut career_field::Entrant, &WorldGround) -> career_field::Step
+          + Sync),
+) {
+    const AT_ONCE: usize = 8;
+    struct Turn<'a> {
+        entrant: &'a mut career_field::Entrant,
+        recent: &'a mut std::cell::RefCell<original_ground::Recent>,
+        begun: &'a mut RacerBegun,
+    }
+    for (chunk, (opponents, begun)) in opponents
+        .chunks_mut(AT_ONCE)
+        .zip(begun.chunks_mut(AT_ONCE))
+        .enumerate()
+    {
+        let mut turns: [Option<Turn>; AT_ONCE] = [const { None }; AT_ONCE];
+        let count = opponents.len();
+        for ((turn, racer), begun) in turns.iter_mut().zip(opponents).zip(begun) {
+            *turn = begun.as_mut().map(|begun| Turn {
+                entrant: &mut racer.entrant,
+                recent: &mut racer.recent,
+                begun,
+            });
+        }
+        let task = |at: usize, turn: &mut Option<Turn>| {
+            if let Some(turn) = turn {
+                let ground = WorldGround {
+                    physics,
+                    sections,
+                    recent: turn.recent,
+                };
+                let started = Instant::now();
+                turn.begun.step = advance(chunk * AT_ONCE + at, turn.entrant, &ground);
+                turn.begun.us = started.elapsed().as_micros() as u32;
+                turn.begun.helped = thread::current().name() != Some("main");
+            }
+        };
+        match pool {
+            Some(pool) => pool.each(&mut turns[..count], &task),
+            None => turns[..count]
+                .iter_mut()
+                .enumerate()
+                .for_each(|(at, turn)| task(at, turn)),
+        }
+    }
+}
+
+/// A racer's frame before its step ([`racers_advance`]) and what the step
+/// came to: its hull's centre of gravity ([`racer_world_begin`]) and its
+/// clock's tick.
+#[derive(Clone, Copy)]
+struct RacerBegun {
+    cog: Option<[f32; 3]>,
+    tick: u32,
+    step: career_field::Step,
+    /// How long the step took, microseconds, and whether a helper took it
+    /// ([`racer_parts_note`]).
+    us: u32,
+    helped: bool,
+}
+
 /// A racer's turn in the world's one contact a frame (`0x5FFA50`): its
 /// state after its mover and its body for the contact, the wheels' count
 /// carried; `None` without its contact or its centre of gravity.
@@ -18575,6 +20317,109 @@ fn racer_world_answer(
     let wall = racer.wall_touch.is_some();
     if let Some(drive) = racer.entrant.drive.as_mut() {
         drive.contact = wall;
+    }
+}
+
+/// The props a racer meets once its world contact is answered
+/// (`racer_props`, items 45 and 160): its state after them, its strikes, and
+/// what each is heard, seen and hurt by, as the player's are. `special` in
+/// its ghost or past its race; `seconds` the frame it moved for; `view` the
+/// player's place, its sparks' reach.
+#[allow(clippy::too_many_arguments)]
+fn racer_meets_props(
+    racer: &mut RacingOpponent,
+    slot: contact_sound::CarKey,
+    special: bool,
+    seconds: f32,
+    props: &mut props::PropWorld,
+    view: [f32; 2],
+    strikes: &mut Vec<props::Strike>,
+    sounds: &mut Vec<contact_sound::Contact>,
+    bursts: &mut Vec<(
+        collision_fx::Burst,
+        [f32; 3],
+        [f32; 3],
+        contact_sound::CarKey,
+    )>,
+) {
+    let Some((state, wheels, _)) = opponent_pair_state(racer) else {
+        return;
+    };
+    let Some((_, rigid)) = racer.car.contact.as_ref() else {
+        return;
+    };
+    let Some((response, after)) =
+        racer_props::strike(props, &state, rigid, racer.car.bounds, seconds, special)
+    else {
+        return;
+    };
+    let state = after.unwrap_or(state);
+    if after.is_some() {
+        set_opponent_pair_state(racer, &state);
+        // Another console's car keeps what it lost until its next states
+        // blend it back (`0x5F8D40`), as after a car's hit.
+        if let Some(lan) = racer.lan.as_mut() {
+            lan.struck = true;
+        }
+    }
+    strikes.extend(response.strikes);
+    // `0x592ED0`'s kinds 1 and 2.
+    if let Some(drive) = racer
+        .entrant
+        .drive
+        .as_mut()
+        .filter(|_| !response.hits.is_empty())
+    {
+        drive.struck();
+    }
+    for hit in &response.hits {
+        racer.hit_size = racer.hit_size.max(hit.car_impulse);
+        // A drift's hit only off its wheels or leaning (`0x56FB20`).
+        if drift_score::other_admitted(wheels.max(0) as usize, state.rotation[10]) {
+            racer.wall_hit = racer.wall_hit.max(hit.car_impulse);
+        }
+        if hit.car_impulse > 0.0 {
+            racer.impacts.push(chassis_contact::Impact {
+                local: chassis_contact::body_frame_point(
+                    hit.point,
+                    state.position,
+                    &state.rotation,
+                ),
+                impulse: hit.car_impulse,
+            });
+        }
+        sounds.push(contact_sound::Contact {
+            car: slot,
+            pose: racer_sound_pose(&state),
+            human: false,
+            pair: contact_sound::Pair::Prop {
+                record: hit.record,
+                prop: hit.prop,
+            },
+            quantity: hit.change,
+            slide: hit.slide,
+            normal: hit.normal,
+            point: hit.point,
+            material: hit.material,
+            surface: 0,
+            velocity: state.velocity,
+            other: None,
+        });
+        let reach = (hit.point[0] - view[0]).hypot(hit.point[1] - view[1]);
+        for burst in collision_fx::contact(
+            collision_fx::CAR,
+            car_surface::by_hash(hit.surface),
+            hit.car_impulse,
+            hit.slide,
+            reach,
+        ) {
+            let carried = if burst.kind == collision_fx::Kind::Scrape {
+                state.velocity
+            } else {
+                [0.0; 3]
+            };
+            bursts.push((burst, hit.point, carried, slot));
+        }
     }
 }
 
@@ -18811,6 +20656,8 @@ fn upload_rgba_image_as(
     rgba: &[u8],
     alpha: car_materials::TextureAlpha,
 ) -> Result<Rc<GpuTexture>, String> {
+    // Before the GPU's memory, which an allocation refused after it leaks.
+    let name = name.to_string();
     let storage = texture_heap_alloc(rgba_texture_bytes(width, height));
     let ptr = unsafe {
         nfsu2_create_rgba_texture(
@@ -18841,22 +20688,23 @@ fn upload_rgba_image_as(
         p8_init_result: -1,
         p8_validate_result: -1,
         format: world_tpk::WorldTexFormat::Unknown(0),
-        name: name.to_string(),
+        name,
         hash,
         width,
         height,
         alpha,
         reflective: false,
+        translucent: false,
         heap_range: storage.map(|(_, offset, bytes)| (offset, bytes)),
     });
     let data = unsafe { vita2d_texture_get_datap(ptr) } as *mut u8;
     if data.is_null() {
-        return Err(format!("texture {name} has no data"));
+        return Err(format!("texture {} has no data", gpu.name));
     }
     let stride = unsafe { vita2d_texture_get_stride(ptr) } as usize;
     let row_bytes = width as usize * 4;
     if stride < row_bytes || rgba.len() < row_bytes * height as usize {
-        return Err(format!("texture {name} stride is invalid"));
+        return Err(format!("texture {} stride is invalid", gpu.name));
     }
     unsafe {
         for y in 0..height as usize {
@@ -18956,9 +20804,9 @@ struct StatusView {
 /// [`StatusView`] out of the port's career (N67, `Snapshot::of_career`):
 /// the catalogue's events, objectives and shops, the save's won and found
 /// lists, sponsors and bank, the career's stage and its blocks. A stage is
-/// complete (`0x500C00`) once the career is past it, a region discovered
-/// (`0x86221C + 0x104 (stage - 1)`) once its block's first regular race is
-/// counted (ours, the port's equivalents). `parts` is Parts Unlocked
+/// complete (`0x500C00`) once the career is past it (ours, the port's
+/// equivalent), a region's row asks its block's config
+/// (`career_progress::configured`). `parts` is Parts Unlocked
 /// (`shop_access::parts_unlocked`), `spent` the car in use's Total Spent
 /// On Car (`+0x7F0`, 0 without a car of the career's own, `0x86347D`).
 #[allow(clippy::too_many_arguments)]
@@ -19020,12 +20868,7 @@ fn status_view(
     let completed = (0..8u32)
         .filter(|&n| career.stage > n as i32)
         .fold(0u32, |mask, n| mask | (1 << n));
-    let discovered = career
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| block.wins[0] != 0)
-        .fold(0u32, |mask, (n, _)| mask | (1 << n));
+    let discovered = career_progress::configured(catalogue);
     snapshot.parts = parts;
     let spent = spent.min(i32::MAX as u32) as i32;
     let rows = status_screen::career_rows(&snapshot, completed, discovered, spent, word);
@@ -19351,7 +21194,7 @@ const CRIB_ICONS: [&str; 6] = [
 
 /// The shops' screens the runtime draws (`FrontB.lzc`), and the Visual
 /// Rating's asset they keep (`rating_meter`).
-const SHOP_PACKAGES: [&str; 26] = [
+const SHOP_PACKAGES: [&str; 30] = [
     "UI_ChoosePaintCategory.fng",
     "UI_Paint.fng",
     "UI_CareerCrib.fng",
@@ -19371,6 +21214,10 @@ const SHOP_PACKAGES: [&str; 26] = [
     custom_hud::LIST_PACKAGE,
     "UI_DecalMain.fng",
     "UI_DecalsOverlay.fng",
+    car_specialties::ROWS_PACKAGE,
+    car_specialties::PARTS_PACKAGE,
+    car_specialties::NEON_PACKAGE,
+    car_specialties::NEON_PARTS_PACKAGE,
     rating_meter::PACKAGE,
     career_rewards::OPTIONS,
     career_rewards::GALLERY,
@@ -19497,14 +21344,16 @@ fn race_hud_package(mode: Option<test_track::Mode>) -> (&'static str, &'static s
 /// ([`race_hud_package`]), the fonts of GLOBALA and the language file, and every
 /// texture they name (the TPKs of those bundles, GLOBALB's, and the packed
 /// blocks of `LanguageTextures.bin` and the stock gauges'
-/// `HUD_CustomTextures_00.bin`), uploaded. The line for the log.
+/// `HUD_CustomTextures_00.bin`), uploaded. FrontB's padlock with them, for
+/// the crib's Car Select, and the line for the log.
 fn load_front_end(
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
     extra_textures: &[&str],
     mode: Option<test_track::Mode>,
     globalb: Option<&[u8]>,
     common: Option<&[u8]>,
-) -> (FrontEnd, String) {
+    lan: bool,
+) -> (FrontEnd, Option<shop_set::Lock>, String) {
     let started = Instant::now();
     let unpack = |raw: Vec<u8>| -> Vec<u8> {
         if raw.starts_with(b"JDLZ") {
@@ -19569,8 +21418,13 @@ fn load_front_end(
             tuning_menu::MODES_PACKAGE,
             tuning_menu::MAIN_PACKAGE,
             tuning_menu::SETTINGS_PACKAGE,
+            // The dyno's Chart and Results (`dyno_screens`).
+            dyno_screens::CHART,
+            dyno_screens::RESULTS,
         ]
         .iter()
+        // The four setting screens (`tuning_screens`).
+        .chain(&tuning_screens::PACKAGES)
         .filter_map(|name| Some((name.to_ascii_lowercase(), find(&tuning_packages, name)?))),
     );
     drop(tuning_packages);
@@ -19619,28 +21473,40 @@ fn load_front_end(
         sponsor_pages::CONTRACT,
     ]
     .iter()
+    // A LAN race's, while the others load.
+    .chain(lan.then_some(&lan_screens::PRE_RACE))
     .filter_map(|name| Some((name.to_ascii_lowercase(), find(&race_packages, name)?)))
     .chain(replay_control.map(|package| (replay::PACKAGE.to_ascii_lowercase(), package)))
-    // The menu's questions (`0x558790`), InGameCommon's.
+    // The menu's and the sponsor's questions (`0x558790`), InGameCommon's.
     .chain(
-        find(&common_packages, race_results::DIALOG)
-            .map(|package| (race_results::DIALOG.to_ascii_lowercase(), package)),
+        [race_results::DIALOG, sponsor_pages::DIALOG]
+            .iter()
+            .filter_map(|name| Some((name.to_ascii_lowercase(), find(&common_packages, name)?))),
     )
     .collect::<HashMap<_, _>>();
     drop(race_packages);
     // The language's fonts over GLOBALA's (`feng::fonts_with_language`).
     let fonts = feng::fonts_with_language(&globala, &language_file);
     drop(language_file);
+    // Globalb's share its bytes; these bundles go, their packs with this
+    // function's end.
     let mut packs = global_texture_bytes.to_vec();
-    packs.extend(feng::texture_packs(&globala));
-    packs.extend(feng::texture_packs(&freeroam));
-    packs.extend(feng::texture_packs(&frontb));
+    let own = |bundle: &[u8]| {
+        feng::texture_packs(bundle)
+            .into_iter()
+            .map(region_cook::Pack::from)
+    };
+    packs.extend(own(&globala));
+    packs.extend(own(&freeroam));
+    packs.extend(own(&frontb));
+    let lock = shop_set::Lock::parse(&frontb);
+    keep_front_lights(&frontb);
     drop(frontb);
-    packs.extend(feng::texture_packs(&race_bundle));
+    packs.extend(own(&race_bundle));
     drop(race_bundle);
     // The prompt's art (N42) is `InGameCommon.bun`'s own.
-    packs.extend(feng::texture_packs(&common));
-    packs.extend(feng::texture_packs(&tuning_bundle));
+    packs.extend(own(&common));
+    packs.extend(own(&tuning_bundle));
     drop(tuning_bundle);
     let shop_icons = SHOP_ICON_NAMES
         .iter()
@@ -19648,9 +21514,7 @@ fn load_front_end(
         .filter_map(|&name| Some((name, feng::texture_hash_named(&packs, name)?)))
         .collect::<HashMap<_, _>>();
     // Every custom gauge set, uncompressed (FENG.md 4.6).
-    packs.extend(feng::texture_packs(&read(
-        "GLOBAL/HUD_CustomTextures_ALL.bin",
-    )));
+    packs.extend(own(&read("GLOBAL/HUD_CustomTextures_ALL.bin")));
     // The packed files: the language's glyphs, and `GLOBAL/DYNTEX.BIN`, whose
     // `3RDPERSON_9500LINES` Region F's HUD asks for (N34; run 0158) and
     // whose `3RDPERSON_10500LINES` is the base the custom sets replace (N18).
@@ -19704,35 +21568,23 @@ fn load_front_end(
     wanted.extend(fonts.values().map(|font| feng::feng_hash(&font.texture)));
     wanted.extend(FRONT_END_ICONS.iter().map(|name| feng::feng_hash(name)));
     wanted.extend(WORLD_MAP_ICONS.iter().map(|name| feng::feng_hash(name)));
-    // The unique parts' icons (`UI_ChooseUniquePart`, `reward_choices::icons`).
-    wanted.extend(reward_choices::icons());
+    // The drag dial's numbers and red lines for every engine
+    // (`0x5ED9B0`), which the package's own list leaves out.
+    if mode == Some(test_track::Mode::Drag) {
+        for name in feng::hud::drag_textures() {
+            let hash = feng::feng_hash(&name);
+            wanted.insert(hash);
+            asked_as.entry(hash).or_insert(name);
+        }
+    }
+    // The icons the screens' code sets by hash, which no package names.
+    let by_code = front_end_icons::set_by_code();
+    for &(hash, screen) in &by_code {
+        wanted.insert(hash);
+        asked_as.entry(hash).or_insert_with(|| screen.to_string());
+    }
     wanted.extend(extra_textures.iter().map(|name| feng::feng_hash(name)));
     wanted.extend(shop_icons.values().copied());
-    // The post-race menu's seven icons (N37, `InGameCommon.bun`).
-    wanted.extend(race_results::Choice::ICONS);
-    // A race's pause's (`race_pause`) and the tuning screens' rows.
-    wanted.extend(race_pause::Row::ALL.map(race_pause::Row::icon));
-    wanted.extend(tuning_menu::icons());
-    // The rim brands' icons, by the hashes `0x546520` names them with (some
-    // names are clipped in the pack).
-    wanted.extend(
-        car_rims::CAR_BRANDS
-            .iter()
-            .chain(&car_rims::SUV_BRANDS)
-            .map(|row| row.icon),
-    );
-    // The paint screen's areas and the Decal Shop's rows, by hash.
-    wanted.extend(car_paint::Area::ALL.iter().map(|area| area.icon()));
-    wanted.extend(car_decals::all_icons());
-    // The SMS rows' mail, the senders' icons and the envelope's button
-    // (N55), which no package names.
-    wanted.extend(sms_screen::textures());
-    // The outrun's prompt's icon (S13, `0x4ABE50(9)`).
-    wanted.extend(outrun_hud::textures());
-    // The DVD page's tick and cross (N67, `0x497330`).
-    wanted.extend([status_screen::dvd::TICK, status_screen::dvd::CROSS]);
-    // The crib map's rows' icon, which its code sets (`0x4E0CE0`).
-    wanted.insert(career_crib_map::ICON);
     // The galleries' mastheads, which `MAGTHUMB` takes by code (`0x54B29A`).
     wanted.extend(
         globalb
@@ -19762,10 +21614,7 @@ fn load_front_end(
                     placeholders += 1;
                     continue;
                 }
-                if feng::ABSENT_IN_ORIGINAL
-                    .iter()
-                    .any(|name| stem.eq_ignore_ascii_case(name))
-                {
+                if feng::absent_in_original(stem) {
                     absent += 1;
                     continue;
                 }
@@ -19835,6 +21684,7 @@ fn load_front_end(
             fonts,
             textures,
         },
+        lock,
         line,
     )
 }
@@ -19906,7 +21756,7 @@ fn count_engage(
 
 fn load_sponsor_logos(
     front_end: &mut FrontEnd,
-    packs: &[Vec<u8>],
+    packs: &[region_cook::Pack],
     offer: &sponsor_pages::Offer,
 ) -> usize {
     let mut loaded = 0;
@@ -20032,6 +21882,9 @@ unsafe fn draw_front_end_at(
     // the order they come (item 62: a draw a glyph was most of the HUD's).
     let mut run: Vec<[f32; 4]> = Vec::new();
     let mut run_key: Option<(u32, i32, u32)> = None;
+    // The last quad's texture, whether it was a glyph, and its blend, `None`
+    // for a texture not loaded: a string's glyphs look theirs up once.
+    let mut last: Option<(u32, bool, Option<i32>)> = None;
     let flush = |refusals: &mut draw_refusals::DrawRefusals,
                  run: &mut Vec<[f32; 4]>,
                  key: Option<(u32, i32, u32)>,
@@ -20062,22 +21915,30 @@ unsafe fn draw_front_end_at(
             .map(|point| feng::canvas::to_screen(point, screen, anchor));
         match quad.texture {
             Some(hash) => {
-                if !front_end.textures.contains_key(&hash) {
+                let mode = match last {
+                    Some((texture, glyph, mode)) if (texture, glyph) == (hash, quad.glyph) => mode,
+                    _ => {
+                        let mode = front_end.textures.get(&hash).map(|texture| {
+                            if FRONT_END_MASKS.contains(&hash) {
+                                7
+                            } else if quad.glyph {
+                                0
+                            } else {
+                                match texture.blend {
+                                    2 => 2,
+                                    5 => 5,
+                                    6 => 6,
+                                    _ => 0,
+                                }
+                            }
+                        });
+                        last = Some((hash, quad.glyph, mode));
+                        mode
+                    }
+                };
+                let Some(mode) = mode else {
                     skipped += 1;
                     continue;
-                }
-                let texture = &front_end.textures[&hash];
-                let mode = if FRONT_END_MASKS.contains(&hash) {
-                    7
-                } else if quad.glyph {
-                    0
-                } else {
-                    match texture.blend {
-                        2 => 2,
-                        5 => 5,
-                        6 => 6,
-                        _ => 0,
-                    }
                 };
                 let [u0, v0, u1, v1] = quad.uv;
                 let [r, g, b, a] = quad.colours[0];
@@ -20232,7 +22093,7 @@ fn screen_quads(
     changes: &feng::Changes,
     fonts: &HashMap<u32, feng::Font>,
     strings: &language::Strings,
-) -> Vec<feng::Quad> {
+) -> Rc<Vec<feng::Quad>> {
     let started = Instant::now();
     let mask = help_bar::mask(&package.name);
     let under = mask != 0 && !help_bar::keeps_prompts(&package.name);
@@ -20260,7 +22121,8 @@ static SCREEN_QUADS_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static SCREEN_QUADS_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
-    /// The screens built lately, given back while their inputs stand
+    /// The screens built lately, given back while their inputs stand and
+    /// walked again at the objects whose changes moved
     /// (`feng::QuadsCache`, ours, item 62).
     static SCREENS_KEPT: std::cell::RefCell<feng::QuadsCache> =
         std::cell::RefCell::new(feng::QuadsCache::default());
@@ -20483,10 +22345,22 @@ fn rim_package(front_end: &FrontEnd, page: pause_menu::Page) -> Option<&feng::Pa
     front_end.shop.get(name).filter(|_| icons_there)
 }
 
-/// The parts browser for the Car Specialties shop's pages: the package, and
-/// every row's icon.
-fn specialties_package(front_end: &FrontEnd) -> Option<&feng::Package> {
-    let package = front_end.shop.get("ui_genericparts_browser.fng")?;
+/// The Car Specialties shop's screens, with every row's icon: the rows' and
+/// the list's a row opens over them, the Neon page's own two when `neon`
+/// (`car_specialties::ROWS_PACKAGE`).
+fn specialties_packages(front_end: &FrontEnd, neon: bool) -> Option<[&feng::Package; 2]> {
+    let shop = |name: &str| front_end.shop.get(&name.to_ascii_lowercase());
+    let packages = if neon {
+        [
+            shop(car_specialties::NEON_PACKAGE)?,
+            shop(car_specialties::NEON_PARTS_PACKAGE)?,
+        ]
+    } else {
+        [
+            shop(car_specialties::ROWS_PACKAGE)?,
+            shop(car_specialties::PARTS_PACKAGE)?,
+        ]
+    };
     car_specialties::Row::ALL
         .iter()
         .all(|row| {
@@ -20495,7 +22369,7 @@ fn specialties_package(front_end: &FrontEnd) -> Option<&feng::Package> {
                 .get(row.icon())
                 .is_some_and(|hash| front_end.textures.contains_key(hash))
         })
-        .then_some(package)
+        .then_some(packages)
 }
 
 /// A page whose rows run across the screen, as an icon row does: its row
@@ -20518,14 +22392,14 @@ fn horizontal_rows(front_end: &FrontEnd, menu: &pause_menu::Menu) -> Option<usiz
         // The colours' count is the catalogue's, which the caller knows.
         pause_menu::Page::VinylColours => graphics_package(front_end, "ui_paint.fng").map(|_| 0),
         pause_menu::Page::Specialties => {
-            specialties_package(front_end).map(|_| car_specialties::Row::ALL.len())
+            specialties_packages(front_end, false).map(|_| car_specialties::Row::ALL.len())
         }
         pause_menu::Page::Neon => {
-            specialties_package(front_end).map(|_| car_specialties::NEON_PAGE.len())
+            specialties_packages(front_end, true).map(|_| car_specialties::NEON_PAGE.len())
         }
         // The positions' count is the layout's, which the caller knows.
         pause_menu::Page::TrunkAudio | pause_menu::Page::TrunkSlots => {
-            specialties_package(front_end).map(|_| 0)
+            specialties_packages(front_end, false).map(|_| 0)
         }
         pause_menu::Page::Performance => {
             perf_package(front_end, "ui_chooseperformancecategory.fng")
@@ -20648,7 +22522,7 @@ fn test_page_rows(list: &test_list::TestList, font: *mut c_void) -> Vec<test_lis
 /// The card's test statuses and comments written after a change, or the
 /// run log told why not.
 fn save_test_list(list: &test_list::TestList, runlog: &mut vita_runlog::RunLogger) {
-    if let Err(error) = fs::write(test_list::CARD_STATE, list.state_text()) {
+    if let Err(error) = list.save(std::path::Path::new(test_list::CARD_STATE)) {
         runlog.event("test_list", &format!("not saved: {error}"));
     }
 }
@@ -20669,6 +22543,7 @@ fn list_page(page: pause_menu::Page) -> bool {
             | Page::Display
             | Page::Gameplay
             | Page::Player
+            | Page::LanOptions
             | Page::Controls
             | Page::Bindings
             | Page::MenuBindings
@@ -20892,8 +22767,8 @@ impl CarTextureCache {
             .collect::<BTreeSet<_>>();
         self.own.retain(|hash, _| drawn.contains(hash));
         self.own_names.retain(|hash, _| drawn.contains(hash));
-        let wanted = asset.wanted_global_textures();
-        self.global.retain(|hash, _| wanted.contains(hash));
+        self.global
+            .retain(|hash, _| asset.global_textures.contains(hash));
     }
 }
 
@@ -20905,7 +22780,7 @@ impl CarTextureCache {
 fn car_gpu_textures(
     asset: &mut player_car::PlayerCarAsset,
     cache: &mut CarTextureCache,
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
 ) -> Result<(Vec<Rc<GpuTexture>>, usize, usize), String> {
     let mut uploaded = Vec::with_capacity(asset.textures.len());
     for texture in &asset.textures {
@@ -20972,6 +22847,7 @@ fn car_gpu_textures(
 /// car's own first and then the global images, decoded; the asset's global
 /// faces already bound to those slots. [`upload_planned_textures`] puts
 /// them on the GPU.
+#[derive(Default)]
 struct CarTexturePlan {
     /// The car's own textures' alphas, `asset.textures`' order.
     own: Vec<car_materials::TextureAlpha>,
@@ -21000,7 +22876,10 @@ impl CarTexturePlan {
 /// [`car_gpu_textures`]' CPU half, on any thread: the alphas as
 /// [`upload_car_texture`] and the global cache's decode reckon them, the
 /// global images decoded, and the asset bound to the slots they will take.
-fn plan_car_textures(asset: &mut player_car::PlayerCarAsset, packs: &[Vec<u8>]) -> CarTexturePlan {
+fn plan_car_textures(
+    asset: &mut player_car::PlayerCarAsset,
+    packs: &[region_cook::Pack],
+) -> CarTexturePlan {
     let own: Vec<car_materials::TextureAlpha> = asset
         .textures
         .iter()
@@ -21017,6 +22896,10 @@ fn plan_car_textures(asset: &mut player_car::PlayerCarAsset, packs: &[Vec<u8>]) 
     let mut absent = Vec::new();
     let mut found = std::collections::BTreeMap::new();
     for hash in asset.wanted_global_textures() {
+        // Let go: [`build_car_off_gpu`] ends once this returns.
+        if player_car::load_hold::check().is_err() {
+            break;
+        }
         let Some(decoded) = world_texture_decode::find_in_packs(packs, hash) else {
             absent.push(hash);
             continue;
@@ -21055,52 +22938,136 @@ fn plan_car_textures(asset: &mut player_car::PlayerCarAsset, packs: &[Vec<u8>]) 
 
 /// [`car_gpu_textures`]' GPU half for a [`CarTexturePlan`]: each texture
 /// onto the GPU in its slot, the cache filled as the main thread's path
-/// fills it. A global image that will not upload fails the car, its slot
-/// being bound already. Returns the slots and the global images and flats.
-fn upload_planned_textures(
-    asset: &player_car::PlayerCarAsset,
-    plan: CarTexturePlan,
-    cache: &mut CarTextureCache,
-) -> Result<(Vec<Rc<GpuTexture>>, usize, usize), String> {
-    let CarTexturePlan {
-        own,
-        globals,
-        flats,
-        absent,
-    } = plan;
-    let mut uploaded = Vec::with_capacity(own.len() + globals.len());
-    for (texture, alpha) in asset.textures.iter().zip(own) {
-        let gpu = upload_rgba_image_as(
-            &texture.name,
-            texture.hash.0,
-            texture.width,
-            texture.height,
-            &texture.rgba,
-            alpha,
-        )?;
-        cache.own.insert(texture.hash.0, gpu.clone());
-        cache.own_names.insert(texture.hash.0, texture.name.clone());
-        uploaded.push(gpu);
+/// fills it, one texture a [`PlannedUpload::next`], so free roam's racers'
+/// go up over several frames (item 62). A texture that will not upload
+/// fails the car, its slot being bound already.
+struct PlannedUpload {
+    own: std::iter::Enumerate<std::vec::IntoIter<car_materials::TextureAlpha>>,
+    globals: std::vec::IntoIter<(
+        world_texture_decode::DecodedWorldTexture,
+        car_materials::TextureAlpha,
+    )>,
+    cache: CarTextureCache,
+    uploaded: Vec<Rc<GpuTexture>>,
+    images: usize,
+    flats: usize,
+    failed: Option<String>,
+    /// None left, as its last [`PlannedUpload::frame`] found.
+    done: bool,
+    /// The frames it took and their milliseconds, for the run log.
+    frames: u32,
+    ms: f32,
+}
+
+impl PlannedUpload {
+    fn new(plan: CarTexturePlan) -> Self {
+        let CarTexturePlan {
+            own,
+            globals,
+            flats,
+            absent,
+        } = plan;
+        let mut cache = CarTextureCache::default();
+        let flat_count = flats.len();
+        for (hash, colour) in flats {
+            cache.global.insert(hash, Some(CachedGlobal::Flat(colour)));
+        }
+        for hash in absent {
+            cache.global.insert(hash, None);
+        }
+        Self {
+            uploaded: Vec::with_capacity(own.len() + globals.len()),
+            images: globals.len(),
+            flats: flat_count,
+            own: own.into_iter().enumerate(),
+            globals: globals.into_iter(),
+            cache,
+            failed: None,
+            done: false,
+            frames: 0,
+            ms: 0.0,
+        }
     }
-    let images = globals.len();
-    for (decoded, alpha) in globals {
-        let mut texture = upload_world_texture(&decoded, true, &mut UploadTiming::default())
-            .map_err(|error| format!("global texture {:08X}: {error}", decoded.hash))?;
-        texture.alpha = alpha;
-        let texture = Rc::new(texture);
-        cache
-            .global
-            .insert(decoded.hash, Some(CachedGlobal::Image(texture.clone())));
-        uploaded.push(texture);
+
+    /// The next texture up; false with none left, or one refused.
+    fn next(&mut self, asset: &player_car::PlayerCarAsset) -> bool {
+        if self.failed.is_some() {
+            return false;
+        }
+        let up = if let Some((slot, alpha)) = self.own.next() {
+            let texture = &asset.textures[slot];
+            upload_rgba_image_as(
+                &texture.name,
+                texture.hash.0,
+                texture.width,
+                texture.height,
+                &texture.rgba,
+                alpha,
+            )
+            .inspect(|gpu| {
+                self.cache.own.insert(texture.hash.0, gpu.clone());
+                self.cache
+                    .own_names
+                    .insert(texture.hash.0, texture.name.clone());
+            })
+        } else if let Some((decoded, alpha)) = self.globals.next() {
+            upload_world_texture(&decoded, true, &mut UploadTiming::default())
+                .map_err(|error| format!("global texture {:08X}: {error}", decoded.hash))
+                .map(|mut texture| {
+                    texture.alpha = alpha;
+                    let texture = Rc::new(texture);
+                    self.cache
+                        .global
+                        .insert(decoded.hash, Some(CachedGlobal::Image(texture.clone())));
+                    texture
+                })
+        } else {
+            return false;
+        };
+        match up {
+            Ok(texture) => {
+                self.uploaded.push(texture);
+                true
+            }
+            Err(error) => {
+                self.failed = Some(error);
+                false
+            }
+        }
     }
-    let flat_count = flats.len();
-    for (hash, colour) in flats {
-        cache.global.insert(hash, Some(CachedGlobal::Flat(colour)));
+
+    /// Textures up for a frame's `budget_ms`, one at least; true once none
+    /// is left.
+    fn frame(&mut self, asset: &player_car::PlayerCarAsset, budget_ms: f32) -> bool {
+        let started = Instant::now();
+        let mut spent = 0.0;
+        let mut left = true;
+        while left && spent < budget_ms {
+            // One the heap refuses fails the car, as it does in `finish`'s
+            // guard: here it was outside one, and the game ended for it.
+            left = worker_guard::answer(|| Ok(self.next(asset))).unwrap_or_else(|error| {
+                self.failed = Some(error);
+                false
+            });
+            spent = started.elapsed().as_secs_f32() * 1000.0;
+        }
+        self.frames += 1;
+        self.ms += spent;
+        !left
     }
-    for hash in absent {
-        cache.global.insert(hash, None);
+
+    /// The rest up: the slots, the cache, and the global images and flats.
+    #[allow(clippy::type_complexity)]
+    fn finish(
+        mut self,
+        asset: &player_car::PlayerCarAsset,
+    ) -> Result<(Vec<Rc<GpuTexture>>, CarTextureCache, usize, usize), String> {
+        while self.next(asset) {}
+        match self.failed {
+            Some(error) => Err(error),
+            None => Ok((self.uploaded, self.cache, self.images, self.flats)),
+        }
     }
-    Ok((uploaded, images, flat_count))
 }
 
 /// Each slot's alpha out of its uploaded texture.
@@ -21159,6 +23126,9 @@ struct CareerView {
     /// the keys are its target's alone (`0x533310`'s `save+0xC08` branch,
     /// `career::task_keys`).
     task: Option<u32>,
+    /// The minimap's icons of the keys, in the order they are drawn
+    /// ([`minimap::icons`]).
+    icons: Vec<minimap::Icon>,
     /// The sponsors signed by stage (the blocks' `+0xE8`), whose races the
     /// list asks for (`0x5137C0`).
     sponsors: Vec<u32>,
@@ -21220,6 +23190,8 @@ fn build_career_view(
     sponsors: &[u32],
     outruns: &[i32],
     last_list: &[u32],
+    route_zones: &[shops::Zone],
+    icon_order: Option<&minimap::IconOrder>,
 ) -> CareerView {
     // The list's state (`career_flow::list_state`, `0x527D30`'s inputs).
     let (state, car_chosen) = career_flow::list_state(
@@ -21260,11 +23232,27 @@ fn build_career_view(
         .iter()
         .map(|(key, zone)| (career::key_type(catalogue, key), *zone))
         .collect();
+    let shown = |key: &career::Key| {
+        task.is_some() || career::key_visible(catalogue, &lists, &state, key, car_chosen)
+    };
+    let icons = minimap::icons(
+        icon_order,
+        every_key.iter().filter_map(|(key, zone)| {
+            let key_type = career::key_type(catalogue, key);
+            Some(minimap::Key {
+                key_type,
+                feature: career::MINIMAP_FEATURE[usize::from(key_type).min(16)],
+                sponsor: career::sponsor_icon(catalogue, key),
+                event: matches!(key.owner, career::Owner::Event(_)),
+                shown: shown(key),
+                zone_hash: key.zone_hash,
+                place: zone_middle(route_zones.get(*zone)?),
+            })
+        }),
+    );
     let keys = every_key
         .into_iter()
-        .filter(|(key, _)| {
-            task.is_some() || career::key_visible(catalogue, &lists, &state, key, car_chosen)
-        })
+        .filter(|(key, _)| shown(key))
         .collect::<Vec<(career::Key, usize)>>();
     CareerView {
         stage,
@@ -21280,6 +23268,7 @@ fn build_career_view(
         opening_pending,
         opening_seen,
         task,
+        icons,
         sponsors: sponsors.to_vec(),
         outruns: outruns.to_vec(),
     }
@@ -21349,12 +23338,42 @@ struct MapScreen {
     entries: Vec<MapEntry>,
     texels: Vec<[f32; 2]>,
     rows: Vec<world_map::LegendRow>,
+    /// Each marker's category crossed out of the maps
+    /// (`world_map::category_hidden`), and whether the legend's row was
+    /// crossed out since it was stepped to (its icon stays faded).
+    hidden: Vec<bool>,
+    faded: bool,
+    /// The markers in the order they are drawn, the racers' indicators in
+    /// theirs, and which of the package's objects are drawn over them all
+    /// (`minimap::IconOrder`, `minimap::over_the_car`).
+    drawn: Vec<usize>,
+    racers: [usize; minimap::MAP_POOL],
+    over: Vec<bool>,
 }
 
 impl MapScreen {
     /// The whole map, the cursor on the car and nothing picked (ours, as
     /// on the PC).
-    fn opening(car: [f32; 2], entries: Vec<MapEntry>) -> Self {
+    fn opening(
+        package: &feng::Package,
+        car: [f32; 2],
+        entries: Vec<MapEntry>,
+        map_hidden: &[u8],
+    ) -> Self {
+        // Each marker takes its kind's next indicator, from 1 (`0x4E0440`'s
+        // counters, `0x4B0670`), and stands where the package has it; one
+        // past the last is not drawn.
+        let order = minimap::IconOrder::read(package, minimap::MAP_POOL);
+        let mut taken = minimap::Taken::from(1);
+        let mut drawn: Vec<(u8, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let feature = career::MINIMAP_FEATURE[usize::from(entry.key_type).min(16)];
+                Some((order.rank(feature, taken.next(feature))?, index))
+            })
+            .collect();
+        drawn.sort_unstable();
         let texels = entries.iter().map(|entry| entry.texel).collect();
         let rows = world_map::legend(
             &entries
@@ -21370,9 +23389,17 @@ impl MapScreen {
             selected: None,
             category: None,
             opened: Instant::now(),
+            hidden: entries
+                .iter()
+                .map(|entry| world_map::key_hidden(map_hidden, entry.key_type))
+                .collect(),
+            faded: false,
             entries,
             texels,
             rows,
+            drawn: drawn.into_iter().map(|(_, index)| index).collect(),
+            racers: order.racers(),
+            over: minimap::over_the_car(package),
         }
     }
 }
@@ -21466,7 +23493,7 @@ fn load_player_car(
     name: &str,
     index: u32,
     globalb: Option<&[u8]>,
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
     glass: Option<[u8; 3]>,
     fitted: &dyn Fn(&car_body::Fitted, &car_body::Catalogue) -> Option<car_upgrades::Fitted>,
     body: &dyn Fn(&car_body::Catalogue) -> car_body::Fitted,
@@ -21488,7 +23515,7 @@ fn load_player_car(
         looks,
         racer,
     )?;
-    finish_player_car(prepared, globalb, global_texture_bytes, glass)
+    finish_player_car(prepared, None, globalb, global_texture_bytes, glass)
 }
 
 /// A car's load up to its GPU work, [`load_player_car`]'s first half: its
@@ -21615,8 +23642,9 @@ fn prepare_player_car(
 /// it builds them here first.
 fn finish_player_car(
     prepared: PreparedCar,
+    uploading: Option<PlannedUpload>,
     globalb: Option<&[u8]>,
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
     glass: Option<[u8; 3]>,
 ) -> Result<PlayerCar, String> {
     let PreparedCar {
@@ -21649,15 +23677,19 @@ fn finish_player_car(
             parts,
             ms,
         }) => {
-            let (gpu, images, flats) =
-                upload_planned_textures(&asset, textures, &mut texture_cache)?;
+            let uploading = uploading.unwrap_or_else(|| PlannedUpload::new(textures));
+            let (frames, before_ms) = (uploading.frames, uploading.ms);
+            let (gpu, cache, images, flats) = uploading.finish(&asset)?;
+            texture_cache = cache;
             (
                 gpu,
                 images,
                 flats,
                 parts,
                 lap_ms(),
-                format!("off the main thread {ms:.0} ms"),
+                format!(
+                    "off the main thread {ms:.0} ms, textures {before_ms:.0} ms over {frames} frames before"
+                ),
             )
         }
         None => {
@@ -21724,6 +23756,10 @@ fn finish_player_car(
     let ground_offset = ground_offset_of(&asset.handling);
     let views = globalb.and_then(|bytes| car_camera::Views::find(bytes, name));
     let damage = car_damage_of(&asset);
+    // A racer's goes whole, off this thread ([`RacerLeftovers`]).
+    if !racer {
+        asset.let_go_uploaded();
+    }
     let finish_laps = format!(
         "textures {textures_ms:.0} ms ({} on the GPU), parts built {built}, buffers {buffers_ms:.0} ms, levels {levels_ms:.0} ms, light {light_ms:.0} ms, views and damage {:.0} ms",
         gpu_textures.len(),
@@ -21762,6 +23798,7 @@ fn finish_player_car(
         career_slot: None,
         damage,
         neon_written: car_neon::Written::default(),
+        model_owed: owed::Owed::default(),
     })
 }
 
@@ -21775,7 +23812,7 @@ fn load_opponent_car(
     name: &str,
     index: u32,
     globalb: Option<&[u8]>,
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
     glass: Option<[u8; 3]>,
     shop: Option<&car_upgrades::Shop>,
     profile: usize,
@@ -21800,19 +23837,19 @@ fn load_opponent_car(
         fitted,
         look,
         looks,
+        glass,
         None,
     )?;
     finish_opponent_car(
         prepared,
+        None,
         globalb,
         global_texture_bytes,
         glass,
-        shop,
-        profile,
-        race_mode,
         specialties,
         look,
     )
+    .map(|(car, _)| car)
 }
 
 /// [`load_opponent_car`]'s first half, plain data a worker can make: its
@@ -21831,7 +23868,8 @@ fn prepare_opponent_car(
     fitted: Option<&[usize]>,
     look: Option<&racer_dress::Look>,
     looks: (u8, u8),
-    build: Option<(&[Vec<u8>], Option<[u8; 3]>)>,
+    glass: Option<[u8; 3]>,
+    build: Option<&[region_cook::Pack]>,
 ) -> Result<PreparedOpponent, String> {
     // Its parts: a career race's by its slot's selector (R4's constructor,
     // `career_field::opponent_parts`, item 180); a test run's the nitrous
@@ -21872,50 +23910,19 @@ fn prepare_opponent_car(
     // Its textures and parts built here too, where a worker runs it (item
     // 160's freezes: free roam's racers' main-thread half was 240 to 470 ms
     // a racer, the most of it this build).
-    if let Some((packs, glass)) = build {
+    if let Some(packs) = build {
         prepared.build = Some(build_car_off_gpu(&mut prepared.asset, packs, glass, true)?);
     }
-    Ok(PreparedOpponent {
-        car: prepared,
-        parts,
-    })
-}
-
-/// An opponent's car up to its GPU work ([`prepare_player_car`]) and the
-/// parts it was built with.
-struct PreparedOpponent {
-    car: PreparedCar,
-    parts: [bool; car_upgrades::PART_COUNT],
-}
-
-/// [`load_opponent_car`]'s second half on the main thread: the car on the
-/// GPU ([`finish_player_car`]), its record, neon and purge.
-#[allow(clippy::too_many_arguments)]
-fn finish_opponent_car(
-    prepared: PreparedOpponent,
-    globalb: Option<&[u8]>,
-    global_texture_bytes: &[Vec<u8>],
-    glass: Option<[u8; 3]>,
-    shop: Option<&car_upgrades::Shop>,
-    profile: usize,
-    race_mode: Option<test_track::Mode>,
-    specialties: Option<&car_specialties::Catalogue>,
-    look: Option<&racer_dress::Look>,
-) -> Result<OpponentCar, String> {
-    let PreparedOpponent { car, parts } = prepared;
-    let mut car = finish_player_car(car, globalb, global_texture_bytes, glass)?;
     let record_started = Instant::now();
-    let name = car.name.clone();
-    let name = name.as_str();
-    car.source.release_caches();
+    prepared.source.release_caches();
     let look_line = {
-        let catalogue = &car.asset.body_catalogue;
+        let catalogue = &prepared.asset.body_catalogue;
         format!(
             "body {}, {} not on the car, {} carbon fibre as its painted twin, decals {} triangles",
-            car.asset.body.summary(catalogue),
+            prepared.asset.body.summary(catalogue),
             look.map_or(0, |look| look.fitted(catalogue).1),
             look.map_or(0, |look| look.carbon),
-            car.asset.decal_model.len(),
+            prepared.asset.decal_model.len(),
         )
     };
     // Its record as the race builds it (`0x5B4DC0`): its parts (a race's
@@ -21934,11 +23941,60 @@ fn finish_opponent_car(
                     .map(<[u8]>::to_vec)
             })
     });
-    let record_ms = record_started.elapsed().as_secs_f32() * 1000.0;
+    Ok(PreparedOpponent {
+        spots: racer_colour::Spots::of(&prepared.asset, glass),
+        car: prepared,
+        record,
+        look_line,
+        record_ms: record_started.elapsed().as_secs_f32() * 1000.0,
+    })
+}
+
+/// An opponent's car up to its GPU work ([`prepare_player_car`]), its
+/// record with its parts and the race mode's changes, its look's line and
+/// the spots its colours are taken at (`racer_colour`).
+struct PreparedOpponent {
+    car: PreparedCar,
+    record: Option<Vec<u8>>,
+    look_line: String,
+    spots: racer_colour::Spots,
+    /// How long the last three took, ms.
+    record_ms: f32,
+}
+
+/// What an opponent's car no longer needs once it is lean
+/// ([`OpponentCar::lean`]): its model, its textures' texels and what its
+/// parts were read from. Letting it go was 20 of a racer's 50 ms on the main
+/// thread, so free roam's worker, which made it, lets it go (item 62).
+struct RacerLeftovers {
+    _asset: player_car::PlayerCarAsset,
+    _source: player_car::CarSource,
+}
+
+/// [`load_opponent_car`]'s second half on the main thread: the car on the
+/// GPU ([`finish_player_car`]), its neon and purge; what it no longer needs
+/// beside it.
+fn finish_opponent_car(
+    prepared: PreparedOpponent,
+    uploading: Option<PlannedUpload>,
+    globalb: Option<&[u8]>,
+    global_texture_bytes: &[region_cook::Pack],
+    glass: Option<[u8; 3]>,
+    specialties: Option<&car_specialties::Catalogue>,
+    look: Option<&racer_dress::Look>,
+) -> Result<(OpponentCar, RacerLeftovers), String> {
+    let PreparedOpponent {
+        car,
+        record,
+        look_line,
+        spots,
+        record_ms,
+    } = prepared;
+    let car = finish_player_car(car, uploading, globalb, global_texture_bytes, glass)?;
     let lean_started = Instant::now();
-    let mut opponent = OpponentCar::lean(car, record);
+    let (mut opponent, leftovers) = OpponentCar::lean(car, record, spots);
     opponent.finish_laps = format!(
-        "{}, record {record_ms:.0} ms, lean {:.0} ms",
+        "{}, record off the main thread {record_ms:.0} ms, lean {:.0} ms",
         opponent.finish_laps,
         lean_started.elapsed().as_secs_f32() * 1000.0,
     );
@@ -21973,8 +24029,12 @@ fn finish_opponent_car(
         ),
         None => format!("{look_line}, purge {purge_name}"),
     };
-    Ok(opponent)
+    Ok((opponent, leftovers))
 }
+
+/// How long free roam's racers' textures go up for in a frame, ms, one at
+/// least (ours: they are drawn only once every racer is loaded).
+const RACER_TEXTURES_MS: f32 = 2.0;
 
 /// What [`prepare_racer`] reads: the boot's own, or what the free-roam
 /// worker parsed for itself ([`spawn_free_roam_racers`]).
@@ -21994,7 +24054,7 @@ struct RacerInputs<'a> {
     specialties: Option<&'a car_specialties::Catalogue>,
     /// The global texture packs and the glass's colour, with which the
     /// racer's textures and parts are built where it is prepared.
-    packs: Option<&'a [Vec<u8>]>,
+    packs: Option<&'a [region_cook::Pack]>,
     glass: Option<[u8; 3]>,
 }
 
@@ -22012,6 +24072,9 @@ struct RacerPrep {
     /// Its engine's AEMS bank, read and parsed with the car (item 160's
     /// freezes: the card read was most of each racer's main-thread time).
     engine_bank: Option<aems::Layer>,
+    /// Its fitted parts and its rating with them.
+    perf_parts: [bool; car_upgrades::PART_COUNT],
+    rated: Option<car_ratings::Readouts>,
     /// How long this half took, ms.
     prepared_ms: f32,
 }
@@ -22145,12 +24208,27 @@ fn prepare_racer(
         fitted.as_deref(),
         dressed.as_ref().map(|(look, _, _)| look),
         dressed.as_ref().map_or((0, 0), |&(_, looks, _)| looks),
-        inputs.packs.map(|packs| (packs, inputs.glass)),
+        inputs.glass,
+        inputs.packs,
     );
     let engine_bank = car
         .as_ref()
         .ok()
         .and_then(|_| racer_engine_bank(pick.model as u32, fitted.as_deref()));
+    let mut perf_parts = [false; car_upgrades::PART_COUNT];
+    for &part in fitted.as_deref().unwrap_or_default() {
+        if let Some(on) = perf_parts.get_mut(part) {
+            *on = true;
+        }
+    }
+    let rated = perf_readouts(
+        inputs.globalb,
+        inputs.shop,
+        inputs.normalisers,
+        &pick.car,
+        perf_parts,
+        None,
+    );
     RacerPrep {
         pick: pick.clone(),
         ambient,
@@ -22159,6 +24237,8 @@ fn prepare_racer(
         dressed,
         car,
         engine_bank,
+        perf_parts,
+        rated,
         prepared_ms: started.elapsed().as_secs_f32() * 1000.0,
     }
 }
@@ -22166,16 +24246,73 @@ fn prepare_racer(
 /// Free roam's racers' worker as the main thread holds it (item 193):
 /// nothing parsed or prepared until it is asked, one racer a request.
 struct RacerWorker {
-    /// Each racer prepared; None for one let go because racers stopped
-    /// being wanted while it was made.
-    racers: std::sync::mpsc::Receiver<Option<RacerPrep>>,
-    /// One racer asked for.
-    ask: std::sync::mpsc::Sender<()>,
+    /// Each racer prepared, or why not.
+    racers: std::sync::mpsc::Receiver<RacerAnswer>,
+    ask: std::sync::mpsc::Sender<RacerAsk>,
     /// Racers not wanted: a shop, the crib, a door or the boot's veil.
     hold: Arc<AtomicBool>,
     /// A racer asked for and not handed over yet.
     asked: bool,
+    /// The earliest the next is asked for, after one the heap had no room
+    /// for ([`RACER_RETRY`]).
+    again: Option<Instant>,
+    /// Since when the next one waits for the city ([`RACER_CITY`]).
+    waits: Option<Instant>,
+    /// Asks in a row the heap had no room for ([`RACER_REFUSALS`]).
+    refused: usize,
 }
+
+/// What the main thread tells free roam's worker.
+enum RacerAsk {
+    /// Make the next racer.
+    Racer,
+    /// What the last one finished no longer needs, 17 to 20 MiB of the heap:
+    /// let go there, the freeing off the frame.
+    Leftovers(Box<RacerLeftovers>),
+}
+
+/// The next ask for a racer, the leftovers before it let go: false once the
+/// main thread has gone.
+fn racer_asked(asks: &std::sync::mpsc::Receiver<RacerAsk>) -> bool {
+    loop {
+        match asks.recv() {
+            Ok(RacerAsk::Racer) => return true,
+            Ok(RacerAsk::Leftovers(leftovers)) => drop(leftovers),
+            Err(_) => return false,
+        }
+    }
+}
+
+/// What free roam's worker answers an ask with.
+enum RacerAnswer {
+    Made(Box<RacerPrep>),
+    /// Racers stopped being wanted while it was made: let go, and the same
+    /// one made whole at the next ask. How far into it, ms.
+    LetGo(f32),
+    /// The heap has not the room a racer takes ([`heap_room::RACER`]): none
+    /// begun, or the one begun let go where the heap refused it, its words.
+    NoRoom(Option<String>),
+    /// This one cannot be made, for another reason: the next pick's turn.
+    Failed(String),
+}
+
+/// How long free roam's worker is left alone after a racer the heap had no
+/// room for (ours).
+const RACER_RETRY: Duration = Duration::from_secs(10);
+
+/// The longest a racer waits for the city round the car to be in before it
+/// is asked for (ours, item 193): both at once met the heap's end in run
+/// 0438. A car driven fast enough keeps the city loading; the racer comes
+/// then all the same.
+const RACER_CITY: Duration = Duration::from_secs(15);
+
+/// The refusals in a row after which free roam goes on with the racers it
+/// has: they stand unplaced until the last one wanted is loaded (ours).
+const RACER_REFUSALS: usize = 3;
+
+/// The longest a shop's door waits for a racer under way to be let go, and
+/// only where the heap has no room for the set beside it (ours).
+const RACER_LET_GO: Duration = Duration::from_secs(5);
 
 /// Free roam's racers' first halves on a worker of their own (ours,
 /// `tools/research-race-load/REPORT.md` 4.4a): it parses what
@@ -22193,11 +24330,11 @@ fn spawn_free_roam_racers(
     nitrous: usize,
     profile: usize,
     race_mode: Option<test_track::Mode>,
-    packs: Arc<Vec<Vec<u8>>>,
+    packs: Arc<Vec<region_cook::Pack>>,
     glass: Option<[u8; 3]>,
 ) -> Option<RacerWorker> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let (ask, asks) = std::sync::mpsc::channel::<()>();
+    let (ask, asks) = std::sync::mpsc::channel::<RacerAsk>();
     let hold = Arc::new(AtomicBool::new(true));
     let held = Arc::clone(&hold);
     thread::Builder::new()
@@ -22210,8 +24347,10 @@ fn spawn_free_roam_racers(
                 RACER_LIGHT_PRIORITY,
                 SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2,
             );
+            // Each stage of a car's load asks whether it is still wanted.
+            player_car::load_hold::under(Arc::clone(&held));
             // Nothing parsed before the first ask.
-            if asks.recv().is_err() {
+            if !racer_asked(&asks) {
                 return;
             }
             let mut asked = true;
@@ -22244,23 +24383,52 @@ fn spawn_free_roam_racers(
             };
             let mut next = 0;
             while next < picks.len() {
-                if !asked && asks.recv().is_err() {
+                if !asked && !racer_asked(&asks) {
                     break;
                 }
                 asked = false;
-                // Not wanted any more: none made, or the one made let go,
-                // and the same pick made again at the next ask.
-                let prep = (!held.load(Ordering::Acquire))
-                    .then(|| prepare_racer(&inputs, &picks[next], true, None))
-                    .filter(|_| !held.load(Ordering::Acquire));
-                let made = prep.is_some();
-                if sender.send(prep).is_err() {
+                // Not wanted any more: none made, or the one made let go
+                // where it stands, and the same pick made again at the next
+                // ask.
+                let started = Instant::now();
+                let answer = if held.load(Ordering::Acquire) {
+                    RacerAnswer::LetGo(0.0)
+                } else if !heap_room::spare_in(
+                    heap_room::RACER + heap_room::CITY,
+                    heap_room::TEXTURE,
+                ) {
+                    RacerAnswer::NoRoom(None)
+                } else {
+                    // An allocation refused on the way is no room either, a
+                    // file's too: the racer let go, and asked for again.
+                    let prep = worker_guard::answer(|| {
+                        Ok(Box::new(prepare_racer(&inputs, &picks[next], true, None)))
+                    });
+                    let let_go = player_car::load_hold::take_let_go();
+                    let refused = |error: &String| stream_errors::is_allocation_failure(error);
+                    match prep {
+                        Err(error) if refused(&error) => RacerAnswer::NoRoom(Some(error)),
+                        Err(error) => RacerAnswer::Failed(error),
+                        Ok(prep) if let_go || held.load(Ordering::Acquire) => {
+                            drop(prep);
+                            RacerAnswer::LetGo(started.elapsed().as_secs_f32() * 1000.0)
+                        }
+                        Ok(prep) => match prep.car.as_ref().err().filter(|error| refused(error)) {
+                            Some(error) => RacerAnswer::NoRoom(Some(error.clone())),
+                            None => RacerAnswer::Made(prep),
+                        },
+                    }
+                };
+                let made = matches!(answer, RacerAnswer::Made(_) | RacerAnswer::Failed(_));
+                if sender.send(answer).is_err() {
                     break;
                 }
                 if made {
                     next += 1;
                 }
             }
+            // The last one's leftovers, until the main thread lets go.
+            while racer_asked(&asks) {}
         })
         .ok()?;
     Some(RacerWorker {
@@ -22268,6 +24436,9 @@ fn spawn_free_roam_racers(
         ask,
         hold,
         asked: false,
+        again: None,
+        waits: None,
+        refused: 0,
     })
 }
 
@@ -22282,7 +24453,7 @@ fn load_lot_car(
     index: u32,
     kept: Option<&savegame::CarSave>,
     globalb: Option<&[u8]>,
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
     glass: Option<[u8; 3]>,
     shop: Option<&car_upgrades::Shop>,
     profile: usize,
@@ -22329,16 +24500,15 @@ fn repaint_player_car(
     player: &mut PlayerCar,
     paint: Option<u32>,
     paints: Option<&car_paint::Catalogue>,
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
     glass: Option<[u8; 3]>,
 ) -> Result<f32, String> {
     player
         .source
         .set_paint(paint.and_then(|hash| paints?.find(hash)));
-    let body = player.asset.body;
-    let ms = rebuild_player_model(player, body, global_texture_bytes, glass)?;
     player.paint_shown = paint;
-    Ok(ms)
+    let body = player.asset.body;
+    rebuild_player_model(player, body, global_texture_bytes, glass)
 }
 
 /// Whether the car's wheels stand off the track its handling was built on:
@@ -22354,10 +24524,45 @@ fn track_changed(asset: &player_car::PlayerCarAsset, config: &vita_vehicle::Vehi
         })
 }
 
+///
+/// The new model is whole before the old one goes, so an allocation the heap
+/// refuses on the way leaves the car as it was (run 0449: the eighth spinner
+/// tried on ended the game). Once more then with the files the previews
+/// keep let go, and an error after that.
 fn rebuild_player_model(
     player: &mut PlayerCar,
     body: car_body::Fitted,
-    global_texture_bytes: &[Vec<u8>],
+    global_texture_bytes: &[region_cook::Pack],
+    glass: Option<[u8; 3]>,
+) -> Result<f32, String> {
+    // A rim the heap had no room to read leaves the stock wheel on a model
+    // that is otherwise built: refused as well.
+    let refused = |player: &PlayerCar, built: &Result<f32, String>| {
+        built
+            .as_ref()
+            .err()
+            .or(player.asset.rim_error.as_ref().filter(|_| built.is_ok()))
+            .is_some_and(|error| stream_errors::is_allocation_failure(error))
+    };
+    let mut built =
+        worker_guard::answer(|| rebuild_model(player, body, global_texture_bytes, glass));
+    if refused(player, &built) {
+        player.source.release_caches();
+        built = worker_guard::answer(|| rebuild_model(player, body, global_texture_bytes, glass));
+    }
+    // Refused twice, it is owed: what the car wears is set already.
+    if refused(player, &built) {
+        player.model_owed.refused(Instant::now());
+    } else {
+        player.model_owed.settled();
+    }
+    built
+}
+
+fn rebuild_model(
+    player: &mut PlayerCar,
+    body: car_body::Fitted,
+    global_texture_bytes: &[region_cook::Pack],
     glass: Option<[u8; 3]>,
 ) -> Result<f32, String> {
     let started = Instant::now();
@@ -22368,18 +24573,25 @@ fn rebuild_player_model(
         car_gpu_textures(&mut asset, &mut player.texture_cache, global_texture_bytes)?;
     let (retained, light_meshes) = build_retained_car(&asset, &gpu_textures, glass)?;
     let light_size = light_meshes.size();
+    let damage = car_damage_of(&asset);
+    // The hull a body part names (`0x61C320`): chosen again with the body.
+    let contact = player
+        .contact
+        .as_ref()
+        .map(|world| contact_world_with(&player.source, &body, &player.name, world.rigid));
     let light_worker = start_car_light_worker(light_meshes, CAR_LIGHT_PRIORITY)?;
-    // The GPU may still be drawing the old model.
+    asset.let_go_uploaded();
+    // Nothing from here on asks the heap: the new model goes in whole. The
+    // GPU may still be drawing the old one.
     wait_gpu();
     player.asset = asset;
     player.gpu_textures = gpu_textures;
     player.retained = retained;
     player.light_worker = light_worker;
     player.light_size = light_size;
-    player.damage = car_damage_of(&player.asset);
-    // The hull a body part names (`0x61C320`): chosen again with the body.
-    if let Some(rigid) = player.contact.as_ref().map(|world| world.rigid) {
-        player.contact = contact_world_with(&player.source, &body, &player.name, rigid);
+    player.damage = damage;
+    if let Some(contact) = contact {
+        player.contact = contact;
     }
     Ok(started.elapsed().as_secs_f32() * 1000.0)
 }
@@ -22450,17 +24662,19 @@ struct CarBuild {
 /// bound as it goes; `racer` adds the B, C and D levels.
 fn build_car_off_gpu(
     asset: &mut player_car::PlayerCarAsset,
-    packs: &[Vec<u8>],
+    packs: &[region_cook::Pack],
     glass: Option<[u8; 3]>,
     racer: bool,
 ) -> Result<CarBuild, String> {
     let started = Instant::now();
     let textures = plan_car_textures(asset, packs);
+    player_car::load_hold::check()?;
     let alphas = textures.alphas();
     let mut parts = prepare_retained_car(asset, &alphas, glass)?;
     if racer {
         prepare_racer_levels(asset, &alphas, glass, &mut parts);
     }
+    player_car::load_hold::check()?;
     Ok(CarBuild {
         textures,
         parts,
@@ -22503,6 +24717,7 @@ fn prepare_retained_car(
         if triangles.is_empty() && !always {
             return Ok(());
         }
+        player_car::load_hold::check()?;
         parts.push(prepare_lit_car_part(
             kind,
             triangles,
@@ -22604,7 +24819,7 @@ fn prepare_racer_levels(
                         mode: car_light::LightMode,
                         blended: bool|
          -> bool {
-            if triangles.is_empty() {
+            if triangles.is_empty() || player_car::load_hold::check().is_err() {
                 return false;
             }
             match prepare_lit_car_part(
@@ -22980,14 +25195,13 @@ fn upload_lit_car_part(part: PreparedLitPart) -> Result<(RetainedWorld, CarPartL
         first += count;
     }
     if first > 0 {
-        world.glass_lights = GpuVertexBuffer::from_slice(&vec![0u32; first])?;
-        world.glass_speculars = GpuVertexBuffer::from_slice(&vec![0u32; first])?;
+        world.glass_lights = GpuVertexBuffer::zeroed(first * mem::size_of::<u32>())?;
+        world.glass_speculars = GpuVertexBuffer::zeroed(first * mem::size_of::<u32>())?;
     }
     // Zero specular until the first pass: one word a textured vertex; and
     // no environment for the per-pixel pass, two words.
-    let textured_slots = world.lights.bytes / mem::size_of::<u32>();
-    world.speculars = GpuVertexBuffer::from_slice(&vec![0u32; textured_slots])?;
-    world.envmap = GpuVertexBuffer::from_slice(&vec![0u32; 2 * textured_slots])?;
+    world.speculars = GpuVertexBuffer::zeroed(world.lights.bytes)?;
+    world.envmap = GpuVertexBuffer::zeroed(2 * world.lights.bytes)?;
     Ok((world, light))
 }
 
@@ -23077,16 +25291,13 @@ const DEV_OVERLAY_MAX_TRIANGLES: usize = 9_000;
 /// developer view - which tints batches - was blind to precisely the geometry
 /// it was built to find, and the first hardware run with it reported "no weird
 /// collisions visible in the dev views". This builds the missing half instead.
-fn build_original_collision_overlay(
+fn build_original_collision_overlay<'a>(
     draw: &mut Vec<FrameTri>,
-    triangles: &[PhysicsTri],
+    triangles: impl Iterator<Item = &'a PhysicsTri>,
     camera: ChaseCamera,
 ) {
     let range_squared = DEV_OVERLAY_RANGE_METRES * DEV_OVERLAY_RANGE_METRES;
-    for triangle in triangles
-        .iter()
-        .filter(|triangle| triangle.original_collision)
-    {
+    for triangle in triangles.filter(|triangle| triangle.original_collision) {
         if draw.len() >= DEV_OVERLAY_MAX_TRIANGLES {
             break;
         }
@@ -23111,8 +25322,7 @@ fn build_original_collision_overlay(
 }
 
 fn consider_wheel_triangle(
-    triangles: &[PhysicsTri],
-    drive_surface_grid: &DriveSurfaceGrid,
+    triangles: &(impl Triangles + ?Sized),
     triangle: usize,
     point: [f32; 2],
     reference: f32,
@@ -23149,7 +25359,7 @@ fn consider_wheel_triangle(
         stats.rejected_below = stats.rejected_below.saturating_add(1);
         return;
     }
-    let normal = drive_surface_grid.normals[triangle];
+    let normal = normalize(triangle_normal(source));
     // Original collision admits authored ramps down to this same cutoff.
     // Rejecting them here at .45 made steep faces exist in the support grid
     // yet disappear under the wheels, notably on the G37 uphill run.
@@ -23433,7 +25643,7 @@ impl ai_mellow::Ground for WorldGround<'_> {
 }
 
 fn wheel_contact_heights(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     drive_surface_grid: &DriveSurfaceGrid,
     position: [f32; 2],
     vehicle: &vita_vehicle::VehicleState,
@@ -23464,7 +25674,6 @@ fn wheel_contact_heights(
         if let Some(old) = previous {
             consider_wheel_triangle(
                 triangles,
-                drive_surface_grid,
                 old.triangle,
                 point,
                 reference,
@@ -23475,46 +25684,10 @@ fn wheel_contact_heights(
             );
         }
 
-        if let Some(indices) = drive_surface_grid.cells.get(&(cell_x, cell_y)) {
-            for &triangle in indices {
-                if previous.is_none_or(|old| old.triangle != triangle) {
-                    consider_wheel_triangle(
-                        triangles,
-                        drive_surface_grid,
-                        triangle,
-                        point,
-                        reference,
-                        previous,
-                        &mut selected,
-                        &mut top,
-                        stats,
-                    );
-                }
-            }
-        }
-        let coarse_cell = region_geometry::coarse_cell(point);
-        if let Some(indices) = drive_surface_grid.coarse_cells.get(&coarse_cell) {
-            for &triangle in indices {
-                if previous.is_none_or(|old| old.triangle != triangle) {
-                    consider_wheel_triangle(
-                        triangles,
-                        drive_surface_grid,
-                        triangle,
-                        point,
-                        reference,
-                        previous,
-                        &mut selected,
-                        &mut top,
-                        stats,
-                    );
-                }
-            }
-        }
-        for &triangle in &drive_surface_grid.global_triangles {
+        for triangle in drive_surface_grid.at(point) {
             if previous.is_none_or(|old| old.triangle != triangle) {
                 consider_wheel_triangle(
                     triangles,
-                    drive_surface_grid,
                     triangle,
                     point,
                     reference,
@@ -23547,21 +25720,18 @@ fn wheel_contact_heights(
                     if nearby_x == cell_x && nearby_y == cell_y {
                         continue;
                     }
-                    if let Some(indices) = drive_surface_grid.cells.get(&(nearby_x, nearby_y)) {
-                        for &triangle in indices {
-                            if previous.is_none_or(|old| old.triangle != triangle) {
-                                consider_wheel_triangle(
-                                    triangles,
-                                    drive_surface_grid,
-                                    triangle,
-                                    point,
-                                    reference,
-                                    previous,
-                                    &mut selected,
-                                    &mut top,
-                                    stats,
-                                );
-                            }
+                    for triangle in drive_surface_grid.in_fine_cell((nearby_x, nearby_y)) {
+                        if previous.is_none_or(|old| old.triangle != triangle) {
+                            consider_wheel_triangle(
+                                triangles,
+                                triangle,
+                                point,
+                                reference,
+                                previous,
+                                &mut selected,
+                                &mut top,
+                                stats,
+                            );
                         }
                     }
                 }
@@ -23762,8 +25932,8 @@ fn start_cooked_writer() -> Result<CookedWriter, String> {
 }
 
 /// One persistent loader thread for the whole session. It reads cooked
-/// records, cooks the ones that are missing, and merges physics; nothing it
-/// does touches GXM.
+/// records, cooks the ones that are missing, and indexes their physics;
+/// nothing it does touches GXM.
 #[allow(clippy::too_many_arguments)]
 fn start_record_worker(
     stream_path: &'static str,
@@ -23772,7 +25942,8 @@ fn start_record_worker(
     supplemental_index: Arc<vita_supplements::VitaSupplementIndex>,
     y0_bytes: Arc<Vec<u8>>,
     auxiliary_asset_bytes: Arc<Vec<Vec<u8>>>,
-    global_texture_bytes: Arc<Vec<Vec<u8>>>,
+    banks_whole: bool,
+    global_texture_bytes: Arc<Vec<region_cook::Pack>>,
     fingerprint: u64,
     writer: CookedWriter,
     cook_on_device: Arc<AtomicBool>,
@@ -23795,6 +25966,7 @@ fn start_record_worker(
                     SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2,
                 )
             };
+            note_thread_placement("record-worker", placement);
             let _ = result_sender.send(RecordResult::Placement(placement));
             let auxiliary_inputs = auxiliary_asset_bytes
                 .iter()
@@ -23802,7 +25974,7 @@ fn start_record_worker(
                 .collect::<Vec<_>>();
             let global_inputs = global_texture_bytes
                 .iter()
-                .map(|bytes| bytes.as_slice())
+                .map(|bytes| &bytes[..])
                 .collect::<Vec<_>>();
             let mut loader = record_residency::Loader {
                 inputs: region_cook::PrepareInputs {
@@ -23819,6 +25991,7 @@ fn start_record_worker(
                     barriers: barriers.as_ref().as_ref(),
                     visible: visible.as_ref().as_ref(),
                 },
+                banks_whole,
                 fingerprint,
                 cache_directory: record_cook::COOKED_RECORD_DIRECTORY,
                 cooked_by: CookedBy::Vita,
@@ -23832,19 +26005,14 @@ fn start_record_worker(
             let mut kept_read = record_residency::kept_read_buffer();
             while let Ok(job) = job_receiver.recv() {
                 let result = match job {
+                    // A panic is a failed load, asked again as any
+                    // (`worker_guard`): the world goes on loading.
                     RecordJob::Load(request) => RecordResult::Loaded(
-                        loader.load_with(request, &mut write, &mut kept_read),
+                        worker_guard::answer(|| {
+                            loader.load_with(request, &mut write, &mut kept_read)
+                        }),
                         request,
                     ),
-                    RecordJob::Merge(mut world, parts) => {
-                        RecordResult::Merged(match world.update(&parts) {
-                            Ok(()) => Ok(world),
-                            Err(error) => {
-                                world.clear();
-                                Err((world, error))
-                            }
-                        })
-                    }
                     RecordJob::Barriers(on) => {
                         loader.barriers_on = on;
                         continue;
@@ -23920,15 +26088,15 @@ fn upload_record_textures(
     Ok((reused, owned_bytes))
 }
 
-/// A record's physics as the merge takes it.
+/// The resident records' physics as the world the contact code reads takes
+/// them.
 fn physics_parts(records: &[ResidentRecord]) -> Vec<record_residency::PhysicsPart> {
     records
         .iter()
         .filter_map(|resident| {
             Some(record_residency::PhysicsPart {
                 record: resident.record,
-                triangles: Arc::clone(resident.physics.as_ref()?),
-                names: Arc::clone(resident.names.as_ref()?),
+                physics: Arc::clone(resident.physics.as_ref()?),
             })
         })
         .collect()
@@ -23951,16 +26119,22 @@ fn main() {
     vita_runlog::install_panic_hook();
     // An allocation Rust cannot meet aborts on whichever thread asked: its
     // size goes to the log and `oom.txt` first (run 0244's record worker
-    // left only the system's TTY line).
+    // left only the system's TTY line). Inside a job that can be let go it is
+    // the job's failure instead (`worker_guard`, runs 0438 and 0449).
+    worker_guard::keep_words();
     std::alloc::set_alloc_error_hook(|layout| {
-        vita_runlog::last_resort(
-            "oom",
-            &format!(
-                "memory allocation of {} bytes failed on {}",
-                layout.size(),
-                thread::current().name().unwrap_or("a thread")
-            ),
+        worker_guard::refused(layout.size());
+        if !worker_guard::last_words(unsafe { nfsu2_current_thread() }) {
+            return;
+        }
+        let line = format!(
+            "memory allocation of {} bytes failed on {}",
+            layout.size(),
+            thread::current().name().unwrap_or("a thread")
         );
+        vita_runlog::last_resort("oom", &line);
+        // And the heap it failed in, once the line above is safe.
+        vita_runlog::last_resort("oom", &format!("{line}; {}", heap_summary()));
     });
     // The saves whole before anything reads them (`save_file`): the
     // settings, then once the profile is known its career and the rest.
@@ -24023,6 +26197,11 @@ fn main() {
     // sound and loader thread places itself on cores 1 and 2, so the frame
     // never migrates or shares its core with them.
     place_thread("main", 0, SCE_KERNEL_CPU_MASK_USER_0);
+    // From here the main thread lifts whoever holds the heap it waits for
+    // (`vita_heap_lock.c`, item 62).
+    unsafe { nfsu2_heap_lock_main() };
+    // The heap's last room, first of all in it.
+    unsafe { nfsu2_heap_keep_room() };
     // What this start is for (item 80): a Test Run's track in Region G, the
     // way back from one, or, with no request, Bayview as always. Read and
     // removed at once, so a start that fails cannot repeat itself.
@@ -24060,7 +26239,8 @@ fn main() {
     }
     // `0x85BA67` (`race_pause`): a career race started from the crib's
     // World Map, read by the race's start and cleared, as every race start
-    // `0x5322E0` clears it.
+    // `0x5322E0` clears it. Such a race pays nothing and has no outro
+    // (`career_race::pays`, `career_race::plays_outro`).
     let mut race_from_map = CARRIED
         .lock()
         .map_or(false, |mut carried| std::mem::take(&mut carried.world_map))
@@ -24072,6 +26252,11 @@ fn main() {
         Some(boot_request::Request::QuickRace { .. }) => lan_race_resume(&mut runlog),
         _ => None,
     };
+    // Whether it is an outrun (`lan_outrun`): a race on free roam's roads,
+    // with no route, laps or finish, its results the host's judge's.
+    let lan_outruns = lan_race
+        .as_ref()
+        .is_some_and(|lan| lan.carry.room.settings.mode == net_session::MODE_OUTRUN);
     // The heap at each boot stage, where the crib's 139 MiB comes from (item 193).
     runlog.event("memory", &free_memory_message("boot_request"));
     // A career race (N4, `career_race`): its event's track and the region
@@ -24224,6 +26409,7 @@ fn main() {
         None if test_setup.is_some() || dyno_boot.is_some() => &track_region::TEST_TRACKS,
         None => &track_region::BAYVIEW,
     };
+    let _ = START_REGION.set(region);
     // Its anchor: the `ForwardStartLine` marker and its heading, for the
     // start and for the scene (`dyno::anchor`).
     let dyno_anchor = dyno_boot.and_then(|_| {
@@ -24352,9 +26538,7 @@ fn main() {
     );
 
     if vita2d_result < 0 {
-        loop {
-            thread::sleep(Duration::from_secs(1));
-        }
+        fatal(&format!("VITA2D START FAIL 0x{:08X}", vita2d_result as u32));
     }
 
     unsafe {
@@ -24442,6 +26626,8 @@ fn main() {
         shader_programs::WORLD_FOG_FRAGMENT,
         shader_programs::POOL_LIT_VERTEX,
         shader_programs::POOL_CUTOUT_FRAGMENT,
+        shader_programs::TRAIL_VERTEX,
+        shader_programs::TRAIL_FRAGMENT,
     ];
     let (own_programs, programs_line, compiler_loaded) = load_programs(&program_sources);
     // A program missing for want of the compiler: the player told once,
@@ -24630,6 +26816,19 @@ fn main() {
         _ => None,
     };
     let mut motion_result: Option<i32> = None;
+    // The light trails' programs (item 215), linked the first time Options >
+    // Display > Light Trails is on; their target is Over Bright's.
+    let trail_gxps = match (
+        gxp_of(shader_programs::TRAIL_VERTEX),
+        gxp_of(shader_programs::TRAIL_FRAGMENT),
+    ) {
+        (Some(vertex), Some(fragment)) if bloom_ready => Some((
+            vertex.as_ptr() as *const c_void,
+            fragment.as_ptr() as *const c_void,
+        )),
+        _ => None,
+    };
+    let mut trails_result: Option<i32> = None;
     // Enhanced Contrast's filter and Motion Blur's mix, which copies its
     // graded frame back (N60's layer 3).
     let contrast_gxps = match (own_programs.get(18), own_programs.get(17)) {
@@ -24734,7 +26933,7 @@ fn main() {
     let rating_normalisers = globalb_bundle
         .as_deref()
         .and_then(car_ratings::Normalisers::parse);
-    // What the shops charge (`shop_prices`): shown, not charged. None in a
+    // What the shops charge (`shop_prices`, paid through `bank`). None in a
     // Customize run, whose installs are free (`0x566490`).
     let shop_prices = globalb_bundle
         .as_deref()
@@ -24780,6 +26979,20 @@ fn main() {
     // Enhanced Contrast's zones (N89, `screen_contrast`): the region's
     // Sunrise and Night Screen Tint tables, out of the same file.
     let mut contrast_zones = screen_contrast::Zones::new(&l4ra_bytes);
+    // The Horizon Fog's glow sources (item 215), out of the same file.
+    let mut horizon_fog = horizon_fog::HorizonFog::new(&l4ra_bytes);
+    runlog.event(
+        "horizon_fog",
+        &format!(
+            "{} sources, visibility {}",
+            horizon_fog.sources.len(),
+            if horizon_fog.has_zone() {
+                "read"
+            } else {
+                "absent"
+            }
+        ),
+    );
     let effect_index = effect_definitions
         .iter()
         .enumerate()
@@ -24792,6 +27005,15 @@ fn main() {
     // the nitrous's flame and purge, the car effects `CARFX_NITRO` and the
     // purge's six groups, with their templates' frames
     // (`tools/research-run46-51/SHOPS2.md` section 2).
+    // The breakable props' models (`props`), whose records name the groups a
+    // struck one fires (`collision_fx::PropBursts`).
+    let prop_models = smokeables::parse_models(&l4ra_bytes);
+    let prop_effect_groups = prop_models
+        .iter()
+        .flatten()
+        .flat_map(|model| [model.torn_effect, model.struck_effect])
+        .filter(|&group| group != 0)
+        .collect::<BTreeSet<u32>>();
     let car_fx_definitions = globalb_bundle
         .as_deref()
         .map(world_effects::parse_definitions)
@@ -24806,6 +27028,7 @@ fn main() {
                 || collision_fx::GROUPS
                     .iter()
                     .any(|name| car_materials::bstring_hash(name) == definition.group_hash)
+                || prop_effect_groups.contains(&definition.group_hash)
                 || definition.group_hash == car_materials::bstring_hash(FLAG_GIRL_FLARE)
         })
         .collect::<Vec<_>>();
@@ -24871,10 +27094,9 @@ fn main() {
     // emitters with their templates' frames (`0x48B8B0`).
     let collision_lists = collision_fx::GROUPS
         .iter()
-        .map(|name| {
-            let hash = car_materials::bstring_hash(name);
-            (hash, car_fx.group(&car_fx_templates, &car_fx_index, hash))
-        })
+        .map(|name| car_materials::bstring_hash(name))
+        .chain(prop_effect_groups.iter().copied())
+        .map(|hash| (hash, car_fx.group(&car_fx_templates, &car_fx_index, hash)))
         .collect::<HashMap<u32, Vec<(usize, [[f32; 4]; 4])>>>();
     // Held only by the pool, as the original's every emitter
     // (`world_effects::Effects::pool`).
@@ -24969,8 +27191,10 @@ fn main() {
     // Free roam's roads as the original's track load leaves them
     // (`route_gates`, `0x5E9E80`): world setup's path links close the
     // career's gates to the racers and the GPS, traffic driving through.
-    // Every reader of free roam's roads this run parses these bytes.
-    let (free_roam_roads, route_gates_line) = if test_setup.is_none() && region.is_bayview() {
+    // Every reader of free roam's roads this run parses these bytes. A LAN
+    // outrun's are free roam's too, closed by its own track's barriers.
+    let on_free_roads = test_setup.is_none() || lan_outruns;
+    let (free_roam_roads, route_gates_line) = if on_free_roads && region.is_bayview() {
         let folder = format!("{GAME_ROOT}/{}", region.routes);
         match (
             fs::read(format!("{folder}/RoutesFreeRoam.bin")),
@@ -24989,8 +27213,9 @@ fn main() {
     };
     // The breakable props themselves: what each kind is made of, from the
     // same file. Where each one stands comes with its record. See `props`.
-    let prop_models = smokeables::parse_models(&l4ra_bytes);
     let mut prop_world = props::PropWorld::new(prop_models.as_deref().unwrap_or(&[]));
+    // What the struck ones spray (`collision_fx`).
+    let mut prop_bursts = collision_fx::PropBursts::default();
     // World animation (item 31): the planes, trains, cranes, spotlights and
     // the pub's sails, from the same file. Each placement runs on its own
     // clock; a record's copies of its parts come with the record.
@@ -25053,14 +27278,11 @@ fn main() {
     // small Y1/Y2/... records own auxiliary textures. Keep
     // both asset classes outside spatial residency, but make
     // them available while constructing each resident region.
-    let auxiliary_asset_bytes = region_cook::read_auxiliary_banks(&directory, region.stream)
+    // The solids only a cook reads, so a start whose records are all cooked
+    // holds none of them (`region_cook::AuxiliaryBanks`; below, once the
+    // cooked records are counted).
+    let auxiliary_banks = region_cook::AuxiliaryBanks::read(&directory, region.stream)
         .unwrap_or_else(|e| fatal(&format!("AUX TEXTURE RANGE FAIL\n{}", e)));
-
-    let auxiliary_asset_bytes = Arc::new(auxiliary_asset_bytes);
-    let auxiliary_asset_inputs = auxiliary_asset_bytes
-        .iter()
-        .map(|bytes| &bytes[..])
-        .collect::<Vec<_>>();
 
     // The two indices from their file when this build has written it for
     // this region (`index_cache`, ours), else from the stream, written for
@@ -25120,6 +27342,16 @@ fn main() {
         if let Some(visible) = drivable.as_ref().as_ref() {
             region_scenes::apply(&mut residency_index, &directory, visible);
         }
+    } else if region.is_bayview() {
+        // Records whose own camera section reaches past the view from their
+        // collision rectangle (the amphitheatre's dome, record 50).
+        if let Some(visible) = drivable.as_ref().as_ref() {
+            let moved = region_scenes::apply_own(&mut residency_index, visible);
+            runlog.event(
+                "index_cache",
+                &format!("{moved} records wanted from their own sections too"),
+            );
+        }
     }
     let residency_index = Arc::new(residency_index);
 
@@ -25169,6 +27401,11 @@ fn main() {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0x1234_5678, |since| since.subsec_nanos() | 1)
         });
+    // A LAN race's is its game's, so every console plays the same intro
+    // (`0x89D00C`).
+    let opponent_seed = lan_race
+        .as_ref()
+        .map_or(opponent_seed, |lan| lan.carry.room.seed | 1);
     // The AI opponents of a race (item 160, `career_field`): none on a test
     // run, which the original runs with the player alone (a design ruling
     // of 2026-10-10: every test track in the dyno's area; item 179), and a
@@ -25211,7 +27448,25 @@ fn main() {
     // The draw's state (ours): the race's seed moved on one step of the
     // shared generator (`0x43C1C0`), since the seed is odd and `% 2` of it
     // always 1.
+    // A LAN race's by its players' network slots, the same on every console
+    // (`race_grid::online_roles`).
+    let lan_slots = lan_race
+        .as_ref()
+        .map(|lan| (lan.carry.room.you, lan.remote_slots()));
     let grid_roles: Vec<u8> = match (career_race.as_ref(), test_track.as_ref()) {
+        (Some(_), Some(_)) if lan_slots.is_some() => {
+            let (you, others) = lan_slots.as_ref().expect("checked above");
+            match lan_race.as_ref().filter(|_| lan_outruns) {
+                // An outrun's: the last one's winner on the pole, the
+                // others by the race's seed (`0x5F92C0`).
+                Some(lan) => {
+                    let room = &lan.carry.room;
+                    let slots: Vec<u8> = std::iter::once(*you).chain(others.clone()).collect();
+                    lan_outrun::grid(room.seed, &slots, lan_race::outrun_pole(room))
+                }
+                None => race_grid::online_roles(*you, others),
+            }
+        }
         (Some(race), Some(_)) => race_grid::roles(
             race_grid::order(race.race_type, race.quick && race.category == 2),
             1 + wanted_opponents,
@@ -25313,9 +27568,13 @@ fn main() {
         "boot_stage",
         &format!("region {} spawn record {spawn_record}", region.name),
     );
-    let mut resident_indices = residency_index
-        .overlap_footprints_with_margin(spawn_record, PLAYTEST_RESIDENCY_MARGIN)
-        .unwrap_or_else(|e| fatal(&format!("VITA RESIDENCY SELECT FAIL\n{}", e)));
+    let mut resident_indices = region_scenes::start_records(
+        &residency_index,
+        region.scene_footprints,
+        spawn_record,
+        PLAYTEST_RESIDENCY_MARGIN,
+    )
+    .unwrap_or_else(|e| fatal(&format!("VITA RESIDENCY SELECT FAIL\n{}", e)));
 
     if !resident_indices.contains(&spawn_record) || resident_indices.is_empty() {
         fatal(&format!(
@@ -25341,16 +27600,16 @@ fn main() {
     // the front end, which read it a time each (REPORT-cpu 2.14); GLOBALB's
     // bytes are the start's own.
     let common_bundle = fs::read(GLOBAL_TEXTURE_PACKS[1]).ok();
-    let (global_texture_blocks, global_texture_notes) = region_cook::load_global_texture_packs_from(
+    let (global_texture_blocks, global_texture_notes) = region_cook::global_texture_packs(
         GAME_ROOT,
         &[
             (
                 region_cook::GLOBAL_TEXTURE_PACK_NAMES[0],
-                globalb_bundle.as_deref(),
+                globalb_owner.as_ref().map(region_cook::Held::Kept),
             ),
             (
                 region_cook::GLOBAL_TEXTURE_PACK_NAMES[1],
-                common_bundle.as_deref(),
+                common_bundle.as_deref().map(region_cook::Held::Read),
             ),
         ],
     );
@@ -25362,13 +27621,47 @@ fn main() {
 
     // The source fingerprint every cooked record is keyed by, on the PC and
     // here alike, so a file precooked there is found as if cooked here.
-    let cooked_fingerprint = region_cook::cooked_fingerprint(
+    let cooked_fingerprint = region_cook::cooked_fingerprint_marked(
         &directory,
         &y0_bytes,
-        &auxiliary_asset_inputs,
+        &auxiliary_banks.marks(),
         &global_texture_inputs,
     );
     let cooked_present = scan_cooked_records(cooked_fingerprint);
+    let to_cook = region_cook::records_loaded(
+        region.primary.clone(),
+        &residency_index,
+        &supplemental_index,
+        drivable.as_ref().as_ref(),
+    )
+    .into_iter()
+    .filter(|record| !cooked_present.contains(record))
+    .count();
+    // One to cook here and the banks stay for the run, as they always did;
+    // none, and a cook that comes after all reads them for itself
+    // (`record_residency::Loader::banks_whole`).
+    let banks_whole = to_cook > 0;
+    let auxiliary_asset_bytes = Arc::new(if banks_whole {
+        // What was read of them above goes first: Bayview's texture banks,
+        // 2.2 MB, were held a second time for the run.
+        drop(auxiliary_banks);
+        region_cook::read_auxiliary_banks(&directory, region.stream)
+            .unwrap_or_else(|e| fatal(&format!("AUX TEXTURE RANGE FAIL\n{}", e)))
+    } else {
+        auxiliary_banks.textures()
+    });
+    runlog.event(
+        "auxiliary_banks",
+        &format!(
+            "{} held, {} KiB, {to_cook} records not cooked",
+            auxiliary_asset_bytes.len(),
+            auxiliary_asset_bytes.iter().map(Vec::len).sum::<usize>() / 1024,
+        ),
+    );
+    let auxiliary_asset_inputs = auxiliary_asset_bytes
+        .iter()
+        .map(|bytes| &bytes[..])
+        .collect::<Vec<_>>();
     // Whether a record cooked on the device is written to the card. A pause
     // menu setting; the player decides.
     let cook_on_device = Arc::new(AtomicBool::new(true));
@@ -25394,6 +27687,7 @@ fn main() {
             barriers: barriers.as_ref().as_ref(),
             visible: drivable.as_ref().as_ref(),
         },
+        banks_whole,
         fingerprint: cooked_fingerprint,
         cache_directory: record_cook::COOKED_RECORD_DIRECTORY,
         cooked_by: CookedBy::Vita,
@@ -25456,10 +27750,14 @@ fn main() {
             .and_then(|line| {
                 let (at, heading) = career_nis::car_place(line);
                 let record = residency_index.target_record_at_position([at[0], at[1]])?;
-                let indices = residency_index
-                    .overlap_footprints_with_margin(record, PLAYTEST_RESIDENCY_MARGIN)
-                    .ok()
-                    .filter(|indices| indices.contains(&record))?;
+                let indices = region_scenes::start_records(
+                    &residency_index,
+                    region.scene_footprints,
+                    record,
+                    PLAYTEST_RESIDENCY_MARGIN,
+                )
+                .ok()
+                .filter(|indices| indices.contains(&record))?;
                 Some((line, at, heading, record, indices))
             });
         if let Some((line, at, heading, record, indices)) = placed {
@@ -25647,8 +27945,7 @@ fn main() {
         resident_records.push(ResidentRecord {
             record,
             name: cooked.name,
-            physics: Some(Arc::new(cooked.physics)),
-            names: Some(Arc::new(cooked.names)),
+            physics: loaded.physics,
             original_collision_triangles: cooked.original_collision_triangles,
             visual: Some(RecordVisual {
                 cull: record_cull_of(&world),
@@ -25673,27 +27970,14 @@ fn main() {
     // The boot's own texture phases are not a streamed record's.
     unsafe { nfsu2_take_upload_timing([0u32; 4].as_mut_ptr()) };
 
-    // The merged physics is held whole rather than destructured, because the
-    // incremental merge needs the previous world to diff against. Two buffers
-    // ping-pong: `physics` is what the contact code reads, `physics_spare` is
-    // the one the worker is allowed to update. A spare that is several updates
-    // stale is fine - `MergedPhysics::update` diffs against its own spans, so
-    // it simply has more to do.
-    //
-    // Both are made at `MERGE_CAPACITY` now, before streaming has broken the
-    // heap up, and keep that block for the session. See MERGE_CAPACITY.
-    let mut physics = Box::new(
-        record_residency::MergedPhysics::with_capacity(record_residency::MERGE_CAPACITY)
-            .unwrap_or_else(|e| fatal(&format!("COLLISION BUFFER FAIL\n{}", e))),
-    );
+    // What the contact code reads: the resident records' own collision, no
+    // copy of it (`record_residency::MergedPhysics`), brought up to date on
+    // the frame a record comes or goes.
+    let mut physics = record_residency::MergedPhysics::default();
     physics
         .update(&physics_parts(&resident_records))
         .unwrap_or_else(|e| fatal(&format!("INITIAL COLLISION FAIL\n{}", e)));
     let original_collision_triangles = physics.original_collision_triangles;
-    let mut physics_spare = Some(Box::new(
-        record_residency::MergedPhysics::with_capacity(record_residency::MERGE_CAPACITY)
-            .unwrap_or_else(|e| fatal(&format!("COLLISION BUFFER FAIL\n{}", e))),
-    ));
 
     // The glass samples the global `WINDOW` texture in the original.
     let glass_colour = world_texture_decode::find_in_packs(
@@ -25865,6 +28149,7 @@ fn main() {
     // textures from the global packs) and the minimap's target
     // (`Minimap_GPS_Selector.tga`); Bayview's only, where the roads are.
     let mut guidance: Option<Guidance> = None;
+    let mut gps_found = fe_sounds::GpsFound::default();
     let gps_arrow_gpu: Option<(RetainedWorld, Vec<Rc<GpuTexture>>)> = (|| {
         if !region.is_bayview() {
             return None;
@@ -25963,6 +28248,8 @@ fn main() {
     // picked until the question is answered, the answer, and a Teleport
     // the menu's travel takes.
     let mut map_screen: Option<MapScreen> = None;
+    // The minimap's "Filter", its changes made once.
+    let map_filter_note = feng::map_filter_note();
     let mut map_pick: Option<MapPick> = None;
     let mut map_action: Option<MapAction> = None;
     let mut map_travel: Option<(String, SafeRespawn)> = None;
@@ -26107,9 +28394,6 @@ fn main() {
     };
     let mut cutscene = None::<Cutscene>;
     let mut garage = None::<GarageView>;
-    // The front end's car lights (`FrontB.lzc` 0x3B700), read at the first
-    // garage and kept.
-    let mut set_light_table = None::<Vec<(u32, [car_light::KeyLight; 3])>>;
     // A shop's set read ahead while its entry scene plays.
     let mut garage_prefetch: Option<GaragePrefetch> = None;
     // The shop the entry scene has just brought the car into.
@@ -26234,6 +28518,9 @@ fn main() {
     let mut vinyl_list = Vec::<car_vinyls::Vinyl>::new();
     let mut vinyl_colour_slot = 0usize;
     let mut graphics_cart = Vec::<(u16, Option<u32>)>::new();
+    // Whether the shop's first page was up last frame: its opening drops
+    // what changes nothing from the cart (`graphics_cart::prune`).
+    let mut graphics_first_page = false;
     let mut setup_preview = None::<(u16, Option<u32>, Instant)>;
     // The paint screen's area (`car_paint::Area`), whose swatches show.
     let mut paint_area = car_paint::Area::Base;
@@ -26267,9 +28554,7 @@ fn main() {
     // parts and performance, every car driven, and where the car was. None
     // on a first boot, and nothing changes then.
     let _ = fs::create_dir_all(savegame::SAVE_DIR);
-    let saved = fs::read_to_string(settings_store::SETTINGS_PATH)
-        .ok()
-        .map(|text| settings_store::parse(&text));
+    let saved = read_settings(&mut runlog).map(|text| settings_store::parse(&text));
     // A save that is there but will not read is kept aside rather than
     // written over by the new game, and the log says which it was: run 0058
     // began a new game where run 0057 had quit saving twelve cars, and the
@@ -26301,15 +28586,13 @@ fn main() {
         }
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
-                let aside = format!("{save_path}.unread");
-                let kept = fs::rename(save_path, &aside).is_ok();
+                let kept = save_file::set_aside(std::path::Path::new(save_path));
                 save_unread = Some(format!(
                     "{error}{}",
-                    if kept {
-                        format!(", kept as {aside}")
-                    } else {
-                        String::new()
-                    }
+                    kept.map_or_else(
+                        |_| String::new(),
+                        |aside| format!(", kept as {}", aside.display())
+                    )
                 ));
             }
             (savegame::SaveGame::default(), 0, false)
@@ -26484,6 +28767,7 @@ fn main() {
         .and_then(career_messages::CareerMessages::from_globalb);
     if let Some(messages) = career_messages.as_mut() {
         messages.restore(&save_game);
+        messages.count_from(CARRIED.lock().map_or([0; 2], |carried| carried.sms));
         // A magazine done before the port marked its row (`0x541960`):
         // the row marked, so its special place is no longer listed.
         // A row whose task was lost to a relaunch stays at `+6` 2.
@@ -26565,6 +28849,7 @@ fn main() {
         career_progress::Career::replay(catalogue, &save_game.won)
             .0
             .with_reputation(&save_game.reputation)
+            .with_uncounted(&save_game.reputation_uncounted)
             .with_registered(catalogue, &save_game.registered)
             .held_at(save_game.career_stage)
     });
@@ -26585,6 +28870,11 @@ fn main() {
     // The shoots the car's rating opens, and whether to look again.
     let mut shoot_open: Vec<u32> = Vec::new();
     let mut shoot_refresh = true;
+    // The free roam's zones by where the car is, its tips' and pickups'
+    // places apart, and which models are SUVs (`zone_map`, item 62).
+    let mut car_zones = zone_map::ZoneMap::default();
+    let [tip_places, cash_places] = [18, 19].map(|kind| zone_map::of_kind(&route_zones, kind));
+    let mut suv_models = zone_map::SuvModels::default();
     // A shoot under way (N40, N46, `photo_shoot`), the camera's and the
     // covers' tables, and the generator its draws take (`0x43C1C0`, its seed
     // ours).
@@ -26671,9 +28961,6 @@ fn main() {
     let mut perf_browse = car_upgrades::Category::Engine;
     // The dyno's session while its pages are open (item 80).
     let mut tuning_session: Option<TuningSession> = None;
-    // Bayview's tuning pages closed by START over the shop's set, the
-    // tuning going on (`tuning_menu::start_closes`); START brings MAIN back.
-    let mut tuning_hidden = false;
     // A test run (item 80): the shop door it was started from, which the way
     // back returns to, the race and where the car was a frame ago.
     let test_door = match boot_request {
@@ -26719,7 +29006,7 @@ fn main() {
     // The strip is the player's own route context (group 38,
     // `ai_route::HumanRoute`) on the race's file, loaded once
     // (`0x57F4F0`: `B` when backward), which the racers read too.
-    let drag_routes: Option<Rc<ai_route::RouteFile>> = test_setup
+    let drag_routes: Option<Arc<ai_route::RouteFile>> = test_setup
         .filter(|setup| setup.mode == test_track::Mode::Drag)
         .and_then(|setup| {
             let bytes = fs::read(format!(
@@ -26731,7 +29018,7 @@ fn main() {
             .ok()?;
             ai_route::parse_route_file(&bytes).ok()
         })
-        .map(Rc::new);
+        .map(Arc::new);
     let drag_order: Vec<i32> = drag_routes
         .as_ref()
         .map_or_else(Vec::new, |file| file.network.keys().copied().collect());
@@ -26908,6 +29195,8 @@ fn main() {
     // The HUD's style messages (N47, `car_style::TrickHud`), and the
     // traffic's cars paired with the player's for its near misses.
     let mut trick_hud = car_style::TrickHud::default();
+    // The "N2O" over the nitrous's arc while it runs (`TrickHud::glows`).
+    let mut style_glow: Option<car_style::Script> = None;
     let mut style_neighbours = Vec::<car_style::Neighbour>::new();
     // Whether the player's draft (N54 a, `car_draft`) was past drafting's
     // least (0.25) last frame, for the log.
@@ -26940,6 +29229,7 @@ fn main() {
     let boot_unique = boot_saved_car
         .as_ref()
         .map_or_else(Vec::new, |car| car.unique_perf.clone());
+    let _ = START_CAR.set(boot_car.to_string());
     let mut player = load_player_car(
         &boot_car,
         globalb_bundle
@@ -26989,6 +29279,9 @@ fn main() {
         }
         car.borrowed = dday_preset.is_some();
         car.career_slot = boot_slot;
+        // What its parts were read from, as when a shop is left: until the
+        // first menu closed the run carried them, the racers' time included.
+        car.source.release_caches();
         car
     })
     .unwrap_or_else(|error| fatal(&format!("PLAYER CAR LOAD FAIL\n{}", error)));
@@ -27035,7 +29328,10 @@ fn main() {
     let lap_knockout = race_kind == race_knockout::KIND;
     // The session (`0x850078`), which only an outrun's close delay reads;
     // the outrun does not close here.
-    let race_session = if career_race.as_ref().is_some_and(|race| race.quick) {
+    let race_session = if lan_race.is_some() {
+        // No replay recorded (`replay::UNARMED_SESSIONS`).
+        front_end::session::LAN
+    } else if career_race.as_ref().is_some_and(|race| race.quick) {
         front_end::session::QUICK_RACE
     } else {
         front_end::session::CAREER
@@ -27079,34 +29375,55 @@ fn main() {
     );
     let car_light_summary = player.light_summary.clone();
     let mut car_light_frame = 0u32;
+    // Where the last frame drew a front end car's body, wheels, spinners
+    // and brakes, for its light (`car_light_job::StandingWheels`).
+    let mut standing_wheels = None::<([f32; 16], [[f32; 16]; 4], [[f32; 16]; 4], [[f32; 16]; 4])>;
     // Holding the frame rate (ours): the smoke, the
     // reflections and the car's shadow shed in that order while the frames
     // sag, and back in reverse (`frame_hold`); and the racers' levels of
     // detail coarsened while they sag, on their own switch
     // (`frame_hold::RacerDetail`).
     let mut frame_hold = frame_hold::FrameHold::default();
+    // Each racer's frame between its view and its step (`racers_advance`).
+    let mut racer_begun = Vec::<Option<RacerBegun>>::new();
     // Traffic's moves on the spare cores (2026-12-03; `fork_join`,
-    // `traffic::Traffic::update_on`): a helper on each of cores 1 and 2,
-    // beside the main thread on core 0.
+    // `traffic::Traffic::update_on`), and the racers' steps: two helpers on
+    // cores 1 and 2, beside the main thread on core 0, each free to take the
+    // other core when a sound thread has its own.
     let traffic_pool = fork_join::ForkJoin::new(
-        2,
-        128 * 1024,
+        TRAFFIC_HELPERS,
+        fork_join::HELPER_STACK,
         std::sync::Arc::new(|k: usize| {
-            let (name, core) = if k == 0 {
-                ("traffic-1", SCE_KERNEL_CPU_MASK_USER_1)
-            } else {
-                ("traffic-2", SCE_KERNEL_CPU_MASK_USER_2)
-            };
-            place_thread(name, CAR_LIGHT_PRIORITY, core);
+            place_thread(
+                ["traffic-1", "traffic-2"][k],
+                TRAFFIC_HELPER_PRIORITY,
+                SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2,
+            );
+            unsafe { nfsu2_heap_lock_helper(k as i32) };
         }),
-    );
+    )
+    .with_wait_hook(std::sync::Arc::new(|waiting| unsafe {
+        nfsu2_await_helpers(i32::from(waiting))
+    }));
+    // The traffic's shadows and light from frame to frame (item 84).
+    let mut traffic_look = traffic_look::Look::default();
     let mut traffic_cost_us = 0u64;
     let mut traffic_moves = 0usize;
+    // What the helpers did, by the kind of work: traffic's moves, the world's
+    // contact (`world_contact_once!`), and the records of the view and the
+    // car cube. The racers' steps are `OpponentCost::helped`'s.
+    let mut traffic_helped = fork_join::Tally::default();
+    let mut contact_helped = fork_join::Tally::default();
+    let mut view_helped = fork_join::Tally::default();
     // The car cube's milliseconds a frame while it is drawn, smoothed.
     let mut cube_cost_ms = None::<f32>;
     // The race intro's actors' milliseconds a frame while they draw,
     // smoothed; `None` with no intro or none drawn (the hold's crowd).
     let mut actors_cost_ms = None::<f32>;
+    // Whether the last frame had the Horizon Fog to draw, shed or not.
+    let mut horizon_fog_wanted = false;
+    // The same of the coronas' trails.
+    let mut trails_wanted = false;
     let mut racer_detail = frame_hold::RacerDetail::default();
     let mut car_light_passes = 0u32;
     let mut car_light_micros = 0u64;
@@ -27204,6 +29521,8 @@ fn main() {
         }
         frames
     };
+    // Read for these lists alone: 0.8 MB of records the rest of the run held.
+    drop(records_beside_y0);
     let texture_animation_summary = format!(
         "{} animations, {} of {} frames uploaded: {}",
         texture_animations.len(),
@@ -27478,7 +29797,11 @@ fn main() {
             )
         })
         .or_else(|| {
-            chassis_ground::original_height_any(&physics.triangles, playtest_spawn, spawn_at[2])
+            chassis_ground::original_height_any(
+                physics.triangles.iter(),
+                playtest_spawn,
+                spawn_at[2],
+            )
         })
         .unwrap_or_else(|| {
             fatal(&format!(
@@ -27595,13 +29918,14 @@ fn main() {
     let mut jump_clock = 0.0f64;
     let mut jump_frame = 0i32;
     // Free roam's ambient racers drive it too (S13), one decode shared.
-    let mut jump_routes: Option<Rc<ai_route::RouteFile>> = free_roam_roads
+    let mut jump_routes: Option<Arc<ai_route::RouteFile>> = free_roam_roads
         .clone()
         .or_else(|| fs::read(format!("{GAME_ROOT}/{}/RoutesFreeRoam.bin", region.routes)).ok())
         .and_then(|bytes| ai_route::parse_route_file(&bytes).ok())
-        .map(Rc::new);
+        .map(Arc::new);
     let mut dev_view = DevView::Off;
     let mut dev_overlay_draw = Vec::<FrameTri>::new();
+    let mut car_light_draw = Vec::<FrameTri>::new();
 
     let mut motion_camera_heading = initial_drive_heading;
     // The swivel camera's return to its chase position. See `camera_align`.
@@ -27802,8 +30126,8 @@ fn main() {
     // menus' own input, so a page's move does all a move does (a lot's
     // car, a shop's preview).
     let mut tap_queue = std::collections::VecDeque::<fe_touch::Step>::new();
-    // The keys of a box the port draws over everything (a shop's question,
-    // the save's prompt), on the screen, as last drawn.
+    // The keys of a box the port draws over everything (the sponsor's
+    // question), on the screen, as last drawn.
     let mut key_targets: Vec<([f32; 4], u32)> = Vec::new();
     // The port's own text pages: their rows and their foot line's keys, on
     // the screen, as last drawn.
@@ -28115,9 +30439,6 @@ fn main() {
     let mut hydraulics = car_hydraulics::Controls::default();
     let mut hydraulic_lift = car_hydraulics::Lift::default();
     let mut hydraulic_sounds = car_hydraulics::Sounds::default();
-    let mut hydraulic_was = [false; 2];
-    let mut hydraulic_pushed = false;
-    let mut hydraulics_clock = 0.0f32;
     // The Hydraulics list's turntable preview (item 74, `0x4A6030`): its
     // corners, and the pose it gave the drawn car this frame, before and
     // after, put back before the next physics step.
@@ -28185,7 +30506,7 @@ fn main() {
             .chain(std::iter::once("UI_ICON_DEBUG".to_string()))
             .collect()
     });
-    let (mut front_end, front_end_line) = load_front_end(
+    let (mut front_end, padlock, front_end_line) = load_front_end(
         &global_texture_bytes,
         &hud_textures
             .iter()
@@ -28196,12 +30517,25 @@ fn main() {
                     .flat_map(|(maker, badge)| [maker.as_str(), badge.as_str()]),
             )
             .chain(brand_icons.iter().map(String::as_str))
+            // The rearview mirror's tint and shape (item 108).
+            .chain([rearview::TINT, rearview::MASK])
             .collect::<Vec<_>>(),
         test_setup.map(|setup| setup.mode),
         globalb_bundle.as_deref(),
         common_bundle.as_deref(),
+        lan_race.is_some(),
     );
     drop(common_bundle);
+    // The minimap's icons' places in the HUD package's drawing order, read
+    // once (`minimap::IconOrder`), and the racers' among them.
+    let minimap_order = front_end
+        .hud
+        .as_ref()
+        .map(|package| minimap::IconOrder::read(package, minimap::HUD_POOL));
+    let minimap_racers: [usize; minimap::MAP_POOL] = minimap_order.as_ref().map_or_else(
+        || std::array::from_fn(|index| index),
+        |order| order.racers(),
+    );
     // The lot's rows: every car, or on D-Day's first lot the stock cars the
     // career admits (N45, `career_dday::lot_cars`), with their drives and
     // logos alike.
@@ -28250,6 +30584,10 @@ fn main() {
     let mut lot_held_car = None::<PlayerCar>;
     let mut lot_rest = None::<(usize, Instant)>;
     let mut lot_loaded = None::<usize>;
+    // The platform's turn under it (item 70): the way the last step sends
+    // it, and the car it is taking away.
+    let mut lot_right = true;
+    let mut lot_leaving = None::<LotLeaving>;
     front_end.car_lot_rows = car_choices.len();
     // The World Map's image takes the track's own map, `TRACKMAP<track>`
     // (`0x4E0440`), the minimap's texture (item 71).
@@ -28279,7 +30617,9 @@ fn main() {
         pad_bindings::Scheme::Driving
     };
     let mut drag_pulse_since: Option<(u32, f32)> = None;
-    let mut turbo_peaks = HashMap::<(String, i32), f32>::new();
+    // The drag's red line's `Blink`, since when (`0x4C7090`'s `+0x8D`).
+    let mut drag_redline_since: Option<f32> = None;
+    let mut turbo_peaks = HashMap::<(String, i32, bool, Option<car_tuning::Setup>), f32>::new();
     // The car's class and top speed, m/s, as the shop rates it built: the
     // shift light's and the camera shake's, kept by what it is built with.
     let mut car_readouts = HashMap::<
@@ -28288,6 +30628,7 @@ fn main() {
             [bool; car_upgrades::PART_COUNT],
             car_body::Fitted,
             [u8; savegame::TUNING_BYTES],
+            [u32; car_upgrades::UNIQUE_FLAGS],
         ),
         (u8, f32),
     >::new();
@@ -28301,6 +30642,8 @@ fn main() {
     // The icon row's slide, and the page it belongs to.
     let mut icon_slide = feng::scroller::Slide::default();
     let mut icon_slide_page = None::<pause_menu::Page>;
+    // The Decal Shop's area the row was last built for.
+    let mut icon_slide_decals = car_decals::Menu::Top;
     // A shop's column of parts, sliding as a row does.
     let mut column_slide = feng::scroller::Slide::default();
     // The parts, rims and spinner browsers' side column, its show and hide
@@ -28332,6 +30675,9 @@ fn main() {
             if let Some(file) = drag_routes.as_ref() {
                 return Some(file.as_ref().clone());
             }
+            if lan_outruns {
+                return jump_routes.as_deref().cloned();
+            }
             let bytes = fs::read(format!(
                 "{GAME_ROOT}/{}/Routes{}{}.bin",
                 region.routes,
@@ -28341,7 +30687,7 @@ fn main() {
             .ok()?;
             ai_route::parse_route_file(&bytes).ok()
         })
-        .map(Rc::new);
+        .map(Arc::new);
     // The player's tracker (item 160, N87 c, `player_tracker`): the human's
     // controller (RealController, `0x42CAA0`) on the routes loaded, free
     // roam's or the race's (a backward race's `B`, the racers' own file,
@@ -28350,7 +30696,7 @@ fn main() {
     // frame (always: its Developer switch, v75's for comparing, removed);
     // its car's collection tuning kept by what the car is built with; the
     // velocity a frame ago, for its acceleration; its runlog line.
-    let mut tracker_routes: Option<Rc<ai_route::RouteFile>> = match test_setup {
+    let mut tracker_routes: Option<Arc<ai_route::RouteFile>> = match test_setup {
         None => jump_routes.clone(),
         Some(setup) if setup.mode == test_track::Mode::Drag => None,
         Some(setup) => opponent_routes.clone().or_else(|| {
@@ -28361,12 +30707,15 @@ fn main() {
                 if setup.backward { "B" } else { "F" }
             ))
             .ok()?;
-            ai_route::parse_route_file(&bytes).ok().map(Rc::new)
+            ai_route::parse_route_file(&bytes).ok().map(Arc::new)
         }),
     };
     let tracker_order: Vec<i32> = tracker_routes
         .as_ref()
         .map_or_else(Vec::new, |file| file.network.keys().copied().collect());
+    let tracker_index = tracker_routes
+        .as_ref()
+        .map(|file| player_tracker::RouteIndex::new(&file.network, &tracker_order));
     let mut tracker: Option<player_tracker::Tracker> = None;
     let mut tracker_tuning: Option<(BuiltCar, Option<ai_route::CollectionTuning>)> = None;
     let mut tracker_velocity = [0.0f32; 3];
@@ -28620,6 +30969,9 @@ fn main() {
     // worker hands it over (`finish_racer!`), the encounter waiting for
     // every one. At the boot as before when the worker cannot start.
     let mut free_roam_racers_due = 0usize;
+    // One handed over whose textures are still going up, a frame's few at a
+    // time.
+    let mut racer_uploading: Option<(RacerPrep, PlannedUpload)> = None;
     let mut free_roam_racers_from: Option<Instant> = None;
     let mut free_roam_racer_rx = (!ambient_picks.is_empty())
         .then(|| {
@@ -28662,8 +31014,9 @@ fn main() {
     // A racer's second half (`RacerPrep`, its first): its car on the GPU,
     // its record, sounds, purge and engine, onto the field; at the boot for
     // a race's field, in the main loop for free roam's racers.
+    // The value is what the car no longer needs, for whoever lets it go.
     macro_rules! finish_racer {
-        ($prep:expr) => {{
+        ($prep:expr, $uploading:expr) => {{
             let RacerPrep {
                 pick,
                 ambient,
@@ -28672,24 +31025,29 @@ fn main() {
                 dressed,
                 car: prepared,
                 engine_bank,
+                perf_parts,
+                rated,
                 prepared_ms,
             } = $prep;
+            let mut leftovers = None;
             let pick = &pick;
             let finishing = Instant::now();
         match prepared.and_then(|prepared| {
-            finish_opponent_car(
-                prepared,
-                globalb_bundle.as_deref(),
-                &global_texture_bytes,
-                glass_colour,
-                performance_shop.as_ref(),
-                driven_profile,
-                race_mode,
-                specialties.as_ref(),
-                dressed.as_ref().map(|(look, _, _)| look),
-            )
+            // One the heap refuses is a racer fewer, not the game's end.
+            worker_guard::answer(|| {
+                finish_opponent_car(
+                    prepared,
+                    $uploading,
+                    globalb_bundle.as_deref(),
+                    &global_texture_bytes,
+                    glass_colour,
+                    specialties.as_ref(),
+                    dressed.as_ref().map(|(look, _, _)| look),
+                )
+            })
         }) {
-            Ok(car) => {
+            Ok((car, spent)) => {
+                leftovers = Some(spent);
                 runlog.event(
                     "opponent",
                     &format!(
@@ -28740,20 +31098,6 @@ fn main() {
                 let world = car.contact.as_ref().map(|(shape, rigid)| {
                     chassis_contact::ContactWorld::new(shape.clone(), *rigid)
                 });
-                let mut perf_parts = [false; car_upgrades::PART_COUNT];
-                for &part in fitted.as_deref().unwrap_or_default() {
-                    if let Some(on) = perf_parts.get_mut(part) {
-                        *on = true;
-                    }
-                }
-                let rated = perf_readouts(
-                    globalb_bundle.as_deref(),
-                    performance_shop.as_ref(),
-                    rating_normalisers.as_ref(),
-                    &pick.car,
-                    perf_parts,
-                    None,
-                );
                 // Its engine package's level (`0x599610` on parts 0x18,
                 // 0x13, 0x0F), its engine's row's.
                 let engine_level = racer_engine_level(fitted.as_deref());
@@ -28771,6 +31115,7 @@ fn main() {
                     &fit_levels,
                     &car.config,
                     stock_turbo,
+                    race_mode == Some(test_track::Mode::Drift),
                 );
                 let (seed, draw) = native_math::bounded(racer_stereo_seed, 2);
                 racer_stereo_seed = seed;
@@ -28785,7 +31130,8 @@ fn main() {
                         sound_setup.turbo_level,
                         sound_setup.turbo_record().bank,
                         sound_setup.nitrous_level,
-                        usize::from(sound_setup.skid_special()),
+                        2 * usize::from(sound_setup.skid_special())
+                            + usize::from(sound_setup.drift),
                         if stereo.on {
                             format!("on, selector {}", stereo.selector)
                         } else {
@@ -28840,9 +31186,10 @@ fn main() {
                     sound_surfaces: [car_surface::ROAD; 4],
                     trail: lamp_trail::Trail::default(),
                     purge,
-                    lan_slot: lan_race
+                    lan: lan_race
                         .as_ref()
-                        .and_then(|lan| lan.remote_slots().get(pick.slot).copied()),
+                        .and_then(|lan| lan.remote_slots().get(pick.slot).copied())
+                        .map(lan_race::Racer::new),
                     damage,
                     impacts: Vec::new(),
                     hit_size: 0.0,
@@ -28903,6 +31250,7 @@ fn main() {
                 runlog.event("opponent", &format!("{} failed: {error}", pick.car));
             }
         }
+        leftovers
         }};
     }
     let boot_inputs = RacerInputs {
@@ -28939,25 +31287,65 @@ fn main() {
                 .and_then(|slot| globalb_bundle.and_then(|g| career_dday::preset(g, slot.car)))
                 .map_or_else(Vec::new, |preset| preset.parts)
         });
-        let prep = prepare_racer(&boot_inputs, pick, ambient, preset);
-        finish_racer!(prep);
+        match worker_guard::answer(|| Ok(prepare_racer(&boot_inputs, pick, ambient, preset))) {
+            Ok(prep) => {
+                let _ = finish_racer!(prep, None);
+            }
+            Err(error) => runlog.event("opponent", &format!("{} not made: {error}", pick.car)),
+        }
     }
     drop(racer_parts);
-    // A LAN race's session (item 203), taken over from its pump: the other
-    // players' network slots by opponent, the grid reached once, the start
-    // the host sends, the player's last place for its velocity.
+    // A LAN race's session (item 203), taken over from its pump: the grid
+    // reached once, the start the host sends, whether the player's car meets
+    // the others, the others' results and losses, the HUD's messages, the
+    // results page and when the host's restart was asked of this client.
     let lan_session = lan_race.as_mut().map(|lan| {
         for line in lan.take_over() {
             runlog.event("lan", &line);
         }
         lan.play.clone()
     });
-    let lan_remote: Vec<u8> = lan_race
-        .as_ref()
-        .map_or_else(Vec::new, LanRace::remote_slots);
     let mut lan_loaded = false;
     let mut lan_start_ms: Option<f64> = None;
-    let mut lan_last_own: Option<([f32; 3], f64)> = None;
+    let mut lan_mark = lan_bridge::ConnectionMark::default();
+    let mut lan_mark_x = 0;
+    let mut lan_apart = false;
+    let mut lan_referee = lan_race::Referee::default();
+    let mut lan_messages = lan_race::Messages::hud();
+    let mut lan_cost = lan_cost::Cost::default();
+    let mut lan_look = lan_hud::Look::default();
+    let mut lan_tags = lan_hud::Tags::default();
+    let mut lan_page: Option<lan_race::Page> = None;
+    // The pre-race page, from the grid reached until the host is Ready.
+    let mut lan_grid = lan_race.as_ref().map(|lan| {
+        let car = |name: &str| {
+            strings
+                .label(&format!("CAR_NAME_{name}"))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let players = lan.carry.room.members.iter().map(|member| {
+            let name = opponents
+                .iter()
+                .find(|racer| racer.lan.is_some_and(|lan| lan.slot == member.slot))
+                .map_or(player.name.as_str(), |racer| racer.car.name.as_str());
+            (member.slot, member.name.clone(), car(name))
+        });
+        lan_race::Grid::new(players.collect())
+    });
+    let mut lan_waiting = false;
+    // The host's Restart asked of this client, since when.
+    let mut lan_restart: Option<f64> = None;
+    // Told to load the race again, or back to the room: this console starts
+    // itself again once the others have its last word.
+    let mut lan_leaving = lan_race::Leaving::default();
+    // The game left by Quit: the session is let be, the questions after the
+    // race its last.
+    let mut lan_closed = false;
+    let mut lan_outrun_race = lan_race
+        .as_ref()
+        .filter(|_| lan_outruns)
+        .map(|lan| LanOutrun::new(&lan.carry.room));
     if let Ok(mut carried) = CARRIED.lock() {
         carried.stereo = racer_stereos.count();
         carried.detune = racer_detune.count();
@@ -29025,7 +31413,13 @@ fn main() {
         let humans: Vec<u8> = player_class.into_iter().collect();
         let race_track = test_setup.map(|setup| setup.track as i32);
         let free_roam_track = career_nis::TRACK as i32;
-        let jobs: [(&mut Option<Rc<ai_route::RouteFile>>, i32, &[u8], bool, &str); 2] = [
+        let jobs: [(
+            &mut Option<Arc<ai_route::RouteFile>>,
+            i32,
+            &[u8],
+            bool,
+            &str,
+        ); 2] = [
             (
                 &mut opponent_routes,
                 race_track.unwrap_or(0),
@@ -29053,13 +31447,13 @@ fn main() {
             };
             let mut rebuilt = file.as_ref().clone();
             let built = route_speeds::build(&mut rebuilt, &setup, &curves);
-            let rebuilt = Rc::new(rebuilt);
+            let rebuilt = Arc::new(rebuilt);
             // The tracker's file is the race's or free roam's, shared.
             if tracker_routes
                 .as_ref()
-                .is_some_and(|held| Rc::ptr_eq(held, file))
+                .is_some_and(|held| Arc::ptr_eq(held, file))
             {
-                tracker_routes = Some(Rc::clone(&rebuilt));
+                tracker_routes = Some(Arc::clone(&rebuilt));
             }
             *slot = Some(rebuilt);
             runlog.event(
@@ -29093,6 +31487,8 @@ fn main() {
     // their own from here. The countdown waits for it and a skip, CROSS or
     // START, ends it.
     let mut race_intro = match (career_race.as_ref(), test_track.as_ref()) {
+        // None in a network outrun (`0x436D35`).
+        _ if lan_outruns => nis_intro::Director::off(),
         (Some(race), Some(_)) => {
             let line = fs::read(format!(
                 "{GAME_ROOT}/{}/TrackPosMarkersAll.bin",
@@ -29126,9 +31522,14 @@ fn main() {
                         nis_intro::RaceRequest {
                             cars: (0..1 + opponents.len())
                                 .map(|i| nis_select::RaceCar {
-                                    kind: if i == 0 { 1 } else { 2 },
+                                    // A LAN race's others are humans, remote.
+                                    kind: if i == 0 || lan_session.is_some() {
+                                        1
+                                    } else {
+                                        2
+                                    },
                                     role: race_grid::slot(&grid_roles, i) as i8 + 1,
-                                    remote: false,
+                                    remote: i > 0 && lan_session.is_some(),
                                 })
                                 .collect(),
                             track: i32::from(race.track.track),
@@ -29216,6 +31617,9 @@ fn main() {
     // `0x6038E0` kind 5): `PC_Loading.fng` over the race and the post-race
     // pages down while the scene is read and started, and when it went up.
     let mut ending_veil: Option<(LoadingScreen, Instant)> = None;
+    // Its art made ahead, asked for once a race's result is in.
+    let mut ending_ahead: Option<LoadingAhead> = None;
+    let mut ending_asked = false;
     // The same over the dyno while `DynoExit` loads, its race-end scene
     // (`dyno_flow::Flow::loading_screen_up`, `0x603F91`).
     let mut dyno_veil: Option<(LoadingScreen, Instant)> = None;
@@ -29340,6 +31744,8 @@ fn main() {
     // A career race's restart puts its opponents back with its queued reset.
     let mut opponents_reset_queued = false;
     let mut post_race_rows: Vec<race_results::Row> = Vec::new();
+    // The results' time column, the finish times or the times behind.
+    let mut post_race_column = race_results::TimeColumn::default();
     // Race Stats (N33, `race_stats`): each racer's counters while it races,
     // its laps' marks, and the records the page reads.
     let mut race_tallies: Vec<race_stats::Tally> = Vec::new();
@@ -29362,7 +31768,8 @@ fn main() {
     // The sponsor offer standing after a career race (N37, `0x4A4610`).
     let mut post_race_offer: Option<sponsor_pages::Offer> = None;
     // The career race's result once it is over, for its outro (item 170):
-    // won, and whether it had been won before (a replay, `D27`).
+    // won, and whether Return to Explore asks for one (`0x513A50`: not after
+    // a start from the crib's World Map, `career_race::plays_outro`).
     let mut race_outcome: Option<(bool, bool)> = None;
     // A career race's post, held from its results to the menu's exit
     // (`career_post`, `0x54C940`).
@@ -29371,12 +31778,11 @@ fn main() {
     let mut split_event = false;
     let mut opponent_cost = OpponentCost::default();
     // Route A (item 132): the wheels on the original's ground; the drive
-    // grids made again over what the boot merged, the spare's too.
+    // grid made again over what the boot loaded.
     region_geometry::set_original_ground(true);
-    physics.rebuild_drive_grid();
-    if let Some(spare) = physics_spare.as_mut() {
-        spare.rebuild_drive_grid();
-    }
+    physics
+        .rebuild_drive_grid()
+        .unwrap_or_else(|e| fatal(&format!("INITIAL COLLISION FAIL\n{}", e)));
     runlog.event(
         "ground",
         &format!(
@@ -29784,13 +32190,11 @@ fn main() {
     runlog.event(
         "collision_world_init",
         &format!(
-            "physics.triangles={} original_collision={} body={} fine_cells={} coarse_cells={} global={}",
+            "physics.triangles={} original_collision={} body={} kib={}",
             physics.triangles.len(),
             original_collision_triangles,
             physics.collision_grid.triangle_count,
-            physics.collision_grid.cells.len(),
-            physics.collision_grid.coarse_cells.len(),
-            physics.collision_grid.global_triangles.len(),
+            physics.bytes() / 1024,
         ),
     );
 
@@ -29817,6 +32221,8 @@ fn main() {
     let mut anim_part_batches = Vec::<(usize, usize)>::with_capacity(32);
     // Props struck this frame, logged once the frame's pose is known.
     let mut prop_strikes = Vec::<props::Strike>::with_capacity(8);
+    // The walls about a loose prop, kept for its room.
+    let mut prop_walls = Vec::<usize>::with_capacity(64);
     let mut prop_strike_events = 0usize;
 
     let mut last_frame_ms = 0.0f32;
@@ -29853,6 +32259,10 @@ fn main() {
     // The worst frame of the block between the physics and the streaming,
     // by step, a `frame_laps` window (the push's group 54).
     let mut block_worst = pass_cost::WorstFrame::default();
+    // The streaming to the render by stage, its means and its worst frame
+    // (item 62: it was the frame's largest lap with no names in it).
+    let mut render_laps = pass_cost::StageLaps::new(&pass_cost::RENDER_STAGES);
+    let mut sound_laps = pass_cost::StageLaps::new(&pass_cost::SOUND_PARTS);
     let mut frame_number = 0u64;
     let mut lan_test = LanTestRow::default();
     // High-water mark of one frame's draw on vita2d's temporary vertex pool.
@@ -29880,7 +32290,7 @@ fn main() {
         "sound-fx",
     );
     // The streaming state. One load in flight on the worker, one visual
-    // upload in progress on the main thread, one physics merge at a time.
+    // upload in progress on the main thread.
     // The engine, out loud. Unverified decode: see `engine_audio`. Held from
     // its first buffer while a movie plays over the load (run 0195: 18.8 s of
     // the opening with the engine's idle under it); the frame loop's
@@ -29909,12 +32319,18 @@ fn main() {
     // loaded into it; the frame loop lets it go.
     if let Some(bus) = sound_fx.as_ref().filter(|_| movie_behind) {
         bus.set_paused(true);
+        bus.hold_apart(career_speech::HANDLE, true);
     }
     // The front end's sounds (item 38, `fe_sounds`): the one sum's front
     // end, never paused, as the menus and the shops pause the car's.
     let sound_fe = front_end_bus(&sound_out, sound_fx.is_some());
     if let Some(bus) = sound_fe.as_ref() {
         load_front_end_sound_banks(&mut runlog, bus);
+        // The shop's purge's (`0x486720` loads it with the two).
+        bus.send(&mut vec![sound_bank::Command::Bank {
+            slot: shop_purge::SLOT,
+            bank: load_sound_bank(&mut runlog, shop_purge::BANK),
+        }]);
     }
     // The soundtrack (item 170, research note N63): the original archive
     // decoded on its own thread into a tap the one sum pulls; the director on
@@ -29942,6 +32358,10 @@ fn main() {
     let mut fe_ids = Vec::<i32>::new();
     // The cash pickups' line over the bank (`cash_hud`, `0x4AC1B0`).
     let mut cash_hud = cash_hud::CashHud::default();
+    // The neighbourhood's name on entering it (`hud_lines`, `0x4A9E70`).
+    let mut region_name = hud_lines::RegionName::default();
+    // What a shoot paid, back on the road (`0x4AC170`).
+    let mut shoot_reward = hud_lines::ShootReward::default();
     let mut fe_handle = 0u32;
     // The input-ready of the race prompt, a magazine's or a shop's engage
     // dialog and the status screen, 180 ms after each opens
@@ -29956,6 +32376,10 @@ fn main() {
     let mut turntable_motor = fe_screen_sounds::Turntable::default();
     let mut turntable_ask = [None::<fe_screen_sounds::Motor>; 2];
     let mut turntable_handle = None::<u32>;
+    // Test N2O Purge on the Nitrous Purge list (item 74, `shop_purge`).
+    let mut shop_purge = shop_purge::ShopPurge::default();
+    // Whether the car's effects are a shop's.
+    let mut shop_effects = false;
     let mut hood_fe_open = false;
     if let Some(bus) = sound_fx.as_ref() {
         apply_sound_levels(&settings, bus);
@@ -30082,6 +32506,8 @@ fn main() {
     let mut mix_log_clock = 0.0f32;
     // The car whose stock turbo curve was read, and whether it has one.
     let mut sound_stock_turbo: (String, bool) = (String::new(), false);
+    // What the car's landings hold its springs' travel against (`0x47EF67`).
+    let mut sound_landing_spans = car_sounds::BodyInput::default().spans;
     let mut sound_handle_base = 0u32;
     let mut sound_commands: Vec<sound_bank::Command> = Vec::new();
     // The frame's contacts for the collision sounds: the hardest hit into a
@@ -30128,6 +32554,9 @@ fn main() {
     // frames.
     let mut camera_candidates: Vec<usize> = Vec::with_capacity(256);
     let mut camera_polygons: Vec<chassis_contact::Polygon> = Vec::with_capacity(128);
+    // The replay's cameras and the cars they keep clear of.
+    let mut replay_cameras = replay_shots::Cameras::default();
+    let mut replay_cars: Vec<camera_constraint::OtherCar> = Vec::with_capacity(32);
     // The game's streamed effects (item 128, `nis_audio`): the blown
     // engine's four streams out of `SDATA/sdat.viv`, one read when it blows.
     // The speech engine's one pick history (`0x738860`), both sets'.
@@ -30208,6 +32637,16 @@ fn main() {
     // The world's placed sounds (research note O3 W1 and W2): traffic's
     // engines and the fountains, heard from the camera of the frame before.
     let mut world_sounds = world_sounds::WorldSounds::default();
+    // The lamp posts, pillars and trees the car sweeps past (item 38): each
+    // section's list read behind the frame as the car comes into it.
+    let mut scenery_wooshes =
+        scenery_woosh::Loader::new(region.stream, scenery_woosh::rows(&directory), || {
+            place_thread(
+                "scenery-woosh",
+                STREAM_READ_PRIORITY,
+                SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2,
+            );
+        });
     world_sounds.set_world(&route_zones, sound_patterns.clone());
     // The train's sources resolved in this region's animation (W1): the
     // placement and node of each compiled pair, none where they are not.
@@ -30241,6 +32680,7 @@ fn main() {
         Arc::clone(&supplemental_index),
         Arc::clone(&y0_bytes),
         Arc::clone(&auxiliary_asset_bytes),
+        banks_whole,
         Arc::clone(&global_texture_bytes),
         cooked_fingerprint,
         cooked_writer,
@@ -30256,8 +32696,9 @@ fn main() {
     let mut pending_load = None::<PendingLoad>;
     let mut visual_upload = None::<VisualUpload>;
     let mut waiting_visuals = VecDeque::<record_residency::LoadedRecord>::new();
+    // Whether the heap's last room was kept at the last look.
+    let mut heap_room_kept = unsafe { nfsu2_heap_keep_room() };
     let mut physics_dirty = false;
-    let mut merge_in_flight = false;
     let mut retire_queue = VecDeque::<RetiredVisual>::new();
     let mut load_retry_after = HashMap::<usize, Instant>::new();
     // The held records (item 90, N5, `panorama_hold`): each panorama and
@@ -30290,10 +32731,22 @@ fn main() {
     let mut cooked_misses = 0usize;
     let mut last_free_memory = vita_free_memory().unwrap_or((0, 0, 0));
     let mut lowest_free_memory = last_free_memory;
-    let mut visible_per_record = Vec::<Vec<usize>>::new();
+    // Each record's batches in view, a list a pass (`record_cull::ViewList`);
+    // the cutouts go to `cutout_sort_keys`.
+    let mut visible_backdrop = Vec::<Vec<usize>>::new();
+    let mut visible_opaque = Vec::<Vec<usize>>::new();
+    let mut visible_blend = Vec::<Vec<usize>>::new();
+    // The main view's lists as the threads make them, a record each.
+    let mut view_lists = Vec::<std::sync::Mutex<record_cull::ViewList>>::new();
+    // The car cube's, a list a face.
+    let mut envmap_lists = Vec::<std::sync::Mutex<[Vec<usize>; 6]>>::new();
     // The rearview mirror (item 108, `rearview`): its target's make, none
     // until the mirror first shows, then its result; and its batches.
     let mut mirror_target = None::<i32>;
+    // Its lamps this frame, and their vertices: a slice for each frame in
+    // flight, then the quad of the two textures over it (`rearview`).
+    let mut mirror_lamps = Vec::<world_flares::FlareQuad>::with_capacity(rearview::MOST_LAMPS);
+    let mut mirror_vertices = None::<GpuVertexBuffer>;
     // Whether a shop's floor reflection (item 65) drew the frame before, for
     // the run log's two lines.
     let mut floor_was_drawn = false;
@@ -30396,7 +32849,7 @@ fn main() {
         // The crib's set read while the world comes up.
         garage_prefetch = door
             .and_then(|door| shop_doors.get(door))
-            .and_then(|door| GaragePrefetch::start(door.shop.kind, true));
+            .and_then(|door| GaragePrefetch::start(door.shop.kind));
         runlog.event(
             "career_entry",
             &format!(
@@ -30417,7 +32870,7 @@ fn main() {
         pending_return = Some((door, pause_menu::Page::Garage, 0));
         boot_veil =
             pc_loading_screen(globalb_bundle.as_deref()).map(|screen| (screen, Instant::now()));
-        garage_prefetch = door.and_then(|_| GaragePrefetch::start_set(CUSTOMIZE_SET, true));
+        garage_prefetch = door.and_then(|_| GaragePrefetch::start_set(CUSTOMIZE_SET));
         runlog.event(
             "customize",
             &format!(
@@ -30504,10 +32957,13 @@ fn main() {
     }
     // Developer > Test List (ours): the build's What to test, ticked on the
     // card; a mark names the row last selected there. See `test_list`.
-    let mut test_list = test_list::TestList::load(
+    let (mut test_list, state_lines) = test_list::TestList::open(
         fs::read_to_string(test_list::CARD_LIST).ok().as_deref(),
-        fs::read_to_string(test_list::CARD_STATE).ok().as_deref(),
+        std::path::Path::new(test_list::CARD_STATE),
     );
+    for line in state_lines {
+        runlog.event("test_list", &line);
+    }
     runlog.event("test_list", &test_list.summary());
     // The Developer pages' detail box turning its pages (`dev_list`).
     let mut dev_pager = dev_list::Pager::default();
@@ -30740,6 +33196,8 @@ fn main() {
     macro_rules! race_world_capture {
         () => {
             RaceWorld {
+                hydraulics: hydraulics.clone(),
+                hydraulic_lift,
                 vehicle: vehicle.clone(),
                 test_position,
                 physics_accumulator,
@@ -30837,6 +33295,7 @@ fn main() {
                 anim_clocks: anim_clocks.clone(),
                 world_frame,
                 damage: player.damage.clone(),
+                rain_clock: rain_system.clock(),
             }
         };
     }
@@ -30844,6 +33303,8 @@ fn main() {
         ($world:expr) => {{
             let world: &RaceWorld = $world;
             vehicle.clone_from(&world.vehicle);
+            hydraulics.clone_from(&world.hydraulics);
+            hydraulic_lift = world.hydraulic_lift;
             test_position = world.test_position;
             physics_accumulator = world.physics_accumulator;
             previous_grounded = world.previous_grounded;
@@ -30940,9 +33401,14 @@ fn main() {
             }
             traffic_strikes = world.traffic_strikes;
             prop_world.restore(&world.props);
+            prop_bursts.clear();
+            // The contact clock is the snapshot's: an event begun later than
+            // it would be live, its receiver held, until the clock came by.
+            contact_sounds.clear();
             anim_clocks.clone_from(&world.anim_clocks);
             world_frame = world.world_frame;
             player.damage.clone_from(&world.damage);
+            rain_system.set_clock(world.rain_clock);
         }};
     }
 
@@ -31046,8 +33512,7 @@ fn main() {
             && replay_focus
                 .and_then(|focus| residency_index.target_record_at_position(focus))
                 .is_some_and(|record| {
-                    merge_in_flight
-                        || !physics_ready(&physics, &resident_records, record)
+                    !physics_ready(&physics, &resident_records, record)
                         || !resident_records
                             .iter()
                             .any(|resident| resident.record == record && resident.visual.is_some())
@@ -31120,6 +33585,7 @@ fn main() {
                     snapshot.controls,
                 );
                 view.playback.transport.pause = false;
+                view.director.reset(run_clock.elapsed().as_secs_f64());
                 view.worst = 0.0;
                 replay_intro_frames = 0;
                 let took = started.elapsed();
@@ -31183,10 +33649,11 @@ fn main() {
                 runlog.event(
                     "replay",
                     &format!(
-                        "exit at frame {} of {}, at most {:.2} m off the race's car since the last seek",
+                            "exit at frame {} of {}, at most {:.2} m off the race's car since the last seek, the camera at most {:.2} ms a frame",
                         view.playback.frame,
                         replay_recording.as_ref().map_or(0, |r| r.end),
-                        view.worst
+                        view.worst,
+                        view.camera_us as f32 / 1000.0
                     ),
                 );
                 match view.back {
@@ -31232,7 +33699,7 @@ fn main() {
                 suv
             } else {
                 career_garage::suv_owned(&save_game.garage, |model| {
-                    record_suv(globalb_bundle.as_deref(), model)
+                    suv_models.is_suv(model, |model| record_suv(globalb_bundle.as_deref(), model))
                 })
             };
             let dday_view = dday
@@ -31390,6 +33857,8 @@ fn main() {
                     &save_game.sponsors,
                     &save_game.outruns,
                     &save_game.listed,
+                    &route_zones,
+                    minimap_order.as_ref(),
                 );
                 // The list kept for the next rebuild and the save
                 // (`+0x71C8`, `0x527D30`).
@@ -31634,7 +34103,6 @@ fn main() {
                     && !pause_menu_open
                     && garage.is_none()
                     && cutscene.is_none()
-                    && settings.on(pause_menu::Key::Gauges)
                 {
                     let sound = outrun_hud::notice::state_sound(
                         outrun_hud::notice::SMS,
@@ -31709,11 +34177,11 @@ fn main() {
             if let Some(messages) = career_messages.as_mut() {
                 messages.objectives.run_clock(ticks);
                 if let Some(code) = code {
-                    let gate = objective_progress::EnableGate {
-                        mode: 1,
-                        special_shop_latch: notice_latch,
-                        ..objective_progress::EnableGate::default()
-                    };
+                    // The shop entered through its door (`0x86344C`).
+                    let shop = shop_visit
+                        .and_then(|door| shop_doors.get(door))
+                        .map(|door| (door.shop.kind.record_type(), door.shop.hash));
+                    let gate = objective_progress::EnableGate::career(notice_latch, shop);
                     let (enabled, notice) =
                         objective_progress::notice(&mut messages.objectives, code, &gate);
                     notice_latch = enabled.special_shop_latch;
@@ -31758,6 +34226,11 @@ fn main() {
                     messages.store(&mut save_game);
                 }
             }
+        }
+        // The car's district (`0x5EB040`), the tutorial's night included.
+        if career_mode && sms_free_roam && outrun.is_none() {
+            district_frame = district_frame.wrapping_add(1);
+            district_car.step(&districts, test_position, district_frame);
         }
         if career_mode && sms_free_roam && outrun.is_none() && !tutorial.active() {
             career_clock += f64::from(frame_seconds);
@@ -31836,10 +34309,8 @@ fn main() {
                     }
                     messages.store(&mut save_game);
                 }
-                // The car's district and, from stage 2 (`0x551070`), the
-                // line naming a race's (`0x525650`).
-                district_frame = district_frame.wrapping_add(1);
-                district_car.step(&districts, test_position, district_frame);
+                // From stage 2 (`0x551070`), the line naming a race's
+                // district (`0x525650`).
                 let stage = save_game.career_stage.unwrap_or(0);
                 if stage >= 2 {
                     let listed: Vec<&career::Event> =
@@ -32031,6 +34502,7 @@ fn main() {
                 }
             }
         }
+        fe_ids.extend(gps_found.step(guidance.as_ref().is_some_and(|guide| guide.mode == 3)));
 
         let mut throttle = 0.0f32;
         // A gear change asked this frame, for the replay's record.
@@ -32313,6 +34785,7 @@ fn main() {
                 map_tap = Some([click.at[0] - 320.0, click.at[1] - 240.0]);
             }
         }
+        key_targets.clear();
         if let Some(step) = tap_queue.pop_front() {
             clicked |= fe_touch::step_bits(step);
         }
@@ -32431,37 +34904,44 @@ fn main() {
             // Back second (TRIANGLE) slow (`0xB5AF2461`) and SELECT the
             // controls shown or hidden (`0xC519BFBF`).
             let pressed = bindings.pressed_menu(&pad_now, &pad_before, &taps);
-            let select = pad.buttons & !previous_buttons & SCE_CTRL_SELECT != 0;
+            // SELECT, or a tap on HIDE or on the picture with them hidden
+            // (`replay::lay_out_touch`).
+            let select = (pad.buttons & !previous_buttons | pressed) & SCE_CTRL_SELECT != 0;
             previous_buttons = pad.buttons;
             pad_before = pad_now;
             if let (Some(view), Some(recording)) = (replay_view.as_mut(), replay_recording.as_mut())
             {
                 let remaining = view.playback.remaining(recording);
+                let now_ms = run_clock.elapsed().as_secs_f32() * 1000.0;
                 let transport = &mut view.playback.transport;
-                if pressed & SCE_CTRL_CROSS != 0 {
+                let blinks = &mut view.playback.blinks;
+                if pressed & SCE_CTRL_CROSS != 0 && remaining > 0 {
                     transport.play_pause(remaining);
+                    blinks.play_pause(transport, now_ms);
                 }
-                if pressed & SCE_CTRL_TRIANGLE != 0 {
+                if pressed & SCE_CTRL_TRIANGLE != 0 && !transport.pause {
                     transport.slow();
+                    blinks.slow(transport, now_ms);
                 }
                 if select {
                     transport.hide();
+                    blinks.clear();
                 }
                 if pressed & SCE_CTRL_SQUARE != 0 {
+                    // Its icon blinks (`0x4A5090`), as the skips' below.
+                    blinks.press("REPLAY_MOVE_CAMERA", now_ms);
                     // `0x5FAFD0`: participant 0's views, Bumper, Hood, Close,
-                    // Far and Super Far, then the one it had.
-                    let current = camera_mode.pov().unwrap_or(u16::MAX);
+                    // Far and Super Far, then the director's. The bumper is
+                    // passed over only from the bumper view itself.
+                    let current = camera_mode
+                        .pov()
+                        .filter(|_| view.director.shot().is_none())
+                        .unwrap_or(u16::MAX);
                     let (index, pov) = replay::next_camera(view.playback.camera, current);
                     view.playback.camera = index;
-                    let mode = match pov {
-                        Some(car_camera::BUMPER) => Some(CameraMode::Bumper),
-                        Some(car_camera::HOOD) => Some(CameraMode::Hood),
-                        Some(car_camera::CLOSE) => Some(CameraMode::Close),
-                        Some(car_camera::FAR) => Some(CameraMode::Far),
-                        Some(car_camera::SUPER_FAR) => Some(CameraMode::SuperFar),
-                        _ => None,
-                    };
-                    if let Some(mode) = mode {
+                    view.director
+                        .button(index, run_clock.elapsed().as_secs_f64());
+                    if let Some(mode) = pov.and_then(CameraMode::of_pov) {
                         camera_mode = mode;
                         camera_yaw_offset = 0.0;
                         camera_align.reset();
@@ -32473,6 +34953,11 @@ fn main() {
                 // than a second before now, forward to the first after it,
                 // now a pending seek's own time; slow cleared; none while
                 // leaving (`+0xD2`).
+                for (pressed, icon) in [(back, "SKIP_BACK"), (forward, "SKIP_FORWARD")] {
+                    if pressed {
+                        view.playback.blinks.press(icon, now_ms);
+                    }
+                }
                 if (back || forward) && !view.seek.exiting {
                     view.playback.transport.slow = false;
                     let marks =
@@ -32543,7 +35028,63 @@ fn main() {
                 None
             }
             // Down under the race-end scene's loading screen (`0x4A46B0`).
-            .filter(|_| ending_veil.is_none());
+            // A LAN race's page takes its own presses (below).
+            .filter(|_| ending_veil.is_none() && lan_page.is_none());
+            let lan_ask = lan_page
+                .as_mut()
+                .filter(|_| ending_veil.is_none() && !lan_leaving.waits())
+                .and_then(|page| {
+                    page.press(if pressed & SCE_CTRL_CROSS != 0 {
+                        front_end_menu::Input::Accept
+                    } else if pressed & SCE_CTRL_CIRCLE != 0 {
+                        front_end_menu::Input::Back
+                    } else if pressed & SCE_CTRL_SQUARE != 0 {
+                        front_end_menu::Input::Reset
+                    } else {
+                        return None;
+                    })
+                });
+            // An outrun's page turned.
+            if let (Some(page), Some(pages)) = (lan_page.as_ref(), post_race.as_mut()) {
+                if pages.page != page.page() {
+                    pages.page = page.page();
+                    runlog.event("post_race_page", &pages.page.log_name());
+                }
+            }
+            // Unanswered for its 15 s, the host's restart is a No.
+            let late = lan_page.is_some()
+                && lan_restart.is_some_and(|at| lan_race::restart_unanswered(at, lan_clock_ms()));
+            let lan_ask = lan_ask.or(late.then_some(lan_screens::ResultsAsk::RestartAnswer(false)));
+            if let Some(ask) = lan_ask {
+                runlog.event("lan", &format!("the results page: {ask:?}"));
+                match ask {
+                    // Out of the game (`0x4A3EE0`): the post-race menu's
+                    // Quit, which leaves it.
+                    lan_screens::ResultsAsk::Quit
+                    | lan_screens::ResultsAsk::RestartAnswer(false) => {
+                        lan_restart = None;
+                        post_race_choice = Some(race_results::Choice::Quit);
+                        post_race = None;
+                        lan_page = None;
+                        if race_intro.ending() {
+                            race_intro.end();
+                        }
+                    }
+                    lan_screens::ResultsAsk::Restart => {
+                        if let Some(Ok(mut play)) = lan_session.as_ref().map(|play| play.lock()) {
+                            play.session.restart_race();
+                        }
+                    }
+                    lan_screens::ResultsAsk::RestartAnswer(true) => {
+                        lan_restart = None;
+                        if let Some(Ok(mut play)) = lan_session.as_ref().map(|play| play.lock()) {
+                            play.session.set_ready(true);
+                        }
+                    }
+                    // An outrun's page turns itself (`lan_race::Page::press`).
+                    lan_screens::ResultsAsk::Next => {}
+                }
+            }
             if let (Some(press), Some(pages)) = (press, post_race.as_mut()) {
                 let before = pages.page;
                 pages.terms_most = sponsor_terms_most;
@@ -33018,6 +35559,7 @@ fn main() {
                         )
                     };
                     bank_balance = paid.reward.bank;
+                    shoot_reward.pay(row.kind, paid.reward.total);
                     runlog.event(
                         if cover { "shoot_done" } else { "shoot_camera" },
                         &format!(
@@ -33109,9 +35651,9 @@ fn main() {
                             .as_ref()
                             .and_then(|tables| tables.environment(pick.environment))
                             .cloned();
-                        let table = set_light_table.get_or_insert_with(front_lights);
                         let lights = environment.as_ref().and_then(|environment| {
-                            table
+                            front_lights()
+                                .unwrap_or_default()
                                 .iter()
                                 .find(|(key, _)| *key == environment.lights)
                                 .map(|(_, lights)| *lights)
@@ -33223,6 +35765,9 @@ fn main() {
                     photo_shoot::Effect::Open(opening, open) => {
                         // Each part's motion is the car's own (`car_hood`,
                         // `car_openings`).
+                        if let Some(sounds) = car_sound.as_mut() {
+                            sounds.open_part(opening.pattern(open));
+                        }
                         runlog.event(
                             "shoot_opening",
                             &format!("{opening:?} {}", if open { "open" } else { "shut" }),
@@ -33240,8 +35785,11 @@ fn main() {
                         }
                     }
                     photo_shoot::Effect::Picture => {
-                        // `0x501250`: the flash on every player view
-                        // (`0x5DBD70(1)`, N60).
+                        // `0x501250`: the camera heard, and the flash on
+                        // every player view (`0x5DBD70(1)`, N60).
+                        if let Some(sounds) = car_sound.as_mut() {
+                            sounds.take_picture();
+                        }
                         screen_effects.apply(
                             screen_fx::Preset::Flash,
                             &screen_fx::World {
@@ -33386,52 +35934,16 @@ fn main() {
                     shop_dialog.as_ref().map(|dialog| dialog.yes),
                     Some(ShopAnswer::LeaveGameplay { .. })
                 );
-                // Bayview's tuning, the shop's set its dyno scene: START
-                // closes the pages, or does nothing, and never ends it.
-                let bayview_tuning = pause_menu_open
-                    && shop_dialog.is_none()
-                    && region.is_bayview()
-                    && dyno_flow.is_none()
-                    && test_setup.is_none();
-                let tuning_start =
-                    tuning_session
-                        .as_ref()
-                        .filter(|_| bayview_tuning)
-                        .and_then(|session| {
-                            tuning_menu::start_closes(
-                                menu.page(),
-                                session.tuner.is_some(),
-                                customize_boot.is_none(),
-                            )
-                        });
+                // Tuning's pages in the dyno, the shop's set or its scene:
+                // START does nothing (`tuning_menu::start_refused`).
+                let dyno_page = pause_menu_open
+                    && tuning_menu::start_refused(menu.page(), test_setup.is_some());
                 if asking {
                     // The question holds START too: answered first.
-                } else if tuning_hidden {
-                    tuning_hidden = false;
-                    menu.open_at(pause_menu::Page::TuneMain);
-                    menu.select(pause_menu::Page::TuneMain, 0);
-                    runlog.event("tuning_pages", "shown, MAIN");
-                } else if let Some(closes) = tuning_start {
-                    tuning_hidden = closes;
-                    // Tune Settings and its pages rebuild the car with the
-                    // tuning as it stands first (`0x5F6C20(1)`,
-                    // `tuning_menu::start_rebuilds`).
-                    if closes && tuning_menu::start_rebuilds(menu.page()) {
-                        if let Some(tuner) = tuning_session
-                            .as_mut()
-                            .and_then(|session| session.tuner.as_mut())
-                        {
-                            tuner.rebuild();
-                            runlog.event("tuning_pages", "the car rebuilt (0x5F6C20(1))");
-                        }
-                    }
+                } else if dyno_page {
                     runlog.event(
                         "tuning_pages",
-                        &format!(
-                            "{} on {}",
-                            if closes { "closed" } else { "START refused" },
-                            menu.page().log()
-                        ),
+                        &format!("START refused on {}", menu.page().log()),
                     );
                 } else if let Some(ask) = save_ask {
                     shop_dialog = Some(ShopDialog {
@@ -33466,7 +35978,7 @@ fn main() {
                     let replay_live = race_pause::replay_live(
                         replay_recording.is_some(),
                         replay_store.instant_count(),
-                        pending_load.is_some() || merge_in_flight || queued_reset.is_some(),
+                        pending_load.is_some() || queued_reset.is_some(),
                     );
                     if career_race.is_some() {
                         // A race's pause (`race_pause`, `0x4C2BD0`): the
@@ -33741,8 +36253,8 @@ fn main() {
 
             // A shop's door: Enter Race / Shop goes in, the original's engage
             // action (`JOY_EVENT_REQUEST_ENGAGE_INFO`), RIGHT by default. The
-            // car lot opens the car list, a performance shop its page, the
-            // garage the Garage page; the rest are not built.
+            // car lot opens the car list, each other shop its own page and
+            // the garage the Garage page.
             // A scene playing is skipped by the engage action or X, once it
             // has run half a second (`0x43BC30`).
             if cutscene.is_some()
@@ -34531,9 +37043,20 @@ fn main() {
                             end_scene_audio = nis_audio::end_message(shop_scene::ENTER, 0, false)
                                 .map(|m| (shop_scene::ENTER, m, nis_audio::kind::END));
                             garage_prefetch =
-                                garage_set_of(door.shop.kind, customize_boot.is_some()).and_then(
-                                    |set| GaragePrefetch::start_set(set, set_light_table.is_none()),
-                                );
+                                garage_set_of(door.shop.kind, customize_boot.is_some())
+                                    .and_then(GaragePrefetch::start_set);
+                        }
+                        // Not beside a racer under way, going up or just
+                        // finished (item 193): a door with no scene opens in
+                        // the next frame, the racer settled in this one's end.
+                        Some(page)
+                            if arrived.is_none()
+                                && (racer_uploading.is_some()
+                                    || free_roam_racer_rx
+                                        .as_ref()
+                                        .is_some_and(|worker| worker.asked)) =>
+                        {
+                            shop_arrival = Some((door_index, page));
                         }
                         Some(page) => {
                             // The shop's set around the car (item 65).
@@ -34544,16 +37067,10 @@ fn main() {
                                 .take()
                                 .filter(|prefetch| Some(prefetch.set) == set_name)
                                 .and_then(|prefetch| prefetch.read.recv().ok());
-                            let read = read.and_then(|(set, lights)| {
-                                if let (Some(lights), None) = (lights, set_light_table.as_ref()) {
-                                    set_light_table = Some(lights);
-                                }
-                                set.ok()
-                            });
+                            let read = read.and_then(Result::ok);
                             let prefetched = read.is_some();
-                            match set_name
-                                .ok_or_else(|| "no set for this shop".to_string())
-                                .and_then(|set_name| {
+                            let load = |set_name, read| {
+                                worker_guard::answer(|| {
                                     load_garage(
                                         set_name,
                                         &player.name,
@@ -34562,6 +37079,21 @@ fn main() {
                                         &y0_bytes,
                                         read,
                                     )
+                                })
+                            };
+                            match set_name
+                                .ok_or_else(|| "no set for this shop".to_string())
+                                .and_then(|set_name| match load(set_name, read) {
+                                    // A racer just finished leaves 17 to 20
+                                    // MiB on its worker to let go: once more
+                                    // when it has, the door's screen still
+                                    // up. The set is read again.
+                                    Err(error) if stream_errors::is_allocation_failure(&error) => {
+                                        runlog.event("garage_set", &format!("again: {error}"));
+                                        thread::sleep(Duration::from_millis(250));
+                                        load(set_name, None)
+                                    }
+                                    loaded => loaded,
                                 }) {
                                 Ok((mut view, line)) => {
                                     let line = if prefetched {
@@ -34569,9 +37101,13 @@ fn main() {
                                     } else {
                                         line
                                     };
-                                    let table = set_light_table.get_or_insert_with(front_lights);
-                                    view.lights =
-                                        set_name.and_then(|name| shop_set::lights_for(table, name));
+                                    let table = front_lights();
+                                    view.lights = set_name.and_then(|name| {
+                                        shop_set::lights_for(
+                                            table.as_ref().map_or(&[][..], |table| table),
+                                            name,
+                                        )
+                                    });
                                     // The set's own cube, or the showroom's
                                     // (item 14), into the environment pass's
                                     // texture.
@@ -34593,10 +37129,10 @@ fn main() {
                                         "garage_set",
                                         &format!(
                                             "{line} lights {} cube {}",
-                                            if view.lights.is_some() {
-                                                "the set's"
-                                            } else {
-                                                "none"
+                                            match (&view.lights, table) {
+                                                (Some(_), _) => "the set's".to_string(),
+                                                (None, Ok(_)) => "none".to_string(),
+                                                (None, Err(error)) => format!("none ({error})"),
                                             },
                                             match (view.cube_atlas.is_some(), cube) {
                                                 (_, Some(code)) if code < 0 => "refused",
@@ -34793,6 +37329,7 @@ fn main() {
                                 }
                                 if let Some(bus) = sound_fx.as_ref() {
                                     bus.set_paused(true);
+                                    bus.hold_apart(career_speech::HANDLE, true);
                                 }
                                 let (lines, end, pad_left) = play_queue(
                                     queue,
@@ -34964,7 +37501,7 @@ fn main() {
                         .push(&mut fe_events, &mut fe_ids);
                 }
             }
-            if pause_menu_open && !tuning_hidden {
+            if pause_menu_open {
                 // The menus', shops' and World Map's own scheme (item 95):
                 // each of its actions read as the button the menus test.
                 let pressed = bindings.pressed_menu(&pad_now, &before, &taps);
@@ -35051,6 +37588,14 @@ fn main() {
                     } else {
                         buttons
                     };
+                // Tuning's MAIN in the dyno has no BACK, nor its sound
+                // (`tuning_menu::back_refused`); a question over it has.
+                let buttons = pause_menu::Buttons {
+                    back: buttons.back
+                        && (shop_dialog.is_some()
+                            || !tuning_menu::back_refused(menu.page(), test_setup.is_some())),
+                    ..buttons
+                };
                 // A shop's question takes the buttons first; BACK on the page
                 // the shop opened on asks to leave it (`SHOP_EXIT_CONFIRMATION`,
                 // `0x562C50`).
@@ -35234,26 +37779,47 @@ fn main() {
                                             saves_place.then_some(&safe_respawn),
                                             bank_balance,
                                         );
-                                        carry_game(&save_game, None, &mut runlog, "quit");
-                                        // A shutdown event says the run
-                                        // ended, not died, flushed so the
-                                        // last frames survive.
-                                        runlog.event(
-                                            "shutdown",
-                                            &format!(
-                                                "to the main menu from pause menu marks={}",
-                                                marks.count()
-                                            ),
+                                        // A shop's save point waits for its
+                                        // way out, which the menu holds: it
+                                        // comes first, then the main menu.
+                                        let owed = owed_save_point(
+                                            &mut save_point_pending,
+                                            &mut door_point,
+                                            &settings,
                                         );
-                                        quit_to_main_menu(
-                                            &mut runlog,
-                                            globalb_bundle.as_deref(),
-                                            "pause menu",
-                                        );
+                                        if owed.is_some() {
+                                            save_prompt = owed;
+                                            prompt_then = Some(boot_request::Request::MainMenu);
+                                        } else {
+                                            carry_game(&save_game, None, &mut runlog, "quit");
+                                            // A shutdown event says the run
+                                            // ended, not died, flushed so the
+                                            // last frames survive.
+                                            runlog.event(
+                                                "shutdown",
+                                                &format!(
+                                                    "to the main menu from pause menu marks={}",
+                                                    marks.count()
+                                                ),
+                                            );
+                                            quit_to_main_menu(
+                                                &mut runlog,
+                                                globalb_bundle.as_deref(),
+                                                "pause menu",
+                                            );
+                                        }
                                     }
                                     // The same from a race, the career's and
                                     // a Quick Race's alike.
                                     race_pause::Ask::Quit => {
+                                        // A LAN race's leaves its game, the
+                                        // others told at once.
+                                        if let Some(Ok(mut play)) =
+                                            lan_session.as_ref().map(|play| play.lock())
+                                        {
+                                            play.close(lan_clock_ms());
+                                            runlog.event("lan", "the race quit: the game left");
+                                        }
                                         carry_game(&save_game, None, &mut runlog, "race quit");
                                         relaunch(
                                             boot_request::Request::MainMenu,
@@ -35647,9 +38213,9 @@ fn main() {
                         back: reply.back,
                         ..pause_menu::Buttons::default()
                     }
-                } else if let (pause_menu::Page::WorldMap, true, Some(calibration)) = (
+                } else if let (pause_menu::Page::WorldMap, Some(package), Some(calibration)) = (
                     menu.page(),
-                    front_end.world_map.is_some(),
+                    front_end.world_map.as_ref(),
                     minimap_calibration,
                 ) {
                     // The World Map (item 71, `world_map`): UP and DOWN step
@@ -35658,9 +38224,11 @@ fn main() {
                     // `0x4B0E70`, `0x4CBDA0`). Ours: the left
                     // stick moves the cursor and the right zooms about it, X
                     // asks GPS or Teleport for the marker under the cursor or
-                    // the road nearest it, and SQUARE takes the GPS off.
+                    // the road nearest it, and SQUARE takes the GPS off;
+                    // SELECT is the original's Accept, on the legend's row.
                     let screen = map_screen.get_or_insert_with(|| {
                         MapScreen::opening(
+                            package,
                             world_map::texel_of(&calibration, test_position),
                             world_map_entries(
                                 career_view.as_ref(),
@@ -35670,6 +38238,7 @@ fn main() {
                                 &calibration,
                                 &strings,
                             ),
+                            &save_game.map_hidden,
                         )
                     });
                     let last =
@@ -35682,8 +38251,12 @@ fn main() {
                         if !screen.view.contains(screen.cursor) {
                             screen.cursor = screen.view.centre();
                         }
-                        screen.selected =
-                            world_map::under_cursor(&screen.texels, screen.cursor, &screen.view);
+                        screen.selected = world_map::under_cursor(
+                            &screen.texels,
+                            &screen.hidden,
+                            screen.cursor,
+                            &screen.view,
+                        );
                         // The bare 2 or 3 on every press (`0x4CBDA0`).
                         if let Some(sound) = fe_screen_sounds::world_map(
                             if forward {
@@ -35705,11 +38278,20 @@ fn main() {
                         let had_row = screen.category.is_some();
                         screen.category =
                             world_map::step_legend(screen.category, down, screen.rows.len());
-                        screen.selected = screen
-                            .category
-                            .and_then(|row| screen.rows.get(row))
-                            .and_then(|row| row.markers.first().copied());
-                        jumped = true;
+                        screen.faded = false;
+                        // A category crossed out leaves the marker picked as
+                        // it was (`0x4B0E70`).
+                        let row =
+                            screen
+                                .category
+                                .and_then(|row| screen.rows.get(row))
+                                .filter(|row| {
+                                    !world_map::category_hidden(&save_game.map_hidden, row.category)
+                                });
+                        if let Some(row) = row {
+                            screen.selected = row.markers.first().copied();
+                            jumped = true;
+                        }
                         if let Some(sound) = fe_screen_sounds::world_map(
                             if down {
                                 fe_screen_sounds::Press::Down
@@ -35736,8 +38318,13 @@ fn main() {
                         if let Some((row, line)) =
                             row.and_then(|row| Some((row, screen.rows.get(row)?)))
                         {
+                            screen.faded &= screen.category == Some(row);
                             screen.category = Some(row);
-                            screen.selected = world_map::step_marker(line, screen.selected, right);
+                            // None of a category crossed out (`0x496760`).
+                            screen.selected =
+                                (!world_map::category_hidden(&save_game.map_hidden, line.category))
+                                    .then(|| world_map::step_marker(line, screen.selected, right))
+                                    .flatten();
                             jumped = true;
                         }
                         // Only when the marker moved (`0x4B0850`).
@@ -35749,6 +38336,55 @@ fn main() {
                             },
                             true,
                             screen.selected != marker,
+                        ) {
+                            sound.push(&mut fe_events, &mut fe_ids);
+                        }
+                    }
+                    // Accept on the legend's row (`0x4B0EF0`): its category
+                    // crossed out of the World Map and the minimap, or shown
+                    // again, kept with the career. X asks for the GPS or
+                    // Teleport here, the original's BUTTON1, so the row's
+                    // button is SELECT, which no menu page has (ours); a tap
+                    // on a row steps to it and presses it, as the PC's click
+                    // does both (`0x4CBE70`). SELECT's SELECT sound, with a
+                    // row or without. A menu action bound to SELECT keeps it.
+                    if (pressed | pad_now.buttons & !before.buttons) & SCE_CTRL_SELECT != 0
+                        && pressed & !SCE_CTRL_SELECT == 0
+                    {
+                        if let Some(row) = screen.category.filter(|&row| row < screen.rows.len()) {
+                            let category = screen.rows[row].category;
+                            screen.faded =
+                                world_map::toggle_category(&mut save_game.map_hidden, category);
+                            screen.hidden.clear();
+                            screen.hidden.extend(screen.entries.iter().map(|entry| {
+                                world_map::key_hidden(&save_game.map_hidden, entry.key_type)
+                            }));
+                            let picked = world_map::picked_after_toggle(
+                                &screen.rows,
+                                row,
+                                &save_game.map_hidden,
+                                screen.selected,
+                                guidance.as_ref().map(|guide| {
+                                    screen.entries.iter().position(|entry| {
+                                        route_zones[entry.zone].name_hash == guide.zone_hash
+                                    })
+                                }),
+                            );
+                            jumped |= picked != screen.selected;
+                            screen.selected = picked;
+                            runlog.event(
+                                "map_filter",
+                                &format!(
+                                    "{} {}",
+                                    savegame::MAP_CATEGORIES[usize::from(category).min(13)],
+                                    if screen.faded { "hidden" } else { "shown" }
+                                ),
+                            );
+                        }
+                        if let Some(sound) = fe_screen_sounds::world_map(
+                            fe_screen_sounds::Press::Accept,
+                            screen.category.is_some(),
+                            false,
                         ) {
                             sound.push(&mut fe_events, &mut fe_ids);
                         }
@@ -35776,10 +38412,15 @@ fn main() {
                         if screen.view != before {
                             screen.label = None;
                         }
-                        screen.selected =
-                            world_map::under_cursor(&screen.texels, screen.cursor, &screen.view);
+                        screen.selected = world_map::under_cursor(
+                            &screen.texels,
+                            &screen.hidden,
+                            screen.cursor,
+                            &screen.view,
+                        );
                         if let Some(marker) = screen.selected {
                             screen.category = world_map::row_of(&screen.rows, marker);
+                            screen.faded = false;
                         }
                     }
                     let zoom = world_map::stick(vita_controls::stick_axis(pad.ry));
@@ -35789,8 +38430,12 @@ fn main() {
                             screen.cursor,
                         );
                         screen.label = (screen.view == world_map::View::full()).then_some(0);
-                        screen.selected =
-                            world_map::under_cursor(&screen.texels, screen.cursor, &screen.view);
+                        screen.selected = world_map::under_cursor(
+                            &screen.texels,
+                            &screen.hidden,
+                            screen.cursor,
+                            &screen.view,
+                        );
                     }
                     if pressed & SCE_CTRL_SQUARE != 0 && guidance.take().is_some() {
                         runlog.event("gps_clear", "the World Map");
@@ -35803,6 +38448,7 @@ fn main() {
                     if let Some(tapped) = map_tap.and_then(|at| {
                         world_map::tap(
                             &screen.texels,
+                            &screen.hidden,
                             screen.cursor,
                             screen.selected,
                             &screen.view,
@@ -35813,6 +38459,7 @@ fn main() {
                         screen.selected = tapped.selected;
                         if let Some(marker) = tapped.selected {
                             screen.category = world_map::row_of(&screen.rows, marker);
+                            screen.faded = false;
                         }
                         ask = tapped.ask;
                         runlog.event(
@@ -35992,6 +38639,10 @@ fn main() {
                                 _ => (Browser::Other, 0),
                             };
                             fe_events.extend(fe_screen_sounds::part_yes(browser, control, price));
+                            if let ShopAnswer::Specialty { row, .. } = answer {
+                                let slot = row.database_slot().unwrap_or(0);
+                                fe_ids.extend(fe_screen_sounds::install_by_slot(slot).1);
+                            }
                         }
                         None if pressed & SCE_CTRL_CROSS != 0 => {
                             fe_events.push((fe_sounds::Action::Select, fe_sounds::Control::Generic))
@@ -36277,6 +38928,9 @@ fn main() {
                                     shop.fit_package(&mut performance_parts, category, level);
                                 }
                                 performance_dirty = true;
+                                if shop_visit.is_none() {
+                                    save_point_pending = Some(savegame::Point::CarChanged);
+                                }
                             }
                         }
                     }
@@ -36308,6 +38962,9 @@ fn main() {
                                     player.owned_perf.push(id as u8);
                                 }
                                 performance_dirty |= shop.fit_part(&mut performance_parts, id);
+                                if shop_visit.is_none() {
+                                    save_point_pending = Some(savegame::Point::CarChanged);
+                                }
                             }
                         }
                     }
@@ -36369,23 +39026,42 @@ fn main() {
                         // change latched, and in Quick Race's garage a save
                         // point there and then (`shop_saves`).
                         let mut asked = false;
-                        if let Some((slot, _)) = customize_boot {
+                        let held = customize_boot
+                            .and_then(|(slot, _)| Some((slot, my_cars_for_change()?)));
+                        if let Some((slot, mut cars)) = held {
                             let car =
                                 car_save_of(&player, performance_shop.as_ref(), &performance_parts);
-                            let mut cars = read_my_cars();
                             let dropped = customize_new && my_cars::untouched(&car);
                             if dropped {
                                 cars.remove(slot);
-                                let mut remembered = fs::read_to_string(front_end_path())
-                                    .map(|text| front_end_menu::Remembered::parse(&text))
-                                    .unwrap_or_default();
-                                remembered.car = format!("stock:{}", car.model);
-                                let _ = save_file::write(front_end_path(), remembered.format());
+                                let path = front_end_path();
+                                match save_file::read_for_change(&path) {
+                                    Ok(text) => {
+                                        let mut remembered = text
+                                            .map(|text| front_end_menu::Remembered::parse(&text))
+                                            .unwrap_or_default();
+                                        remembered.car = format!("stock:{}", car.model);
+                                        let _ = save_file::write(&path, remembered.format());
+                                    }
+                                    Err(error) => runlog.event(
+                                        "my_cars",
+                                        &format!("the stock car not remembered: {error}"),
+                                    ),
+                                }
                             } else {
                                 cars.keep(slot, car);
                             }
                             let kept = shop_snapshot.kept();
-                            let changed = shop_snapshot.changed(&cars.format());
+                            // A change made once START had left the garage
+                            // for the road has no state kept, only the save
+                            // point it asked for.
+                            let changed = shop_snapshot.changed(&cars.format())
+                                | owed_save_point(
+                                    &mut save_point_pending,
+                                    &mut door_point,
+                                    &settings,
+                                )
+                                .is_some();
                             let mut latch = read_carry().is_some_and(|carry| carry.pending);
                             let leave = if customize_quick {
                                 shop_saves::Leave::QuickRaceGarage
@@ -36806,13 +39482,9 @@ fn main() {
                         // On to the categories (`0x546030`), on the layer's
                         // vinyl's when it has one.
                         vinyl_layer = layer;
-                        let fitted = setup_part(
-                            &player.custom,
-                            &graphics_cart,
-                            car_vinyls::LAYER_SLOTS[layer],
-                        )
-                        .and_then(|hash| player.source.vinyls().0.find(hash))
-                        .map(|vinyl| vinyl.category);
+                        let fitted = browsed_vinyl(&player, &graphics_cart, layer)
+                            .and_then(|hash| player.source.vinyls().0.find(hash))
+                            .map(|vinyl| vinyl.category);
                         let row = fitted
                             .and_then(|category| {
                                 car_vinyls::CATEGORIES
@@ -36825,51 +39497,27 @@ fn main() {
                         runlog.event("pause_page", pause_menu::Page::VinylCategories.log());
                     }
                     Some(ShopAnswer::VinylRemove { layer }) => {
-                        // The layer off (`0x5477F0`), with a unique on all
-                        // four; nothing is charged.
-                        let unique_on = car_vinyls::LAYER_SLOTS.iter().any(|&slot| {
-                            setup_part(&player.custom, &graphics_cart, slot)
-                                .and_then(|hash| player.source.vinyls().0.find(hash))
-                                .is_some_and(|vinyl| vinyl.unique)
+                        // The layer off (`0x5477F0`), a unique whole;
+                        // nothing is charged.
+                        with_cart_car(&player, |car| {
+                            let slot = car_vinyls::LAYER_SLOTS[layer];
+                            graphics_cart::remove_vinyl(&mut graphics_cart, car, slot)
                         });
-                        if unique_on {
-                            graphics_cart
-                                .extend(car_vinyls::LAYER_SLOTS.iter().map(|&slot| (slot, None)));
-                        } else {
-                            graphics_cart.push((car_vinyls::LAYER_SLOTS[layer], None));
-                        }
                     }
                     Some(ShopAnswer::AddVinyl { layer, hash }) => {
                         // Into the cart on the layer (`0x54FDB0`), a unique
-                        // clearing the others; a remapped vinyl on to its
-                        // colours (`UI_Paint`'s vinyl mode), the rest back to
-                        // the layers.
-                        graphics_cart.push((car_vinyls::LAYER_SLOTS[layer], Some(hash)));
+                        // and any other vinyl never on together; a remapped
+                        // vinyl on to its colours (`UI_Paint`'s vinyl mode),
+                        // the rest back to the layers.
+                        with_cart_car(&player, |car| {
+                            let slot = car_vinyls::LAYER_SLOTS[layer];
+                            graphics_cart::add_vinyl(&mut graphics_cart, car, slot, hash)
+                        });
                         let vinyl = player.source.vinyls().0.find(hash).cloned();
-                        if vinyl.as_ref().is_some_and(|vinyl| vinyl.unique) {
-                            graphics_cart.extend(
-                                car_vinyls::cleared_by_unique(layer)
-                                    .into_iter()
-                                    .map(|slot| (slot, None)),
-                            );
-                        }
                         setup_preview = None;
                         if vinyl.as_ref().is_some_and(|vinyl| vinyl.remap) {
                             vinyl_colour_slot = 0;
-                            let chosen = setup_part(
-                                &player.custom,
-                                &graphics_cart,
-                                car_vinyls::colour_slots(layer)[0],
-                            )
-                            .unwrap_or(car_vinyls::default_colours()[0]);
-                            let at = player
-                                .source
-                                .vinyls()
-                                .0
-                                .colours
-                                .iter()
-                                .position(|colour| colour.hash == chosen)
-                                .unwrap_or(0);
+                            let at = first_vinyl_colour(&player, &graphics_cart, layer);
                             menu.open_at(pause_menu::Page::VinylColours);
                             menu.select(pause_menu::Page::VinylColours, at);
                             runlog.event("pause_page", pause_menu::Page::VinylColours.log());
@@ -36880,7 +39528,10 @@ fn main() {
                     }
                     Some(ShopAnswer::VinylColour { layer, slot, hash }) => {
                         // The colour into the cart, and on to the next slot.
-                        graphics_cart.push((car_vinyls::colour_slots(layer)[slot], Some(hash)));
+                        with_cart_car(&player, |car| {
+                            let slot = car_vinyls::colour_slots(layer)[slot];
+                            graphics_cart::put(&mut graphics_cart, car, slot, Some(hash))
+                        });
                         setup_preview = None;
                         let count = setup_part(
                             &player.custom,
@@ -36900,7 +39551,10 @@ fn main() {
                         if area == car_paint::Area::Base {
                             paint_cart = Some(hash);
                         } else {
-                            graphics_cart.push((area.car_slot(), Some(hash)));
+                            with_cart_car(&player, |car| {
+                                let slot = area.car_slot();
+                                graphics_cart::put(&mut graphics_cart, car, slot, Some(hash))
+                            });
                         }
                         paint_preview = None;
                         setup_preview = None;
@@ -36916,7 +39570,9 @@ fn main() {
                     Some(ShopAnswer::SetDecal { slot, hash }) => {
                         // Into the cart (`0x53AF20`, `0x530290`), and back to
                         // the rows it was chosen from.
-                        graphics_cart.push((slot, hash));
+                        with_cart_car(&player, |car| {
+                            graphics_cart::put(&mut graphics_cart, car, slot, hash)
+                        });
                         setup_preview = None;
                         menu.open_at(pause_menu::Page::DecalZones);
                         menu.select(pause_menu::Page::DecalZones, decal_row);
@@ -36924,23 +39580,31 @@ fn main() {
                     Some(ShopAnswer::DecalLayout { zone, option, hash }) => {
                         // The layout in, the zone's decals off (`0x55FE90`),
                         // and on to its positions.
-                        graphics_cart.push((car_decals::layout_slot(zone), Some(hash)));
-                        for position in 0..car_decals::POSITIONS {
-                            graphics_cart.push((car_decals::decal_slot(zone, position), None));
-                        }
+                        with_cart_car(&player, |car| {
+                            for position in 0..car_decals::POSITIONS {
+                                let slot = car_decals::decal_slot(zone, position);
+                                graphics_cart::put(&mut graphics_cart, car, slot, None);
+                            }
+                            let slot = car_decals::layout_slot(zone);
+                            graphics_cart::put(&mut graphics_cart, car, slot, Some(hash))
+                        });
                         decal_menu = car_decals::Menu::Layout { zone, option };
                         menu.select(pause_menu::Page::DecalZones, 0);
                     }
                     Some(ShopAnswer::ClearDecals { zone }) => {
-                        for position in 0..car_decals::POSITIONS {
-                            graphics_cart.push((car_decals::decal_slot(zone, position), None));
-                        }
+                        with_cart_car(&player, |car| {
+                            for position in 0..car_decals::POSITIONS {
+                                let slot = car_decals::decal_slot(zone, position);
+                                graphics_cart::put(&mut graphics_cart, car, slot, None);
+                            }
+                        });
                     }
                     Some(ShopAnswer::PurchaseSetup) => {
                         // The cart onto the car (`0x547570`), saved as the
                         // Body shop's parts are: every part paid for, owned
                         // or not, the vinyls and decals marked owned, then
-                        // the paint.
+                        // the paint; what changes nothing dropped first.
+                        with_cart_car(&player, |car| graphics_cart::prune(&mut graphics_cart, car));
                         let cost = graphics_cart_cost(
                             &graphics_cart,
                             paint_cart,
@@ -36951,6 +39615,13 @@ fn main() {
                         );
                         bank_balance = bank::pay(bank_balance, cost);
                         player.spent = bank::spent_on_purchase(player.spent, cost);
+                        // Any word left is a change, one that costs nothing
+                        // (a vinyl or decal off, a colour) too.
+                        if shop_visit.is_none()
+                            && (paint_cart.is_some() || !graphics_cart.is_empty())
+                        {
+                            save_point_pending = Some(savegame::Point::CarChanged);
+                        }
                         for (slot, part) in std::mem::take(&mut graphics_cart) {
                             if let Some(hash) = part.filter(|_| graphics_cart::marks_owned(slot)) {
                                 if !player.owned.contains(&hash) {
@@ -36958,9 +39629,6 @@ fn main() {
                                 }
                             }
                             player.custom = with_custom_part(&player.custom, slot, part);
-                        }
-                        if cost > 0 && shop_visit.is_none() {
-                            save_point_pending = Some(savegame::Point::CarChanged);
                         }
                         if let Some(hash) = paint_cart.take() {
                             player.custom =
@@ -36976,9 +39644,6 @@ fn main() {
                                         .map_or("?", |paint| paint.name.as_str())
                                 ),
                             );
-                            if shop_visit.is_none() {
-                                save_point_pending = Some(savegame::Point::CarChanged);
-                            }
                         }
                     }
                     Some(ShopAnswer::Specialty { row, hash, price }) => {
@@ -37032,7 +39697,7 @@ fn main() {
                             &format!(
                                 "{} {} {}",
                                 player.name,
-                                row.label(),
+                                row.log(),
                                 specialties
                                     .as_ref()
                                     .and_then(|catalogue| {
@@ -37109,6 +39774,9 @@ fn main() {
                     }
                     Some(ShopAnswer::LeaveGraphics { buy }) => {
                         if buy {
+                            with_cart_car(&player, |car| {
+                                graphics_cart::prune(&mut graphics_cart, car)
+                            });
                             let cost = graphics_cart_cost(
                                 &graphics_cart,
                                 paint_cart,
@@ -37119,6 +39787,11 @@ fn main() {
                             );
                             bank_balance = bank::pay(bank_balance, cost);
                             player.spent = bank::spent_on_purchase(player.spent, cost);
+                            if shop_visit.is_none()
+                                && (paint_cart.is_some() || !graphics_cart.is_empty())
+                            {
+                                save_point_pending = Some(savegame::Point::CarChanged);
+                            }
                             for (slot, part) in std::mem::take(&mut graphics_cart) {
                                 if let Some(hash) =
                                     part.filter(|_| graphics_cart::marks_owned(slot))
@@ -37132,9 +39805,6 @@ fn main() {
                             if let Some(hash) = paint_cart {
                                 player.custom =
                                     with_custom_part(&player.custom, PAINT_SLOT, Some(hash));
-                                if shop_visit.is_none() {
-                                    save_point_pending = Some(savegame::Point::CarChanged);
-                                }
                             }
                         }
                         paint_cart = None;
@@ -37262,6 +39932,7 @@ fn main() {
                                 marks.count()
                             ),
                         );
+                        settle_race_records(&mut runlog, true);
                         runlog.close();
                         unsafe { sceKernelExitProcess(0) };
                     }
@@ -37357,39 +40028,21 @@ fn main() {
                         .and_then(|visit| shop_doors.get(visit))
                         .filter(|door| door.shop.kind != shops::ShopKind::CarLot)
                     {
-                        let leave = match shop_page {
-                            Some(pause_menu::Page::Crib | pause_menu::Page::Garage) => {
-                                shop_saves::Leave::Crib
-                            }
-                            _ => shop_saves::Leave::Door,
-                        };
-                        let kept = shop_snapshot.kept();
-                        let changed = shop_snapshot.changed(&shop_state(
+                        let state = shop_state(
                             &save_game,
                             &player,
                             performance_shop.as_ref(),
                             &performance_parts,
                             bank_balance,
-                        ));
-                        let follows = shop_saves::follows(leave, changed, &mut false);
-                        if let shop_saves::Follows::SavePoint(_) = follows {
-                            door_point = Some(match leave {
-                                shop_saves::Leave::Crib => savegame::Point::CribLeft,
-                                _ => savegame::Point::ShopLeft,
-                            });
-                        }
-                        runlog.event(
-                            "shop_save_point",
-                            &format!(
-                                "{} {leave:?}: {}",
-                                door.shop.name,
-                                match (kept, changed) {
-                                    (false, _) => "none kept (Save Off), not saved",
-                                    (true, false) => "unchanged, not saved",
-                                    (true, true) => "changed, a save point",
-                                }
-                            ),
                         );
+                        door_point = shop_leave_point(
+                            &mut shop_snapshot,
+                            &state,
+                            &door.shop.name,
+                            shop_page,
+                            &mut runlog,
+                        )
+                        .or(door_point);
                     }
                     // Out, with the car as it stands: the way out plays once
                     // the menu has closed.
@@ -37413,7 +40066,7 @@ fn main() {
                 if page == pause_menu::Page::TestList {
                     test_list.current = Some(menu.selected());
                 }
-                let list_len = match page {
+                let mut list_len = match page {
                     page if tuning_rows(page, tuning_session.as_ref()).is_some() => {
                         tuning_rows(page, tuning_session.as_ref()).unwrap_or(0)
                     }
@@ -37609,27 +40262,28 @@ fn main() {
                     } else {
                         None
                     };
-                    let part = |slot: u16| setup_part(&player.custom, &graphics_cart, slot);
-                    let unique_on = car_vinyls::LAYER_SLOTS.iter().any(|&slot| {
-                        part(slot)
-                            .and_then(|hash| player.source.vinyls().0.find(hash))
-                            .is_some_and(|vinyl| vinyl.unique)
+                    let swapped = target.filter(|&target| {
+                        with_cart_car(&player, |car| {
+                            let [from, to] = [layer, target].map(|k| car_vinyls::LAYER_SLOTS[k]);
+                            graphics_cart::reorder(&mut graphics_cart, car, from, to)
+                        })
                     });
-                    if let Some(target) = target
-                        .filter(|_| !unique_on && part(car_vinyls::LAYER_SLOTS[layer]).is_some())
-                    {
-                        let mut swapped = Vec::new();
-                        for (from, to) in [(layer, target), (target, layer)] {
-                            swapped.push((
-                                car_vinyls::LAYER_SLOTS[to],
-                                part(car_vinyls::LAYER_SLOTS[from]),
-                            ));
-                            for (n, &slot) in car_vinyls::colour_slots(from).iter().enumerate() {
-                                swapped.push((car_vinyls::colour_slots(to)[n], part(slot)));
-                            }
-                        }
-                        graphics_cart.extend(swapped);
+                    if let Some(target) = swapped {
                         menu.select(pause_menu::Page::VinylLayers, target);
+                    } else if pressed & SCE_CTRL_SQUARE != 0
+                        && layer_repaints(&player, &graphics_cart, layer)
+                    {
+                        // Repaint (`0x56AC51`): the layer's vinyl's colours.
+                        vinyl_layer = layer;
+                        vinyl_colour_slot = 0;
+                        setup_preview = None;
+                        let at = first_vinyl_colour(&player, &graphics_cart, layer);
+                        menu.open_at(pause_menu::Page::VinylColours);
+                        menu.select(pause_menu::Page::VinylColours, at);
+                        // The rows the menu steps below: the layers' four
+                        // held the cursor to the fourth swatch.
+                        list_len = player.source.vinyls().0.colours.len();
+                        runlog.event("pause_page", pause_menu::Page::VinylColours.log());
                     }
                 }
                 // The Decal Shop goes back up its own rows before it leaves
@@ -37664,6 +40318,9 @@ fn main() {
                             let at = car_decals::row_in_parent(decal_menu, decal_wide);
                             decal_menu = up;
                             menu.select(pause_menu::Page::DecalZones, at);
+                            // A quarter panel's one or two rows held it to
+                            // the rear window's.
+                            list_len = car_decals::rows(up, decal_wide).len();
                             pause_menu::Buttons {
                                 back: false,
                                 ..buttons
@@ -37697,6 +40354,7 @@ fn main() {
                         })
                         .unwrap_or(menu.selected().min(decal_list.len().saturating_sub(1)));
                     menu.select(pause_menu::Page::Decals, at);
+                    list_len = decal_list.len();
                     setup_preview = Some((decal_slot, decal_list[at], Instant::now()));
                     pause_menu::Buttons {
                         square: false,
@@ -37740,83 +40398,99 @@ fn main() {
                 } else {
                     buttons
                 };
-                // A tuning slider (item 80): LEFT and RIGHT step it as the
-                // original's widget does (`tuning_menu::Widgets`), X puts it
-                // back at rest (`PAD_BUTTON1`, `0x59B150`), SQUARE the whole
-                // page's.
+                // A tuning category's page (item 80, `tuning_screens`): a
+                // slider's and the nitrous's LEFT and RIGHT step it, the
+                // graph's pick a point that UP and DOWN step; SQUARE
+                // (`PAD_BUTTON1`) puts the current setting back at rest and
+                // SELECT, or a tap on its words, opens its tip
+                // (`PAD_BUTTON4`). X does nothing.
                 let buttons = match tuning_session
                     .as_mut()
                     .filter(|_| menu.page() == pause_menu::Page::TuneSliders)
                 {
                     Some(session) => {
-                        let category = session.category;
                         if let Some(tuner) = session.tuner.as_mut() {
-                            let rows = tuning_menu::rows(tuner, category, &strings);
-                            if let Some(row) = rows.get(menu.selected()) {
-                                let direction = match (buttons.left, buttons.right) {
-                                    (true, false) => -1,
-                                    (false, true) => 1,
-                                    _ => 0,
-                                };
-                                // Its own sounds on every press, moved or
-                                // not (`0x5650C0`, `fe_screen_sounds`).
-                                let press = match direction {
-                                    -1 => Some(fe_screen_sounds::Press::Left),
-                                    1 => Some(fe_screen_sounds::Press::Right),
-                                    _ => buttons.cross.then_some(fe_screen_sounds::Press::Reset),
-                                };
-                                if let Some(sound) =
-                                    press.and_then(fe_screen_sounds::tuning_sliders)
-                                {
-                                    sound.push(&mut fe_events, &mut fe_ids);
-                                }
-                                let changed = if direction != 0 {
-                                    session
-                                        .widgets
-                                        .step(tuner, row.setting, row.point, direction)
-                                } else if buttons.cross {
-                                    session.widgets.reset(tuner, row.setting);
-                                    true
-                                } else {
-                                    false
-                                };
-                                if changed {
-                                    runlog.event(
-                                        "tuning_setting",
-                                        &format!(
-                                            "{} {} {}: {} bytes {:?}",
-                                            car_tuning::PROFILE_NAMES[session.profile],
-                                            row.name,
-                                            if direction == 0 { "reset" } else { "step" },
-                                            tuning_menu::rows(tuner, category, &strings)
-                                                .get(menu.selected())
-                                                .map_or(String::new(), |row| row.value.clone()),
-                                            tuner.setup.0
-                                        ),
-                                    );
-                                }
-                            }
-                            if buttons.square {
-                                for &setting in category.settings() {
-                                    tuner.reset(setting);
-                                }
-                                tuner.rebuild();
-                                session.widgets = tuning_menu::Widgets::default();
+                            tuner.metric = settings.get(pause_menu::Key::SpeedUnits) >= 0.5;
+                        }
+                        let category = session.category;
+                        let graph = tuning_screens::package(category) == tuning_screens::GRAPH;
+                        let at = if graph {
+                            session.widgets.point
+                        } else {
+                            menu.selected()
+                        };
+                        let row = session.rows(&strings).get(at).cloned();
+                        let tip = (pad_now.buttons & !before.buttons | pressed)
+                            & fe_touch::menu_bits(fe_touch::message::PAD_BUTTON4)
+                            != 0
+                            && shop_dialog.is_none();
+                        let across = i32::from(buttons.right) - i32::from(buttons.left);
+                        let up = i32::from(buttons.up) - i32::from(buttons.down);
+                        let direction = if graph { up } else { across };
+                        // The sliders' own sounds on every press, moved or
+                        // not (`0x5650C0`, `fe_screen_sounds`); the graph
+                        // and the nitrous are silent (`0x5654D0`).
+                        let press = match direction {
+                            -1 => Some(fe_screen_sounds::Press::Left),
+                            1 => Some(fe_screen_sounds::Press::Right),
+                            _ if buttons.square => Some(fe_screen_sounds::Press::Reset),
+                            _ => tip.then_some(fe_screen_sounds::Press::Tip),
+                        };
+                        if let Some(sound) = press
+                            .filter(|_| tuning_screens::sounds(category))
+                            .and_then(fe_screen_sounds::tuning_sliders)
+                        {
+                            sound.push(&mut fe_events, &mut fe_ids);
+                        }
+                        if graph && across != 0 {
+                            session.widgets.pick(across);
+                        }
+                        if let (Some(row), Some(tuner)) = (row.as_ref(), session.tuner.as_mut()) {
+                            let changed = if direction != 0 {
+                                session
+                                    .widgets
+                                    .step(tuner, row.setting, row.point, direction)
+                            } else if buttons.square {
+                                session.widgets.reset(tuner, row.setting);
+                                true
+                            } else {
+                                false
+                            };
+                            if changed {
+                                let bytes = tuner.setup.0;
                                 runlog.event(
                                     "tuning_setting",
                                     &format!(
-                                        "{} {:?} reset",
+                                        "{} {} {}: {} bytes {bytes:?}",
                                         car_tuning::PROFILE_NAMES[session.profile],
-                                        category
+                                        row.name,
+                                        if direction == 0 { "reset" } else { "step" },
+                                        session
+                                            .rows(&strings)
+                                            .get(at)
+                                            .map_or("", |row| row.value.as_str()),
                                     ),
                                 );
+                            } else if tip && direction == 0 {
+                                let body = tuning_menu::tip(row.setting);
+                                runlog.event("tuning_tip", &format!("{}: {body:08X}", row.name));
+                                shop_dialog = Some(ShopDialog {
+                                    text: strings.resolve(body).to_string(),
+                                    yes: ShopAnswer::Notice,
+                                    no: ShopAnswer::Notice,
+                                    asked: generic_dialog::asked::TUNE_TIP,
+                                });
                             }
                         }
+                        // One control, which UP and DOWN do not leave.
+                        let single = !tuning_screens::sounds(category);
                         pause_menu::Buttons {
                             left: false,
                             right: false,
                             cross: false,
                             square: false,
+                            up: buttons.up && !single,
+                            down: buttons.down && !single,
                             ..buttons
                         }
                     }
@@ -37889,6 +40563,24 @@ fn main() {
                             ),
                         );
                     }
+                    pause_menu::Buttons {
+                        square: false,
+                        ..buttons
+                    }
+                } else {
+                    buttons
+                };
+                // The Nitrous Purge list's PAD_BUTTON1 (`shop_purge`): its
+                // press here, its release where the sound is sent.
+                let buttons = if buttons.square
+                    && menu.page() == pause_menu::Page::SpecialtyParts
+                    && specialty_browse == car_specialties::Row::NitrousPurge
+                {
+                    shop_purge.press();
+                    runlog.event(
+                        "shop_purge",
+                        &format!("hood {:?} wheels {:?}", purge_nozzles.0, purge_nozzles.1),
+                    );
                     pause_menu::Buttons {
                         square: false,
                         ..buttons
@@ -38028,9 +40720,8 @@ fn main() {
                                 car_specialties::Row::main(in_garage(shop_visit, &shop_doors))
                                     .get(selected)
                                     .copied();
-                            specialty_locked(shops.as_ref(), row, &player, &shop_tables).then(
-                                || format!("specialty {}", row.map_or("?", |row| row.label())),
-                            )
+                            specialty_locked(shops.as_ref(), row, &player, &shop_tables)
+                                .then(|| format!("specialty {}", row.map_or("?", |row| row.log())))
                         }
                         // A rim brand with none of its rims offered
                         // (`0x5463B0`, `0x543D98`).
@@ -38272,6 +40963,7 @@ fn main() {
                                     .map(career_crib_map::track_records)
                                     .unwrap_or_default();
                                 let won = &save_game.won;
+                                settle_race_records(&mut runlog, true);
                                 let records = read_race_records();
                                 crib_map = career_catalogue.as_ref().map(|catalogue| {
                                     career_crib_map::Screen::open(
@@ -38463,6 +41155,12 @@ fn main() {
                             sound.push(&mut fe_events, &mut fe_ids);
                         }
                     }
+                    // The tuning's graph and nitrous: silent, BACK too
+                    // (`0x5654D0`).
+                    None if page == pause_menu::Page::TuneSliders
+                        && tuning_session
+                            .as_ref()
+                            .is_some_and(|session| !tuning_screens::sounds(session.category)) => {}
                     // UP and DOWN on every press, held at an end or not:
                     // the performance parts (`0x569EE0`) and the tuning's
                     // sliders (`0x5650C0`), their widget menus silent.
@@ -38898,7 +41596,15 @@ fn main() {
                                 profile: None,
                                 door: shop_visit,
                             };
-                            if test_track_asked {
+                            let owed = owed_save_point(
+                                &mut save_point_pending,
+                                &mut door_point,
+                                &settings,
+                            );
+                            if owed.is_some() {
+                                save_prompt = owed;
+                            }
+                            if test_track_asked || owed.is_some() {
                                 prompt_then = Some(dyno);
                             } else {
                                 carry_game(&save_game, shop_snapshot.held(), &mut runlog, "dyno");
@@ -39054,6 +41760,7 @@ fn main() {
                                 &player.name,
                                 player.index,
                                 performance_fitted.as_ref(),
+                                rating_normalisers.as_ref(),
                                 metric,
                             );
                             runlog.event("dyno_run", &session.dyno_line(&player.name, run));
@@ -39110,6 +41817,7 @@ fn main() {
                                         &player.name,
                                         player.index,
                                         performance_fitted.as_ref(),
+                                        rating_normalisers.as_ref(),
                                         metric,
                                     );
                                     // The Results are a model's, as the
@@ -39314,8 +42022,8 @@ fn main() {
                         index,
                     } if index >= tuning_menu::Category::ALL.len() => {
                         // Restore Defaults (item 130): every setting of the
-                        // profile back to rest, as each page's SQUARE does
-                        // its own (`0x59B150`).
+                        // profile back to rest, as SQUARE on a category's
+                        // page does one (`0x59B150`).
                         if let Some(session) = tuning_session.as_mut() {
                             if let Some(tuner) = session.tuner.as_mut() {
                                 for category in tuning_menu::Category::ALL {
@@ -39350,6 +42058,8 @@ fn main() {
                         }) {
                             session.category = category;
                             session.widgets = tuning_menu::Widgets::default();
+                            session.first.set(0);
+                            session.lit.set(None);
                             menu.open_at(pause_menu::Page::TuneSliders);
                             menu.select(pause_menu::Page::TuneSliders, 0);
                             runlog.event(
@@ -39847,11 +42557,9 @@ fn main() {
                             // mid-race), back to this row on its exit.
                             Some(race_pause::Action::Replay) => {
                                 // The streamer's loads in flight
-                                // (`0x88F1A8`): a card read, a merge, or a
-                                // reset waiting on its ground's.
-                                let loading = pending_load.is_some()
-                                    || merge_in_flight
-                                    || queued_reset.is_some();
+                                // (`0x88F1A8`): a card read, or a reset
+                                // waiting on its ground's.
+                                let loading = pending_load.is_some() || queued_reset.is_some();
                                 let live = race_pause::replay_live(
                                     replay_recording.is_some(),
                                     replay_store.instant_count(),
@@ -39888,6 +42596,9 @@ fn main() {
                                     );
                                     replay_view = Some(ReplayView {
                                         playback: replay::Playback::start(recording),
+                                        director: open_director(run_clock),
+                                        clock: 0.0,
+                                        camera_us: 0,
                                         seek,
                                         back: ReplayBack::Pause {
                                             row: index,
@@ -40594,15 +43305,22 @@ fn main() {
                                 saves_place.then_some(&safe_respawn),
                                 bank_balance,
                             );
-                            carry_game(&save_game, shop_snapshot.held(), &mut runlog, "dyno");
-                            relaunch(
-                                boot_request::Request::Dyno {
-                                    profile: None,
-                                    door: shop_visit,
-                                },
-                                &mut runlog,
-                                globalb_bundle.as_deref(),
+                            let dyno = boot_request::Request::Dyno {
+                                profile: None,
+                                door: shop_visit,
+                            };
+                            let owed = owed_save_point(
+                                &mut save_point_pending,
+                                &mut door_point,
+                                &settings,
                             );
+                            if owed.is_some() {
+                                save_prompt = owed;
+                                prompt_then = Some(dyno);
+                            } else {
+                                carry_game(&save_game, shop_snapshot.held(), &mut runlog, "dyno");
+                                relaunch(dyno, &mut runlog, globalb_bundle.as_deref());
+                            }
                         }
                         menu.set_tune_from(pause_menu::Page::Performance);
                         menu.open_at(pause_menu::Page::TuneModes);
@@ -40704,8 +43422,10 @@ fn main() {
                     }
                     pause_menu::Outcome::Picked {
                         page: pause_menu::Page::TrunkAudio,
-                        index: 1,
-                    } => {
+                        index,
+                    } if car_specialties::TRUNK_PAGE.get(index)
+                        == Some(&car_specialties::Row::TrunkComponents) =>
+                    {
                         // Audio Components: the positions the layout offers
                         // (`0x6103F0`), "Trunk Slot n".
                         trunk_positions = car_trunk_audio::positions(
@@ -40751,7 +43471,7 @@ fn main() {
                             trunk_layout_level(specialties.as_ref(), &player),
                         )
                         .unwrap_or_default();
-                        runlog.event("shop_locked", &format!("{} {label}", row.label()));
+                        runlog.event("shop_locked", &format!("{} {label}", row.log()));
                         shop_dialog = Some(ShopDialog {
                             text: shop_text(&strings, label),
                             yes: ShopAnswer::Notice,
@@ -40797,7 +43517,7 @@ fn main() {
                                             car_specialties::Part::named(
                                                 option.hash,
                                                 &option.label,
-                                                None,
+                                                option.label_hash,
                                                 option.level,
                                             )
                                         })
@@ -40844,7 +43564,7 @@ fn main() {
                             &format!(
                                 "{} {} listed {} of {total}",
                                 pause_menu::Page::SpecialtyParts.log(),
-                                specialty_browse.label(),
+                                specialty_browse.log(),
                                 specialty_listed.len(total)
                             ),
                         );
@@ -40905,7 +43625,7 @@ fn main() {
                             if continue_specialty {
                                 shop_dialog = Some(if !row.built() {
                                     ShopDialog {
-                                        text: format!("{} is not built yet.", row.label()),
+                                        text: format!("{} is not built yet.", row.log()),
                                         yes: ShopAnswer::Notice,
                                         no: ShopAnswer::Notice,
                                         asked: generic_dialog::Asked::OURS,
@@ -41123,11 +43843,7 @@ fn main() {
                             );
                         }
                         if !vinyl_list.is_empty() {
-                            let fitted = setup_part(
-                                &player.custom,
-                                &graphics_cart,
-                                car_vinyls::LAYER_SLOTS[vinyl_layer],
-                            );
+                            let fitted = browsed_vinyl(&player, &graphics_cart, vinyl_layer);
                             let at = vinyl_list
                                 .iter()
                                 .position(|vinyl| Some(vinyl.hash) == fitted)
@@ -41355,8 +44071,11 @@ fn main() {
                                         });
                                     }
                                     Some(hash) if Some(hash) != now => {
-                                        graphics_cart
-                                            .push((car_decals::layout_slot(zone), Some(hash)));
+                                        with_cart_car(&player, |car| {
+                                            let slot = car_decals::layout_slot(zone);
+                                            let cart = &mut graphics_cart;
+                                            graphics_cart::put(cart, car, slot, Some(hash))
+                                        });
                                         decal_menu = car_decals::Menu::Layout { zone, option };
                                         menu.select(pause_menu::Page::DecalZones, 0);
                                     }
@@ -41766,9 +44485,6 @@ fn main() {
             // upgraded, its handling rebuilt from it, and the car put back at
             // rest where it stands, as a switch does, since the gearbox may
             // change under it.
-            if !pause_menu_open || tuning_session.is_none() {
-                tuning_hidden = false;
-            }
             // Tuning left by closing the menu keeps its edits, as Quit
             // Tuning does (item 80).
             if !pause_menu_open {
@@ -42259,11 +44975,26 @@ fn main() {
             if !in_graphics {
                 graphics_cart.clear();
             }
+            // The shop's first page opening drops what changes nothing
+            // (`0x5571B0`), before its total and its questions read the cart.
+            let first_page = in_graphics && menu.page() == pause_menu::Page::GraphicsShop;
+            if first_page && !graphics_first_page && !graphics_cart.is_empty() {
+                let before = graphics_cart.len();
+                with_cart_car(&player, |car| graphics_cart::prune(&mut graphics_cart, car));
+                runlog.event(
+                    "graphics_cart",
+                    &format!("{before} words, {} left", graphics_cart.len()),
+                );
+            }
+            graphics_first_page = first_page;
             let moving = setup_preview.is_some_and(|(_, _, since)| since.elapsed() < rest);
             if !moving {
                 let previewed = setup_preview.map(|(slot, part, _)| (slot, part));
+                let alone = previewed
+                    .is_some_and(|word| vinyl_browsed_alone(&player, &graphics_cart, word));
                 let part_of = |slot: u16| match previewed {
                     Some((each, part)) if each == slot => part,
+                    Some(_) if alone && car_vinyls::LAYER_SLOTS.contains(&slot) => None,
                     _ => setup_part(&player.custom, &graphics_cart, slot),
                 };
                 let wanted_vinyls = car_vinyls::layers_of(&part_of);
@@ -42331,6 +45062,20 @@ fn main() {
                 player.rim_shown = rim;
                 let body = player.asset.body;
                 match rebuild_player_model(&mut player, body, &global_texture_bytes, glass_colour) {
+                    // One that did not read left the stock wheels on with no
+                    // word of it (run 0449's spinners).
+                    Ok(_) if player.asset.rim_error.is_some() => runlog.event(
+                        "rim_preview_failed",
+                        &format!(
+                            "{} {}: {}",
+                            player.name,
+                            player
+                                .source
+                                .rim()
+                                .map_or_else(|| "stock".to_string(), car_rims::Rim::label),
+                            player.asset.rim_error.as_deref().unwrap_or("")
+                        ),
+                    ),
                     Ok(ms) => runlog.event(
                         "rim_preview",
                         &format!(
@@ -42362,8 +45107,10 @@ fn main() {
                     leaving_parts = true;
                 }
             }
-            // A conversion builds the car again with its parts unchanged.
-            let carbon_now = std::mem::take(&mut carbon_rebuild);
+            // A conversion builds the car again with its parts unchanged, and
+            // so does a model the heap refused, once it is due.
+            let carbon_now =
+                std::mem::take(&mut carbon_rebuild) || player.model_owed.due(Instant::now());
             if let Some(body) = wanted_body
                 .or(carbon_now.then_some(player.asset.body))
                 .filter(|body| *body != player.asset.body || carbon_now)
@@ -42382,7 +45129,14 @@ fn main() {
                             body.summary(&player.asset.body_catalogue),
                         ),
                     ),
-                    Err(error) => runlog.event("body_preview_failed", &error),
+                    Err(error) => {
+                        runlog.event("body_preview_failed", &error);
+                        // The parts it was left with are its own all the
+                        // same, for the save and for the build it is owed.
+                        if leaving_parts && stream_errors::is_allocation_failure(&error) {
+                            player.asset.body = body;
+                        }
+                    }
                 }
             }
             if leaving_parts {
@@ -42475,38 +45229,42 @@ fn main() {
                         // The car being left keeps what it draws; its shop
                         // files go before the new car asks for its own.
                         player.source.release_caches();
-                        match load_player_car(
-                            &name,
-                            index,
-                            globalb_bundle.as_deref(),
-                            &global_texture_bytes,
-                            glass_colour,
-                            &|body: &car_body::Fitted, catalogue: &car_body::Catalogue| {
-                                car_build(
-                                    performance_shop.as_ref(),
-                                    next_parts,
-                                    body,
-                                    catalogue,
-                                    &next_tuning,
-                                    driven_profile,
-                                    race_mode,
-                                    &next_unique,
-                                )
-                            },
-                            &|catalogue: &car_body::Catalogue| match kept.as_ref() {
-                                Some(car) => car.fitted(catalogue).0,
-                                None => car_body::Fitted::default(),
-                            },
-                            kept.as_ref()
-                                .map(|car| car.custom.clone())
-                                .unwrap_or_default(),
-                            paint_catalogue.as_ref(),
-                            specialties.as_ref(),
-                            performance_shop
-                                .as_ref()
-                                .map_or((0, 0), |shop| shop.looks(&next_parts)),
-                            false,
-                        ) {
+                        // One the heap refuses leaves the old car as well.
+                        let next = worker_guard::answer(|| {
+                            load_player_car(
+                                &name,
+                                index,
+                                globalb_bundle.as_deref(),
+                                &global_texture_bytes,
+                                glass_colour,
+                                &|body: &car_body::Fitted, catalogue: &car_body::Catalogue| {
+                                    car_build(
+                                        performance_shop.as_ref(),
+                                        next_parts,
+                                        body,
+                                        catalogue,
+                                        &next_tuning,
+                                        driven_profile,
+                                        race_mode,
+                                        &next_unique,
+                                    )
+                                },
+                                &|catalogue: &car_body::Catalogue| match kept.as_ref() {
+                                    Some(car) => car.fitted(catalogue).0,
+                                    None => car_body::Fitted::default(),
+                                },
+                                kept.as_ref()
+                                    .map(|car| car.custom.clone())
+                                    .unwrap_or_default(),
+                                paint_catalogue.as_ref(),
+                                specialties.as_ref(),
+                                performance_shop
+                                    .as_ref()
+                                    .map_or((0, 0), |shop| shop.looks(&next_parts)),
+                                false,
+                            )
+                        });
+                        match next {
                             Err(error) => runlog.event(
                                 "car_switch_failed",
                                 &format!("{name} index {index}: {error}; still {}", player.name),
@@ -42516,6 +45274,9 @@ fn main() {
                                 // Item 86: where in the switch the GPU's
                                 // context is written, if it is.
                                 check_gpu_context(&mut scene_watch, &mut runlog, "car switch load");
+                                // As the boot's car: the menu that asked for
+                                // it may have closed already.
+                                car.source.release_caches();
                                 car.tuning = next_tuning;
                                 car.unique_perf = next_unique.clone();
                                 performance_parts = next_parts;
@@ -42609,6 +45370,7 @@ fn main() {
                                     here.heading,
                                     vehicle_config.idle_rpm,
                                 );
+                                hydraulics.fit(0, &mut hydraulic_lift);
                                 wheel_contact_history = [None; 4];
                                 ground_recent.clear();
                                 if let Some(world) = player.contact.as_mut() {
@@ -43198,8 +45960,8 @@ fn main() {
         // asked for or the menu shut, the player's own comes back before the
         // save point, the switch or the shop's exit below can read it.
         // The crib's Car Select and the lot's browse of the garage (mode 5)
-        // build a garage slot's car as kept, the car in use as driven and
-        // nothing new for a slot with no car (`career_car_select::
+        // build a garage slot's car as kept, the car in use as driven, and
+        // turn to an empty disc for a slot with no car (`career_car_select::
         // turntable`, `0x4B04C0`, `0x4AFFA0`).
         let garage_browse = career_select.is_some() || (lot_offer.is_some() && !career_lot);
         let lot_browsing = pause_menu_open
@@ -43210,6 +45972,11 @@ fn main() {
         if lot_browsing {
             let row = menu.selected();
             if lot_rest.is_none_or(|(rested, _)| rested != row) {
+                lot_right = showroom::browse_right(
+                    career_select.is_some(),
+                    lot_rest.map(|(from, _)| from),
+                    row,
+                );
                 lot_rest = Some((row, Instant::now()));
             }
             let rested =
@@ -43232,26 +45999,72 @@ fn main() {
                 Some(career_car_select::Turntable::Saved(slot)) => save_game.garage.get(slot),
                 _ => None,
             };
-            if lot_loaded != Some(row)
-                && matches!(
-                    shown,
-                    Some(career_car_select::Turntable::Own | career_car_select::Turntable::Keep)
-                )
-            {
-                // The car in use comes back at once (it is held, not
-                // read); a slot with no car leaves the last one standing.
-                lot_loaded = Some(row);
-                if let (Some(career_car_select::Turntable::Own), Some(own)) =
-                    (shown, lot_held_car.take())
-                {
-                    wait_gpu();
-                    drop(std::mem::replace(&mut player, own));
-                    specialty_shown = None;
-                    runlog.event("lot_car", &format!("{} back for row {row}", player.name));
+            // A step during a turn waits for its end (`0x4D8030`'s one slot,
+            // taken at `0x4D82D0`'s state 2's end).
+            let platform_rests =
+                lot_leaving.is_none() && !garage.as_ref().is_some_and(GarageView::platform_turns);
+            let own_looks = (
+                car_rims::front_camber_units(&performance_parts, 0),
+                neon_colours,
+            );
+            let mut turned = false;
+            let changed = rested && platform_rests && lot_loaded != Some(row);
+            match shown {
+                // The car in use comes back held, not read.
+                Some(career_car_select::Turntable::Own) if changed => {
+                    lot_loaded = Some(row);
+                    if let Some(own) = lot_held_car.take() {
+                        turned = lot_stand(
+                            &mut player,
+                            own,
+                            false,
+                            &mut lot_held_car,
+                            garage.as_mut(),
+                            lot_right,
+                            own_looks,
+                            &mut lot_leaving,
+                        );
+                        specialty_shown = None;
+                        runlog.event("lot_car", &format!("{} back for row {row}", player.name));
+                    } else if let Some(turning) = garage
+                        .as_mut()
+                        .and_then(|view| view.turning.as_mut())
+                        .filter(|turning| turning.platform.vacant())
+                    {
+                        // An empty slot had taken it away: it comes round.
+                        turning.platform.start(lot_right);
+                        turned = true;
+                        runlog.event("lot_car", &format!("{} back for row {row}", player.name));
+                    }
                 }
+                Some(career_car_select::Turntable::Empty { locked }) if changed => {
+                    lot_loaded = Some(row);
+                    if let Some(view) = garage.as_mut() {
+                        let (turns, failed) = lot_empty(
+                            view,
+                            lot_right,
+                            locked,
+                            padlock.as_ref(),
+                            globalb_bundle.as_deref(),
+                            &lighting_config.car_light,
+                        );
+                        turned = turns;
+                        runlog.event(
+                            "lot_car",
+                            &format!(
+                                "none for row {row}, {}{}",
+                                if locked { "locked" } else { "open" },
+                                failed.map_or_else(String::new, |error| format!(
+                                    ", no padlock: {error}"
+                                )),
+                            ),
+                        );
+                    }
+                }
+                _ => {}
             }
             if let (true, Some((index, name))) = (
-                rested && lot_loaded != Some(row) && (shown.is_none() || kept.is_some()),
+                changed && (shown.is_none() || kept.is_some()),
                 car_choices.get(row).cloned(),
             ) {
                 lot_loaded = Some(row);
@@ -43259,26 +46072,33 @@ fn main() {
                 if lot_held_car.is_none() {
                     player.source.release_caches();
                 }
-                match load_lot_car(
-                    &name,
-                    index,
-                    kept,
-                    globalb_bundle.as_deref(),
-                    &global_texture_bytes,
-                    glass_colour,
-                    performance_shop.as_ref(),
-                    driven_profile,
-                    race_mode,
-                    paint_catalogue.as_ref(),
-                    specialties.as_ref(),
-                ) {
+                match worker_guard::answer(|| {
+                    load_lot_car(
+                        &name,
+                        index,
+                        kept,
+                        globalb_bundle.as_deref(),
+                        &global_texture_bytes,
+                        glass_colour,
+                        performance_shop.as_ref(),
+                        driven_profile,
+                        race_mode,
+                        paint_catalogue.as_ref(),
+                        specialties.as_ref(),
+                    )
+                }) {
                     Ok(car) => {
-                        // The GPU may still be drawing the car it replaces.
-                        wait_gpu();
-                        let replaced = std::mem::replace(&mut player, car);
-                        if lot_held_car.is_none() {
-                            lot_held_car = Some(replaced);
-                        }
+                        let hold = lot_held_car.is_none();
+                        turned = lot_stand(
+                            &mut player,
+                            car,
+                            hold,
+                            &mut lot_held_car,
+                            garage.as_mut(),
+                            lot_right,
+                            own_looks,
+                            &mut lot_leaving,
+                        );
                         specialty_shown = None;
                         runlog.event(
                             "lot_car",
@@ -43296,21 +46116,48 @@ fn main() {
                     Err(error) => runlog.event("lot_car_failed", &format!("{name}: {error}")),
                 }
             }
+            // The turn's sound, the car screens' step (`0x51DE30(5 or 4,
+            // 0x17)`), as the showroom's.
+            if turned {
+                fe_events.push((
+                    if lot_right {
+                        fe_sounds::Action::Right
+                    } else {
+                        fe_sounds::Action::Left
+                    },
+                    fe_sounds::Control::CarSel,
+                ));
+            }
         } else {
             lot_rest = None;
             lot_loaded = None;
             if let Some(own) = lot_held_car.take() {
                 wait_gpu();
                 drop(std::mem::replace(&mut player, own));
+                // Back at once where the front disc stands, a turn cut
+                // short with the car it took away.
+                lot_leaving = None;
+                if let Some(turning) = garage.as_mut().and_then(|view| view.turning.as_mut()) {
+                    turning.platform.settle();
+                }
                 specialty_shown = None;
                 runlog.event("lot_car", &format!("{} back", player.name));
+            }
+            // Left on a slot with no car: the car, its own by now, stands
+            // on the disc in front again.
+            if let Some(turning) = garage
+                .as_mut()
+                .and_then(|view| view.turning.as_mut())
+                .filter(|turning| turning.platform.vacant())
+            {
+                turning.platform.car_back();
             }
         }
 
         // A save point, once nothing is in the way: Gameplay > Save decides
         // whether it saves, asks or does nothing (`savegame::at`).
         if let Some(point) = save_point_pending {
-            if !pause_menu_open
+            if shop_saves::garage_left(pause_menu_open, menu.page())
                 && cutscene.is_none()
                 && pending_car_switch.is_none()
                 && queued_reset.is_none()
@@ -43561,7 +46408,7 @@ fn main() {
                                 marks.count()
                             ),
                         );
-                        quit_to_main_menu(&mut runlog, globalb_bundle.as_deref(), "post-race");
+                        quit_to_main_menu(&mut runlog, globalb_bundle.as_deref(), "save point");
                     }
                     relaunch(request, &mut runlog, globalb_bundle.as_deref());
                 }
@@ -43573,6 +46420,52 @@ fn main() {
         // exit marker, on the edge of the door facing out (`FOLLOWUP.md`
         // 1.3; the original's placement code is not traced).
         if let Some(visit) = shop_visit {
+            // Left with no question asked, START closing the menu or a car
+            // picked in its garage: compared here as the question's Yes
+            // compares (which leaves no `shop_page`), the car as it stands.
+            // A lot's save point is its purchase's.
+            if !pause_menu_open && pending_car_switch.is_none() && mark_keyboard.is_none() {
+                let unasked = shop_page.is_some();
+                if let (Some(page), Some(door)) = (
+                    shop_page.take(),
+                    shop_doors
+                        .get(visit)
+                        .filter(|door| door.shop.kind != shops::ShopKind::CarLot),
+                ) {
+                    let state = shop_state(
+                        &save_game,
+                        &player,
+                        performance_shop.as_ref(),
+                        &performance_parts,
+                        bank_balance,
+                    );
+                    door_point = shop_leave_point(
+                        &mut shop_snapshot,
+                        &state,
+                        &door.shop.name,
+                        Some(page),
+                        &mut runlog,
+                    )
+                    .or(door_point);
+                }
+                // A purchase's question START left open stays in the shop:
+                // it came back over the next pause menu, on the road. The
+                // tuning's own still want their answer.
+                if unasked
+                    && shop_dialog.as_ref().is_some_and(|dialog| {
+                        !matches!(
+                            dialog.yes,
+                            ShopAnswer::TuneStore { .. }
+                                | ShopAnswer::TuneSave { .. }
+                                | ShopAnswer::TuneQuit
+                        )
+                    })
+                {
+                    shop_dialog = None;
+                    shop_dialog_alt = None;
+                    shop_dialog_focus = None;
+                }
+            }
             let scene_frame = shop_doors.get(visit).and_then(|door| {
                 door.exit
                     .as_ref()
@@ -43669,12 +46562,6 @@ fn main() {
                         queued_reset = Some(destination);
                         queued_reset_ghost = false;
                     }
-                    // A shop's leave is a save point only when the career
-                    // changed while it was up, the lot's after a purchase
-                    // (`shop_saves`, `LotSnapshot`); it follows the car out.
-                    if let Some(point) = door_point.take() {
-                        save_point_pending = Some(point);
-                    }
                     runlog.event(
                         "shop_exit",
                         &format!(
@@ -43686,6 +46573,13 @@ fn main() {
                             player.name,
                         ),
                     );
+                }
+                // A shop's leave is a save point only when the career
+                // changed while it was up, the lot's after a purchase
+                // (`shop_saves`, `LotSnapshot`); it follows the car out,
+                // from a door with no exit marker too.
+                if let Some(point) = door_point.take() {
+                    save_point_pending = Some(point);
                 }
             }
         }
@@ -43777,11 +46671,25 @@ fn main() {
         }
         set_scene_fov(None);
         if let Some(view) = garage.as_mut() {
+            // The platform's turn; at its end the car it took away is let
+            // go, the GPU done with it first, and the camera takes the new
+            // car's class (`0x4D82D0`'s state 2, `0x4533B0`).
+            if let Some(turning) = view.turning.as_mut() {
+                if turning.platform.advance(frame_seconds) {
+                    wait_gpu();
+                    lot_leaving = None;
+                }
+            }
             // The view of what the menu has selected, in the Body, Graphics
             // and Car Specialties shops alike, or the shop's default; and,
             // with the shop camera on the part (ours, `SHOP_CAMERA_ON_PART`),
             // the part it shows at the frame's centre.
-            let class = shop_set::view_class(&player.name);
+            let class = if lot_leaving.is_some() || view.platform_turns() {
+                view.mover.class
+            } else {
+                shop_set::view_class(&player.name)
+            };
+            view.lift = view.ground - view.origin[2] + player.ground_offset;
             let (aimed, focus) = garage_aim(
                 menu.page(),
                 menu.selected(),
@@ -43796,9 +46704,9 @@ fn main() {
                 specialty_browse,
                 body_carbon,
                 in_garage(shop_visit, &shop_doors),
+                view.lift,
             );
             let focus = focus.filter(|_| SHOP_CAMERA_ON_PART);
-            view.lift = view.ground - view.origin[2] + player.ground_offset;
             view.mover.class = class;
             view.mover.aim(aimed, focus, view.lift, frame_seconds);
             view.mover.advance(frame_seconds);
@@ -43810,11 +46718,16 @@ fn main() {
             view.mover.zoom = (view.mover.zoom
                 - right_stick(&settings, pad.ry) * 2.0 * frame_seconds)
                 .clamp(-3.0, 4.0);
+            let heading = view.mover.heading();
+            if let Some(turning) = view.turning.as_mut() {
+                turning.heading = heading;
+            }
             test_position = view.car_spot();
             vehicle.z = view.ground;
-            vehicle.heading = view.mover.heading();
+            // Turned with the platform's disc it stands on.
+            vehicle.heading = view.mover.heading() + view.car_stand().1;
             // The turntable's motor while it turns (`0x4D82D0`, `0x4793D0`).
-            turntable_ask = turntable_motor.update(vehicle.heading, stick_turn, frame_seconds);
+            turntable_ask = turntable_motor.update(view.mover.heading(), stick_turn, frame_seconds);
             vehicle.pitch = 0.0;
             vehicle.roll = 0.0;
             // The wheels at the car's modelled pose, on the disc: the physics
@@ -43824,6 +46737,9 @@ fn main() {
             for wheel in vehicle.wheels.iter_mut() {
                 wheel.suspension_offset = 0.0;
             }
+        } else if lot_leaving.is_some() {
+            wait_gpu();
+            lot_leaving = None;
         }
 
         // The door the car stands in, by x and y as the original tests
@@ -43869,6 +46785,8 @@ fn main() {
                 }
             }
         }
+        // The zones the car stands in, for all who ask below (`zone_map`).
+        let zones_here = car_zones.here(&route_zones, [test_position[0], test_position[1]]);
         // The world's tips and cash (N77, `0x5EB040`'s blocks
         // `0x5EB0E3..0x5EB159`): in a career's free roam, the first tip zone
         // (type 18) the car stands in delivers its message and pays its
@@ -43882,11 +46800,8 @@ fn main() {
             && test_setup.is_none()
             && !pause_menu_open
         {
-            let at = [test_position[0], test_position[1]];
             if let (Some(zone), Some(messages)) = (
-                route_zones
-                    .iter()
-                    .find(|zone| zone.kind == 18 && zone.contains(at)),
+                zones_here.iter().find(|zone| zone.kind == 18),
                 career_messages.as_mut(),
             ) {
                 if let Some(definition) = messages.zone_entered(Some(zone.name_hash)) {
@@ -43905,9 +46820,9 @@ fn main() {
                     // saves it, a relaunch carries it.
                 }
             }
-            let cash = route_zones
+            let cash = zones_here
                 .iter()
-                .find(|zone| zone.kind == 19 && zone.contains(at))
+                .find(|zone| zone.kind == 19)
                 .and_then(|zone| {
                     career_catalogue
                         .as_ref()
@@ -44030,9 +46945,10 @@ fn main() {
                     career_race::offer(
                         catalogue,
                         &view.listed,
-                        &route_zones,
+                        zones_here,
                         [test_position[0], test_position[1]],
                     )
+                    .map(|(zone, event)| (zones_here[zone].at, event))
                 })
         } else {
             None
@@ -44055,7 +46971,7 @@ fn main() {
                     &|hash| won.contains(&hash),
                     &|hash| opened.contains(&hash) || shoot_open.contains(&hash),
                     task_resource,
-                    &route_zones,
+                    zones_here,
                     [test_position[0], test_position[1]],
                 )
                 .map(|row| row.index)
@@ -44086,7 +47002,7 @@ fn main() {
                         career.stage,
                         wins,
                         &|hash| won.contains(&hash),
-                        &route_zones,
+                        zones_here,
                         [test_position[0], test_position[1]],
                     )
                     // A unique row's, on the stage's outruns won (`0x527970`
@@ -44101,7 +47017,7 @@ fn main() {
                             career.stage,
                             outruns,
                             &|hash| won.contains(&hash),
-                            &route_zones,
+                            zones_here,
                             [test_position[0], test_position[1]],
                         )
                     })
@@ -44472,8 +47388,13 @@ fn main() {
         // camera (`0x3B210`, as the intros') plays on the mover of kind 0x12
         // (`0x5FB050` asks for it, `0x453C00`, its update `0x453F50`), and
         // under that kind `0x600090` shows no HUD at all.
-        let hud_hold =
-            intro_hold || replay_view.is_some() || post_race.is_some() || cutscene.is_some();
+        // A LAN race's pre-race page holds it too (ours: the page's rows
+        // stand where the board and the gauges are).
+        let hud_hold = intro_hold
+            || replay_view.is_some()
+            || post_race.is_some()
+            || cutscene.is_some()
+            || lan_waiting;
         // The scene's cars driven by the original's scripted mover (item 157,
         // I4, `nis_mover`). A player's car whose lanes cannot be read keeps
         // the placement.
@@ -44502,6 +47423,7 @@ fn main() {
                     extension: intro_lifts[car].extension,
                     bounce,
                     ready,
+                    ..Default::default()
                 };
                 // The scene's rows for this car this frame.
                 let writes = intro_update
@@ -45059,6 +47981,8 @@ fn main() {
         // doc), smoothed over half a second of the frames they are drawn in.
         frame_hold.set_own_cost(frame_hold::Thing::CarCube, cube_cost_ms);
         frame_hold.set_own_cost(frame_hold::Thing::Crowd, actors_cost_ms);
+        frame_hold.offer(frame_hold::Thing::HorizonFog, horizon_fog_wanted);
+        frame_hold.offer(frame_hold::Thing::LightTrails, trails_wanted);
         // Stepped by the frame's own time, a pause's frames too: the world
         // is drawn under every frozen page (`frame_hold::FrameHold::step`,
         // run 0355's 108 s at 17 fps); the raw clock, not the Jump Camera's
@@ -45090,7 +48014,7 @@ fn main() {
             runlog.event(
                 "frame_hold",
                 &format!(
-                    "{note}: level {} at {fps:.1} fps: smoke {:.0}% car cube {} reflections {} shadow {} racers +{}",
+                    "{note}: level {} at {fps:.1} fps: smoke {:.0}% car cube {} reflections {} shadow {} racers +{} horizon fog {} trails {}",
                     frame_hold.level(),
                     frame_hold.smoke_share() * 100.0,
                     if frame_hold.car_cube() { "on" } else { "off" },
@@ -45101,6 +48025,8 @@ fn main() {
                     },
                     if frame_hold.shadow() { "on" } else { "off" },
                     racer_detail.bias(),
+                    if frame_hold.horizon_fog() { "on" } else { "off" },
+                    if frame_hold.light_trails() { "on" } else { "off" },
                 ),
             );
         }
@@ -45180,41 +48106,31 @@ fn main() {
                         )
                     })
                     .map_or(0, |part| part.level);
-                hydraulics.level = level;
-                hydraulics_clock += frame_seconds;
-                let now = hydraulics_clock;
-                for (k, id) in [car_hydraulics::BOUNCE, car_hydraulics::PRESSURE]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if hydraulic_held[k] != hydraulic_was[k] {
-                        hydraulics.event(id, u8::from(hydraulic_held[k]), now);
-                    }
-                }
-                hydraulic_was = hydraulic_held;
-                if hydraulic_held.contains(&true) && pad_count > 0 {
-                    // The stick's direction as the PC's `_SEL` axes: x right,
-                    // y forward (I).
-                    let byte = |axis: f32| (128.0 - 128.0 * axis).clamp(0.0, 255.0) as u8;
-                    let x = vita_controls::stick_axis(pad.lx);
-                    let y = -vita_controls::stick_axis(pad.ly);
-                    let (ids_x, ids_y) = if hydraulic_held[0] {
-                        (0xA9, 0xA8)
-                    } else {
-                        (0xAD, 0xAE)
+                hydraulics.fit(level, &mut hydraulic_lift);
+                // A held frame is none, nor one under a queued reset: they
+                // are none of the recording's (item 175). A replay's buttons
+                // and stick are the race's, the pad's own nothing to it.
+                let waits = queued_reset.is_some() && reset_asked == 0;
+                let mut ready = false;
+                if !frozen && (!waits || replay_controls.is_some()) {
+                    let (held, stick) = match replay_controls {
+                        Some(raced) => (raced.hydraulics, Some([raced.steer, raced.lean])),
+                        None => (hydraulic_held, (pad_count > 0).then_some([pad.lx, pad.ly])),
                     };
-                    hydraulics.event(ids_x, byte(x), now);
-                    hydraulics.event(ids_y, byte(y), now);
+                    let stick = stick.map(|[x, y]| {
+                        [vita_controls::stick_axis(x), -vita_controls::stick_axis(y)]
+                    });
+                    hydraulics.press(held, stick, frame_seconds);
+                    hydraulics.frame(vehicle.speed(), hydraulic_lift.status);
+                    ready =
+                        hydraulic_lift.step(frame_seconds, hydraulics.bounce, hydraulics.pressure);
                 }
-                hydraulics.update(now, vehicle.speed(), hydraulic_lift.status);
-                let ready =
-                    hydraulic_lift.step(frame_seconds, hydraulics.bounce, hydraulics.pressure);
                 vehicle.hydraulics = vita_vehicle::Hydraulics {
                     extension: hydraulic_lift.extension,
                     bounce: hydraulics.bounce,
                     ready,
+                    ..Default::default()
                 };
-                hydraulic_pushed = ready && hydraulics.bounce.iter().any(|&amp| amp != 0.0);
             }
             for (racer, slot) in opponents.iter_mut().zip(slots) {
                 if let (Some(drive), Some(slot)) = (racer.entrant.drive.as_mut(), slot) {
@@ -45318,6 +48234,12 @@ fn main() {
                 handbrake,
                 nitrous: nitrous_held,
                 look_back: looking_back,
+                hydraulics: hydraulic_held,
+                lean: if pad_count > 0 && hydraulic_held.contains(&true) {
+                    pad.ly
+                } else {
+                    0x80
+                },
                 shift: match pending_shift {
                     _ if pending_shift == pending_shift_before => 0,
                     1 => 1,
@@ -45801,34 +48723,37 @@ fn main() {
             let previous_position = test_position;
             let previous_pose = [vehicle.z, vehicle.heading, vehicle.pitch, vehicle.roll];
             let contact_started = Instant::now();
-            let contact_heights = if region_geometry::original_ground() {
-                original_wheel_heights(
-                    &physics.triangles,
-                    &physics.drive_surface_grid,
-                    test_position,
-                    &vehicle,
-                    &vehicle_config,
-                    &mut ground_recent,
-                    &mut wheel_query_stats,
-                    drivable.as_ref().as_ref(),
-                    &mut drivable_hints,
-                    &|section| {
-                        record_of_section
-                            .get(&section)
-                            .and_then(|&record| physics.span_of(record))
-                    },
-                )
-            } else {
-                wheel_contact_heights(
-                    &physics.triangles,
-                    &physics.drive_surface_grid,
-                    test_position,
-                    &vehicle,
-                    &vehicle_config,
-                    &mut wheel_contact_history,
-                    &mut wheel_query_stats,
-                )
+            let mut wheels_ground = |vehicle: &vita_vehicle::VehicleState, position: [f32; 2]| {
+                if region_geometry::original_ground() {
+                    original_wheel_heights(
+                        &physics.triangles,
+                        &physics.drive_surface_grid,
+                        position,
+                        vehicle,
+                        &vehicle_config,
+                        &mut ground_recent,
+                        &mut wheel_query_stats,
+                        drivable.as_ref().as_ref(),
+                        &mut drivable_hints,
+                        &|section| {
+                            record_of_section
+                                .get(&section)
+                                .and_then(|&record| physics.span_of(record))
+                        },
+                    )
+                } else {
+                    wheel_contact_heights(
+                        &physics.triangles,
+                        &physics.drive_surface_grid,
+                        position,
+                        vehicle,
+                        &vehicle_config,
+                        &mut wheel_contact_history,
+                        &mut wheel_query_stats,
+                    )
+                }
             };
+            let contact_heights = wheels_ground(&vehicle, test_position);
             // The surface under each wheel (`car_surface`, item 66): the
             // original polygon under it at its contact; road all round in a
             // drag only (`0x59D250`, the player's wheels). Street X keeps its
@@ -45896,12 +48821,17 @@ fn main() {
             // the reset ghost's window.
             vehicle.launch_grip.racing = !intro_hold && !drive_input.held && !dyno_live;
             vehicle.launch_grip.allowed = !player_ghost.running(contact_ticks(car_contact_clock));
-            // `grip` (ours, `cheat_codes::GRIP_FACTOR`).
-            vehicle.grip_scale = if cheat_session.on(cheat_codes::Toggle::Grip) {
-                cheat_codes::GRIP_FACTOR
-            } else {
-                1.0
-            };
+            // The nitrous's stage on the wheels' grip (`0x5A4D80`, by
+            // `0x59FA30`: 1.4 and 1.7 with an overfilled bottle firing), the
+            // rain's on the road (its `0x5ED5D0`) and `grip` (ours,
+            // `cheat_codes::GRIP_FACTOR`).
+            vehicle.grip_scale = nitrous.grip_scale()
+                * rain_system.road_grip(test_position[0], test_position[1])
+                * if cheat_session.on(cheat_codes::Toggle::Grip) {
+                    cheat_codes::GRIP_FACTOR
+                } else {
+                    1.0
+                };
             // Stability Control (`stability_control`): the player's car at
             // once, as the pause row's `0x578EF0`; each racer the player's
             // at its race's setup (`0x403C20`), latched once.
@@ -45912,14 +48842,29 @@ fn main() {
                     drive.stability_on.get_or_insert(stability_on);
                 }
             }
+            // The ground again for each of the suspension's substeps, where
+            // the car has got to by then; on the rollers it goes nowhere.
+            let on_rollers = dyno_flow.as_ref().is_some_and(|flow| flow.hold.engaged());
             let vehicle_started = Instant::now();
-            vita_vehicle::step(
+            let mut substep_ground_ms = 0.0;
+            vita_vehicle::step_over(
                 &mut vehicle,
                 dyno_config.as_ref().unwrap_or(&vehicle_config),
                 drive_input,
                 contact_heights,
+                &mut |vehicle, moved| {
+                    let started = Instant::now();
+                    let moved = if on_rollers { [0.0; 2] } else { moved };
+                    let heights = wheels_ground(
+                        vehicle,
+                        [test_position[0] + moved[0], test_position[1] + moved[1]],
+                    );
+                    substep_ground_ms += started.elapsed().as_secs_f32() * 1000.0;
+                    heights
+                },
                 physics_h,
             );
+            last_contact_query_ms += substep_ground_ms;
             // A shift is asked of one step.
             drive_input.shift = 0;
             pending_shift = 0;
@@ -45968,7 +48913,8 @@ fn main() {
             for (spinner, wheel) in spinners.iter_mut().zip(&vehicle.wheels) {
                 spinner.step(wheel.angular_speed, physics_h);
             }
-            last_vehicle_step_ms += vehicle_started.elapsed().as_secs_f32() * 1000.0;
+            last_vehicle_step_ms +=
+                vehicle_started.elapsed().as_secs_f32() * 1000.0 - substep_ground_ms;
 
             let chassis_started = Instant::now();
             if dyno_flow.is_some() {
@@ -46255,7 +49201,7 @@ fn main() {
                 // (`0x5B5204`), stamping its ghost's contact (`+0x13C`).
                 let now = contact_ticks(car_contact_clock);
                 let ghost = player_ghost.special(now, false);
-                let response = prop_world.strike_special(
+                let response = prop_world.strike_over(
                     &prop_car_body(
                         test_position,
                         &vehicle,
@@ -46263,6 +49209,7 @@ fn main() {
                         player.ground_offset,
                         (player.asset.body_bounds_min, player.asset.body_bounds_max),
                     ),
+                    physics_h,
                     ghost,
                 );
                 if response.ghost_overlaps > 0 {
@@ -46277,6 +49224,7 @@ fn main() {
                         velocity[0] + response.delta_velocity[0],
                         velocity[1] + response.delta_velocity[1],
                     ];
+                    vehicle.heading += response.turn;
                     let (sin, cos) = vehicle.heading.sin_cos();
                     vehicle.longitudinal_speed = cos * velocity[0] + sin * velocity[1];
                     vehicle.lateral_speed = -sin * velocity[0] + cos * velocity[1];
@@ -46372,6 +49320,18 @@ fn main() {
                         height + props::GROUND_REACH,
                     )
                 });
+                // Then the loose ones against the original's walls and each
+                // other, which knock the next ones loose.
+                prop_world.collide(physics_h, &mut |low, high, faces| {
+                    prop_walls.clear();
+                    world
+                        .collision_grid
+                        .extend_walls(low, high, false, &mut prop_walls);
+                    prop_walls.sort_unstable();
+                    prop_walls.dedup();
+                    faces.extend(prop_walls.iter().map(|&k| world.triangles[k].p));
+                });
+                prop_world.take_knocked(&mut prop_strikes);
             }
             last_chassis_query_ms += chassis_started.elapsed().as_secs_f32() * 1000.0;
             physics_accumulator -= physics_h;
@@ -46381,6 +49341,19 @@ fn main() {
         // starts the next frame clean, as the fixed steps' reset does).
         if per_frame {
             physics_accumulator = 0.0;
+        }
+        // The loose props' pool, once a frame (`0x59E350`), from the human
+        // cars' places: this console's, and a LAN race's others'.
+        if prop_world.loose() > 0 {
+            let mut humans = [[test_position[0], test_position[1], vehicle.z]; 8];
+            let others = opponents
+                .iter()
+                .filter(|racer| racer.lan.is_some())
+                .filter_map(|racer| racer.entrant.drive.as_ref());
+            for (place, drive) in humans[1..].iter_mut().zip(others) {
+                *place = drive.position();
+            }
+            prop_world.make_room(game_seconds, &humans);
         }
         // The rollers' speed on the car between steps, for the frame's
         // readers (the controller's speed, the gauges, the sound).
@@ -46428,11 +49401,13 @@ fn main() {
         {
             // Made again only when the car or what it is built with changed,
             // the name cloned only then.
-            let built = |(name, parts, body, tuning): &BuiltCar| {
+            let unique = unique_task::bonus_words(&player.unique_perf);
+            let built = |(name, parts, body, tuning, flags): &BuiltCar| {
                 *name == player.name
                     && *parts == performance_parts
                     && *body == player.asset.body
                     && *tuning == player.tuning[0]
+                    && *flags == unique
             };
             if tracker_tuning.as_ref().is_none_or(|(was, _)| !built(was)) {
                 let key = (
@@ -46440,6 +49415,7 @@ fn main() {
                     performance_parts,
                     player.asset.body,
                     player.tuning[0],
+                    unique,
                 );
                 let tuning = player_collection_tuning(
                     globalb_bundle.as_deref(),
@@ -46486,6 +49462,7 @@ fn main() {
                 let world = player_tracker::TrackerWorld {
                     network: &file.network,
                     order: &tracker_order,
+                    index: tracker_index.as_ref(),
                     intersections: &file.intersections,
                     endpoints: &file.endpoints,
                     stacks: &file.stacks,
@@ -46522,6 +49499,24 @@ fn main() {
                         }
                     }
                     None => state.gps = player_tracker::GpsWay::default(),
+                }
+                // A LAN outrun's judge reads the road its leader is on: one
+                // on another console is followed here (`LanOutrun`).
+                if let Some(race) = lan_outrun_race.as_mut().filter(|race| race.judges) {
+                    let slot = race.judge.leader(race.leader);
+                    let led = opponents
+                        .iter()
+                        .find(|racer| racer.lan.is_some_and(|lan| lan.slot == slot))
+                        .and_then(racer_tracker_car);
+                    match (led, race.follow.as_mut()) {
+                        (Some(car), Some((at, follow))) if *at == slot => {
+                            follow.update(&world, &car, game_seconds);
+                        }
+                        (Some(car), _) => {
+                            race.follow = Some((slot, player_tracker::Tracker::new(&world, &car)));
+                        }
+                        (None, _) => race.follow = None,
+                    }
                 }
                 tracker_log.note(&changes, state, tracked.elapsed().as_micros() as u64);
                 if let Some(line) = tracker_log.line(car_contact_clock, state) {
@@ -46776,6 +49771,7 @@ fn main() {
                     severities: &severities,
                     props: &mut prop_world,
                     strikes: &mut prop_strikes,
+                    seconds: frame_seconds.min(FRAME_CLAMP),
                     events: 0,
                     budget: &mut contact_events,
                     outs: Vec::new(),
@@ -46854,6 +49850,7 @@ fn main() {
                         }
                     },
                 );
+                traffic_helped.take(&traffic_pool);
                 traffic_cost_us += traffic_started.elapsed().as_micros() as u64;
                 traffic_world_events += struck_world.events;
                 // The world's start (group 45): placed of the cars, how many
@@ -46907,6 +49904,20 @@ fn main() {
         // Each prop the car struck, the first 400 of a session and one in 50
         // after that.
         for strike in prop_strikes.drain(..) {
+            // Its water or glass (`0x5ADF90`, `0x5A8D50`).
+            for (group, rides) in prop_world.effects(&strike) {
+                for &(emitter, _) in collision_lists.get(&group).into_iter().flatten() {
+                    if let Some(definition) = car_fx.emitter(emitter) {
+                        prop_bursts.fire(
+                            (strike.record, strike.prop),
+                            emitter,
+                            definition.duration,
+                            definition.rate,
+                            rides,
+                        );
+                    }
+                }
+            }
             prop_strike_events += 1;
             if prop_strike_events <= 400 || prop_strike_events % 50 == 0 {
                 let (resident, gone) = prop_world.counts();
@@ -47186,6 +50197,18 @@ fn main() {
                                 {
                                     continue;
                                 }
+                                // A LAN race's cars meet only while both
+                                // have the body's flag (`0x593980`, the
+                                // game's collisions: `lan_race::meets`).
+                                if lan_apart
+                                    || [first, second].iter().any(|&slot| {
+                                        slot.checked_sub(1)
+                                            .and_then(|at| opponents[at].lan)
+                                            .is_some_and(|lan| !lan.meets)
+                                    })
+                                {
+                                    continue;
+                                }
                                 if let Some(hit) = car_contact::step(
                                     &a,
                                     &b,
@@ -47215,13 +50238,35 @@ fn main() {
                                 drive.body_touching = true;
                             }
                             if slot == 0 {
-                                if let Some(world) = player.contact.as_ref() {
-                                    let port = chassis_contact::PortBody::from_car_state(
+                                if let Some(world) = player.contact.as_mut() {
+                                    let mut port = chassis_contact::PortBody::from_car_state(
                                         state,
                                         world.rigid.cog,
                                         player_wheels,
                                         contact_previous_wheels,
                                     );
+                                    // Set off by a LAN player's car that came
+                                    // to stand inside it: the walls answer in
+                                    // the same step, or the car it presses
+                                    // into one stays in it for as long as the
+                                    // other console sees it there.
+                                    let lan = first == 0 && opponents[second - 1].lan.is_some();
+                                    if let Some(from) = player_end.filter(|_| lan && hit.displaced)
+                                    {
+                                        port = world
+                                            .settle(
+                                                &from,
+                                                &port,
+                                                &physics.triangles,
+                                                &mut |low, high, drawn, out| {
+                                                    gather_contact_candidates(
+                                                        &physics, drawn, low, high, out,
+                                                    )
+                                                },
+                                                &mut contact_events,
+                                            )
+                                            .body;
+                                    }
                                     write_port_body(
                                         &mut vehicle,
                                         &vehicle_config,
@@ -47267,6 +50312,9 @@ fn main() {
                                     &hit.impacts[if slot == first { 0 } else { 1 }],
                                 );
                                 racer.hit_size = racer.hit_size.max(heavy.strength);
+                                if let Some(lan) = racer.lan.as_mut() {
+                                    lan.struck = true;
+                                }
                             }
                         }
                         // Two racers' contact is heard as the player's
@@ -47569,6 +50617,7 @@ fn main() {
                             &runner,
                         )
                     };
+                    contact_helped.take(&traffic_pool);
                     let mut traffic_outs = Vec::new();
                     let mut racer_outs: Vec<(usize, chassis_contact::StepOut)> = Vec::new();
                     for ((racer, index), out) in owners.into_iter().zip(outs) {
@@ -47592,6 +50641,7 @@ fn main() {
                             severities: &[],
                             props: &mut prop_world,
                             strikes: &mut prop_strikes,
+                            seconds: frame_seconds.min(FRAME_CLAMP),
                             events: 0,
                             budget: &mut contact_events,
                             outs: traffic_outs,
@@ -47608,6 +50658,7 @@ fn main() {
                             .iter()
                             .position(|(k, _)| *k == index)
                             .map(|at| racer_outs.swap_remove(at).1);
+                        let special = racer_ghosted(&opponents, index + 1);
                         if let Some(racer) = opponents.get_mut(index) {
                             racer_world_answer(
                                 racer,
@@ -47618,6 +50669,19 @@ fn main() {
                                 &mut opponent_cost,
                                 &mut sound_contacts,
                             );
+                            if !prop_world.is_empty() {
+                                racer_meets_props(
+                                    racer,
+                                    index as u32 + 1,
+                                    special,
+                                    game_seconds.min(FRAME_CLAMP),
+                                    &mut prop_world,
+                                    test_position,
+                                    &mut prop_strikes,
+                                    &mut sound_contacts,
+                                    &mut collision_bursts,
+                                );
+                            }
                             // `0x604740` after the world's contact, on the
                             // world's frame: off every polygon, then the
                             // lost route, its reset asked for its next
@@ -47745,38 +50809,172 @@ fn main() {
             && pending_return.is_none()
             && shop_arrival.is_none()
             && boot_veil.is_none();
-        if let Some(worker) = free_roam_racer_rx.as_ref() {
-            worker.hold.store(!racers_wanted, Ordering::Release);
-        }
-        if racers_wanted {
-            if let Some(worker) = free_roam_racer_rx.as_mut() {
-                if !worker.asked {
-                    worker.asked = worker.ask.send(()).is_ok();
+        // The one under way is let go from the moment a door's entry scene
+        // starts, half a second or more before its set loads, and none asked
+        // for while it plays.
+        let racers_held = !racers_wanted
+            || cutscene
+                .as_ref()
+                .is_some_and(|scene: &Cutscene| !scene.exit);
+        if let Some(worker) = free_roam_racer_rx.as_mut() {
+            worker.hold.store(racers_held, Ordering::Release);
+            // The wait for the city is for the one the car is let out into.
+            if racers_held {
+                worker.waits = None;
+            }
+            if !racers_held
+                && !worker.asked
+                && racer_uploading.is_none()
+                && worker.again.is_none_or(|again| Instant::now() >= again)
+            {
+                // The city round the car first (item 193).
+                let city_loading = pending_load.is_some()
+                    || visual_upload.is_some()
+                    || !waiting_visuals.is_empty();
+                let waits = *worker.waits.get_or_insert_with(Instant::now);
+                if !city_loading || waits.elapsed() >= RACER_CITY {
+                    worker.again = None;
+                    worker.waits = None;
+                    worker.asked = worker.ask.send(RacerAsk::Racer).is_ok();
                 }
             }
         }
-        if free_roam_racer_rx.is_some() && racers_wanted {
-            let started_waiting = *free_roam_racers_from.get_or_insert_with(Instant::now);
-            let handed = match free_roam_racer_rx.as_mut().map(|worker| {
-                let handed = worker.racers.try_recv();
-                if handed.is_ok() {
-                    worker.asked = false;
-                }
-                handed
-            }) {
-                Some(Ok(prep)) => prep,
-                Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => None,
-                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                    free_roam_racers_due = 0;
+        if free_roam_racer_rx.is_some()
+            && (racers_wanted || racer_uploading.is_some() || shop_arrival.is_some())
+        {
+            if racers_wanted {
+                free_roam_racers_from.get_or_insert_with(Instant::now);
+            }
+            let started_waiting = free_roam_racers_from.unwrap_or_else(Instant::now);
+            // A door's set loads in the next frame: a racer still under way
+            // is waited for where the heap has no room for the set beside it
+            // (item 193), and only there.
+            let wait = shop_arrival.is_some()
+                && free_roam_racer_rx
+                    .as_ref()
+                    .is_some_and(|worker| worker.asked)
+                && !heap_room::spare_in(
+                    heap_room::SHOP_FILES + heap_room::SHOP_SET,
+                    heap_room::TEXTURE,
+                );
+            let waiting = Instant::now();
+            let answer = free_roam_racer_rx
+                .as_mut()
+                .filter(|_| racer_uploading.is_none())
+                .map(|worker| {
+                    let answer = if wait {
+                        worker.racers.recv_timeout(RACER_LET_GO).ok()
+                    } else {
+                        match worker.racers.try_recv() {
+                            Ok(answer) => Some(answer),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                free_roam_racers_due = 0;
+                                None
+                            }
+                        }
+                    };
+                    if answer.is_some() {
+                        worker.asked = false;
+                    }
+                    if matches!(answer, Some(RacerAnswer::NoRoom(_))) {
+                        worker.again = Some(Instant::now() + RACER_RETRY);
+                        worker.refused += 1;
+                        if worker.refused >= RACER_REFUSALS && !opponents.is_empty() {
+                            free_roam_racers_due = 0;
+                        }
+                    } else if matches!(answer, Some(RacerAnswer::Made(_))) {
+                        worker.refused = 0;
+                    }
+                    answer
+                })
+                .flatten();
+            if wait {
+                runlog.event(
+                    "opponent",
+                    &format!(
+                        "a shop's set waited {:.0} ms for a racer under way: no room in memory for both{}",
+                        waiting.elapsed().as_secs_f32() * 1000.0,
+                        if answer.is_none() { ", still under way" } else { "" },
+                    ),
+                );
+            }
+            let handed = match answer {
+                Some(RacerAnswer::Made(prep)) => Some(*prep),
+                Some(RacerAnswer::LetGo(ms)) => {
+                    // Not one held before it began.
+                    if ms > 0.0 {
+                        runlog.event(
+                            "opponent",
+                            &format!(
+                                "a free roam racer let go {ms:.0} ms into its load, made again later"
+                            ),
+                        );
+                    }
                     None
                 }
+                Some(RacerAnswer::Failed(error)) => {
+                    runlog.event("opponent", &format!("a free roam racer not made: {error}"));
+                    free_roam_racers_due = free_roam_racers_due.saturating_sub(1);
+                    None
+                }
+                Some(RacerAnswer::NoRoom(error)) => {
+                    runlog.event(
+                        "opponent",
+                        &format!(
+                            "no room in memory for a free roam racer's {} MiB{}: asked again in {} s",
+                            heap_room::RACER >> 20,
+                            error.map_or(String::new(), |error| format!(", {error}")),
+                            RACER_RETRY.as_secs()
+                        ),
+                    );
+                    runlog.event("memory", &free_memory_message("racer_no_room"));
+                    None
+                }
+                None => None,
             };
-            if let Some(prep) = handed {
-                finish_racer!(prep);
-                free_roam_racers_due = free_roam_racers_due.saturating_sub(1);
+            if let Some(mut prep) = handed {
+                let plan = prep
+                    .car
+                    .as_mut()
+                    .ok()
+                    .and_then(|car| car.car.build.as_mut())
+                    .map(|build| std::mem::take(&mut build.textures))
+                    .unwrap_or_default();
+                racer_uploading = Some((prep, PlannedUpload::new(plan)));
+            }
+            // Its textures a few a frame (they took 11 to 22 ms at once),
+            // the rest of it in the frame after the last; at once where
+            // racers stop being wanted, as one handed over before.
+            let up = match racer_uploading.as_mut() {
+                None => false,
+                Some((prep, uploading)) => match prep.car.as_ref() {
+                    Ok(car) if racers_wanted && !uploading.done => {
+                        uploading.done = uploading.frame(&car.car.asset, RACER_TEXTURES_MS);
+                        false
+                    }
+                    _ => true,
+                },
+            };
+            if up {
+                if let Some((prep, uploading)) = racer_uploading.take() {
+                    let leftovers = finish_racer!(prep, Some(uploading));
+                    // Let go at once, on the worker: the next racer's ask,
+                    // or a shop's door, may be long after or right behind.
+                    if let (Some(worker), Some(leftovers)) =
+                        (free_roam_racer_rx.as_ref(), leftovers)
+                    {
+                        let _ = worker.ask.send(RacerAsk::Leftovers(Box::new(leftovers)));
+                    }
+                    free_roam_racers_due = free_roam_racers_due.saturating_sub(1);
+                }
             }
             if free_roam_racers_due == 0 {
-                free_roam_racer_rx = None;
+                // The worker lets the last one's leftovers go and ends, with
+                // no racer begun where some were given up.
+                if let Some(worker) = free_roam_racer_rx.take() {
+                    worker.hold.store(true, Ordering::Release);
+                }
                 if let Ok(mut carried) = CARRIED.lock() {
                     carried.stereo = racer_stereos.count();
                     carried.detune = racer_detune.count();
@@ -48208,7 +51406,7 @@ fn main() {
                                         full: Some((config, racer.car.ground_offset)),
                                     },
                                     test_track::Mode::Circuit,
-                                    Rc::clone(file),
+                                    Arc::clone(file),
                                     (at.position, at.heading),
                                     seed,
                                     role,
@@ -48532,8 +51730,8 @@ fn main() {
                         )
                         .map(|track| track.flags);
                         record_race(
-                            globalb,
-                            &race_records::Run::outrun(flags, now - race.started),
+                            globalb_owner.as_ref(),
+                            race_records::Run::outrun(flags, now - race.started),
                             &mut runlog,
                         );
                     }
@@ -48588,6 +51786,7 @@ fn main() {
                                 count,
                                 won,
                             );
+                            carry_sms(messages);
                             messages.store(&mut save_game);
                             runlog.event(
                                 "outrun",
@@ -48683,8 +51882,10 @@ fn main() {
                 .collect();
             let stepped = Instant::now();
             let parts_before = opponent_cost.parts_us;
+            racer_begun.clear();
             for (index, racer) in opponents.iter_mut().enumerate() {
                 if racer.entrant.drive.is_none() {
+                    racer_begun.push(None);
                     continue;
                 }
                 let racer_tick = ((racer.entrant.clock + game_seconds) * 4000.0) as u32;
@@ -48701,12 +51902,24 @@ fn main() {
                 racer_lap(&mut opponent_cost, 0, &mut lap);
                 let cog = racer_world_begin(racer, game_seconds);
                 racer_lap(&mut opponent_cost, 1, &mut lap);
-                let step = {
-                    let ground = WorldGround {
-                        physics: &physics,
-                        sections: &section_records,
-                        recent: &racer.recent,
-                    };
+                racer_begun.push(Some(RacerBegun {
+                    cog,
+                    tick: racer_tick,
+                    step: career_field::Step::default(),
+                    us: 0,
+                    helped: false,
+                }));
+            }
+            let mut lap = Instant::now();
+            racers_advance(
+                settings
+                    .on(pause_menu::Key::TrafficOnSpareCores)
+                    .then_some(&traffic_pool),
+                &mut opponents,
+                &mut racer_begun,
+                &physics,
+                &section_records,
+                &|index, entrant, ground| {
                     let (race_type, place) = match outrun.as_ref() {
                         Some(race) => (
                             career_outrun::KIND,
@@ -48717,17 +51930,31 @@ fn main() {
                         ),
                         None => (0, 0),
                     };
-                    racer.entrant.roam(
+                    entrant.roam(
                         game_seconds,
                         race_type,
                         place,
                         career_mode.then_some(stage),
                         encounter.slots.get(index).is_some_and(|slot| slot.finished),
                         encounter.slots.get(index).is_some_and(|slot| slot.parked),
-                        &ground,
+                        ground,
                     )
+                },
+            );
+            opponent_cost.steps += racer_begun.iter().flatten().count();
+            opponent_cost.helped.take(&traffic_pool);
+            racer_lap(&mut opponent_cost, 2, &mut lap);
+            for (index, racer) in opponents.iter_mut().enumerate() {
+                let Some(RacerBegun {
+                    cog,
+                    tick: racer_tick,
+                    step,
+                    ..
+                }) = racer_begun[index]
+                else {
+                    continue;
                 };
-                racer_lap(&mut opponent_cost, 2, &mut lap);
+                let mut lap = Instant::now();
                 // Its world contact waits for the frame's one list, after
                 // every mover (`world_contact_once!`).
                 racer_turns.push((index, cog, racer_tick, racer_world_turn(racer, cog)));
@@ -48752,7 +51979,12 @@ fn main() {
             block_racers_us += racers_us;
             block_racers += opponents.len();
             if racers_us > RACER_SPIKE_US {
-                block_notes.push(racer_parts_note(parts_before, opponent_cost.parts_us));
+                block_notes.push(racer_parts_note(
+                    parts_before,
+                    opponent_cost.parts_us,
+                    &racer_begun,
+                    &opponents,
+                ));
             }
         }
 
@@ -48780,6 +52012,9 @@ fn main() {
                     world.forget_contacts();
                     car_pairs.retain(|&(a, b), _| a < TRAFFIC_PAIR_KEY && b < TRAFFIC_PAIR_KEY);
                 }
+                // Every struck prop standing again with it (`0x5B4220`).
+                prop_world.stand();
+                prop_bursts.clear();
                 // The race's recording (item 175): a restart begins a new
                 // one, 256 KiB (`0x57AAD0`'s stream), and its snapshots.
                 replay_armed = true;
@@ -48789,6 +52024,7 @@ fn main() {
                 {
                     replay_recording = Some(replay::Recording::new(replay::STREAM_BYTES));
                     replay_store = replay_snapshots::Store::new();
+                    replay_cameras.ask(GAME_ROOT, region.bundle);
                     replay_capture_cost = SnapshotCost::default();
                     runlog.event(
                         "replay",
@@ -48797,8 +52033,8 @@ fn main() {
                 }
                 career_place = None;
                 // The pole, on its road as the start found it: at once when
-                // its record's physics is merged, as the manual reset does.
-                // Queued, it waited for a merge that never came, since the
+                // its record is in the contact's world, as the manual reset does.
+                // Queued, it waited for a change that never came, since the
                 // pole's record is resident all the while, and the car stood
                 // frozen after every finish (runs 0075 and 0077).
                 let pole = SafeRespawn {
@@ -48856,6 +52092,8 @@ fn main() {
                 // 40 m/s (`0x43B4E0`) if not at its full end.
                 race_intro.end();
                 intro_update = nis_intro::Update::default();
+                // The car made anew, its hydraulics down and unheld.
+                hydraulics.fit(0, &mut hydraulic_lift);
                 // Every car's damage cleared before the start's placement
                 // (`0x430430`, item 192): the player's and every racer's.
                 player.damage.repair(damage_enabled(test_setup.as_ref()));
@@ -48952,6 +52190,7 @@ fn main() {
                     replay_intro_frames = 0;
                     replay_recording = Some(replay::Recording::new(replay::STREAM_BYTES));
                     replay_store = replay_snapshots::Store::new();
+                    replay_cameras.ask(GAME_ROOT, region.bundle);
                     replay_capture_cost = SnapshotCost::default();
                     runlog.event(
                         "replay",
@@ -48960,8 +52199,16 @@ fn main() {
                 }
                 test_hud_clock += game_seconds;
                 // The race's clock (`test_track::Race::clock`) steps before
-                // the go can start it, so on the go's frame it reads 0.
-                test_race.tick(game_seconds);
+                // the go can start it, so on the go's frame it reads 0. A
+                // LAN race's is the session's.
+                test_race.tick(match (lan_start_ms, test_countdown.as_ref()) {
+                    (Some(start), Some(countdown)) => lan_race::clock_step(
+                        test_race.clock,
+                        (lan_clock_ms() - start) / 1000.0,
+                        countdown.length(),
+                    ),
+                    _ => game_seconds,
+                });
                 // A LAN race's count (item 203): held until the host's
                 // start, then on the session's clock from it, every
                 // console's go together.
@@ -49107,7 +52354,7 @@ fn main() {
                                     full: Some((config, racer.car.ground_offset)),
                                 },
                                 setup.mode,
-                                Rc::clone(file),
+                                Arc::clone(file),
                                 grid,
                                 seed,
                                 role,
@@ -49168,8 +52415,9 @@ fn main() {
                     }
                 }
                 // The catch-up's race (item 180, `0x4172D0`): the option
-                // (`0x89E7F8`) off, as the port has no setting for it and a
-                // career race's own is not read; the player the reference
+                // (`0x89E7F8`) a Quick Race's own, off in a career race (its
+                // setup `0x5322E0` writes none, so free roam's 0 stands);
+                // the player the reference
                 // human, its scale (`0x89E7FC`) 1 and its value the ratio of
                 // its speed to its node's (`0x5EB200`, `0x602650`).
                 if race_now > 0 {
@@ -49254,93 +52502,204 @@ fn main() {
                 );
                 let contact_now =
                     (car_contact_clock * f64::from(car_contact::TICKS_PER_SECOND)) as u32;
-                // A LAN race (item 203): on the grid once, the player's car
-                // sent, the session pumped, the other players' cars where
-                // their consoles say.
-                let mut lan_poses: Vec<(u8, ai_test_race::Pose, [f32; 3])> = Vec::new();
-                if let Some(Ok(mut play)) = lan_session.as_ref().map(|play| play.lock()) {
-                    let now = lan_clock_ms();
-                    if !lan_loaded {
-                        play.session.race_loaded();
+                // A LAN race (item 203, `lan_race`): on the grid once its own
+                // intro is over (ours: the start waits for every console, so
+                // no intro runs into the count), the player's car sent, each
+                // other player's taken as its console sent it.
+                let lan_now = lan_clock_ms();
+                let mut lan_news: Vec<lan_race::News> = Vec::new();
+                // Nothing more of this race once the next is asked.
+                let mut lan_timed = Instant::now();
+                if let Some(Ok(mut play)) = lan_session
+                    .as_ref()
+                    .filter(|_| !lan_closed && !lan_leaving.waits())
+                    .map(|play| play.lock())
+                {
+                    lan_cost.lap(lan_cost::Part::Lock, &mut lan_timed);
+                    let session = &mut play.session;
+                    if !lan_loaded && !intro_hold {
+                        session.race_loaded();
                         lan_loaded = true;
                     }
-                    let origin = [test_position[0], test_position[1], vehicle.z];
-                    let axes: [[f32; 3]; 3] = std::array::from_fn(|i| {
-                        let mut unit = [0.0f32; 3];
-                        unit[i] = 1.0;
-                        chassis_ground::place_car_point(
-                            unit,
-                            [0.0; 3],
-                            vehicle.heading,
-                            vehicle.pitch,
-                            vehicle.roll,
-                        )
+                    let (mode, collisions) = session.room().map_or((0, true), |room| {
+                        (room.settings.mode, room.settings.collisions)
                     });
-                    let velocity =
-                        lan_last_own
-                            .filter(|(_, at)| now > *at)
-                            .map_or([0.0; 3], |(last, at)| {
-                                let dt = ((now - at) / 1000.0) as f32;
-                                std::array::from_fn(|i| (origin[i] - last[i]) / dt)
-                            });
-                    lan_last_own = Some((origin, now));
-                    play.session.set_own_car(
-                        &net_session::OwnCar {
-                            position: origin,
-                            rotation: lan_bridge::quat_of_axes(axes),
-                            velocity,
-                            angular_velocity: [0.0, 0.0, vehicle.yaw_rate],
-                            gear: (vehicle.gear + 1).clamp(0, 255) as u8,
-                            steering: vehicle.steering_input,
-                            rpm: vehicle.engine_rpm,
-                            ..net_session::OwnCar::default()
-                        },
-                        now,
+                    // The player's own result, once its race is over.
+                    let result = lan_race::own_result(
+                        test_race.finished.is_some(),
+                        test_race.result,
+                        test_finished_at.is_some(),
                     );
-                    // Where it stands (SCORE) and, once over, its result
-                    // (DRIVERFINISH): the time and best lap in ms (race
-                    // ticks are 4000 a second).
-                    play.session
-                        .score(test_race.laps_done, race_progress.value, 0, now);
-                    if test_finished_at.is_some() {
-                        play.session.finish(
-                            test_race.finished.is_some(),
-                            test_race.finished.unwrap_or_else(|| test_race.now()) / 4,
-                            test_race.best_lap.unwrap_or(0) / 4,
-                            0,
+                    let meets = lan_race::meets(collisions, mode, result);
+                    lan_apart = !meets;
+                    // Its car, out of the scenes' hands (ours: the others see
+                    // it stopped where the scene took it).
+                    if !intro_hold && !race_intro.ending() {
+                        let wheels = vehicle.wheels_in_contact();
+                        session.set_own_car(
+                            &lan_race::own_car(&lan_race::Own {
+                                body: contact_port_body(
+                                    &vehicle,
+                                    &vehicle_config,
+                                    test_position,
+                                    player.ground_offset,
+                                    wheels,
+                                ),
+                                acceleration: g_acceleration,
+                                nitrous: nitrous.firing(),
+                                charge: nitrous.charge(),
+                                ghost: player_ghost.running(contact_now),
+                                meets,
+                                gear: if vehicle.reverse_mode {
+                                    0
+                                } else {
+                                    vehicle.drive_train.gear.min(7) as u8
+                                },
+                                pressure: hydraulics.pressure,
+                                steering: vehicle.wheels[0].steer_angle,
+                                gas: drive_input.throttle,
+                                brake: drive_input.brake_reverse,
+                                handbrake: drive_input.handbrake,
+                                rpm: vehicle.engine_rpm,
+                            }),
+                            lan_now,
                         );
                     }
-                    lan_poses = lan_remote
+                    // Where it stands (SCORE) and, once over, its result
+                    // (DRIVERFINISH): the time and best lap in ms (race
+                    // ticks are 4000 a second), a drift's points.
+                    let points = drift.as_ref().map_or(0, |drift| drift.total() as i32);
+                    session.score(test_race.laps_done, race_progress.value, points, lan_now);
+                    // An outrun's are the server's, by the host's judge.
+                    if result != net_session::RESULT_NONE && !lan_outruns {
+                        session.finish_as(
+                            result,
+                            test_race.finished.unwrap_or_else(|| test_race.now()) / 4,
+                            test_race.best_lap.unwrap_or(0) / 4,
+                            points,
+                        );
+                    }
+                    for racer in opponents.iter_mut() {
+                        if let Some(lan) = racer.lan.as_mut() {
+                            lan.take(session, lan_now, collisions);
+                        }
+                    }
+                    if let Some(room) = session.room() {
+                        lan_news = lan_referee.look(room);
+                        lan_waiting = lan_loaded
+                            && lan_start_ms.is_none()
+                            && lan_grid.as_mut().is_some_and(|grid| grid.look(room));
+                        if let Some(race) = lan_outrun_race.as_mut() {
+                            race.take(room);
+                        }
+                    }
+                    // An outrun's judge (`0x5F9CD0`), the host's console.
+                    if let Some(race) = lan_outrun_race
+                        .as_mut()
+                        .filter(|race| race.judges && race_green_at.is_some())
+                    {
+                        let [vx, vy] = vehicle.world_velocity();
+                        let own = lan_outrun::Car {
+                            slot: 0,
+                            position: [test_position[0], test_position[1], vehicle.z],
+                            forward: vehicle.longitudinal_speed,
+                            velocity: [vx, vy, vehicle.vertical_speed],
+                            heading: [vehicle.heading.cos(), vehicle.heading.sin()],
+                        };
+                        let routes = tracker_routes.as_deref();
+                        let own_road = tracker.as_ref().and_then(|tracker| {
+                            OutrunCar::route_point(routes?, tracker.node()?, tracker.forward())
+                        });
+                        let metric = settings.get(pause_menu::Key::SpeedUnits) < 0.5;
+                        let far = career_outrun::loss_threshold(metric);
+                        let now = race_now / 4;
+                        for said in race.judged(now, own, own_road, &opponents, routes, far) {
+                            session.outrun_says(said, now);
+                            runlog.event(
+                                "lan",
+                                &format!("outrun: {said:?} at {:.2} s", now as f32 / 1000.0),
+                            );
+                        }
+                    }
+                    lan_cost.lap(lan_cost::Part::Step, &mut lan_timed);
+                }
+                // The others' results as their consoles gave them, and the
+                // players gone (`0x6099C0`): their cars off the track.
+                for news in lan_news {
+                    let slot = match &news {
+                        lan_race::News::Result(row) => row.slot,
+                        lan_race::News::Gone(slot) => *slot,
+                    };
+                    let Some(index) = opponents
                         .iter()
-                        .filter_map(|slot| {
-                            play.session.remote_pose(*slot, now).map(|pose| {
-                                (
-                                    *slot,
-                                    ai_test_race::Pose {
-                                        origin: pose.position,
-                                        axes: lan_bridge::axes_of_quat(pose.rotation),
-                                    },
-                                    pose.velocity,
-                                )
-                            })
-                        })
-                        .collect();
+                        .position(|racer| racer.lan.is_some_and(|lan| lan.slot == slot))
+                    else {
+                        continue;
+                    };
+                    let racer = &mut opponents[index];
+                    match news {
+                        lan_race::News::Result(row) => {
+                            if let Some(lan) = racer.lan.as_mut() {
+                                lan.done = true;
+                                lan.points = f64::from(row.points);
+                            }
+                            // `0x606CB0`: a finish takes the next place, any
+                            // other result the last one unranked.
+                            let place = if row.result == net_session::RESULT_FINISHED {
+                                race_live.finished(index + 1, lan_race::ticks(&row));
+                                let place = standings.finished(index + 1);
+                                hurry.network_finish(
+                                    row.result,
+                                    u32::from(place),
+                                    lan_race::heard_ticks(row.race_ms, race_now),
+                                );
+                                place
+                            } else {
+                                // An outrun's places are the server's.
+                                let place = if lan_outruns {
+                                    row.order
+                                } else {
+                                    standings.last_unranked()
+                                };
+                                standings.assign(index + 1, place, row.result);
+                                place
+                            };
+                            runlog.event(
+                                "lan",
+                                &format!(
+                                    "race: {} result {:X}, place {place}, {:.2} s, {} points",
+                                    racer.entrant.driver,
+                                    row.result,
+                                    row.race_ms as f32 / 1000.0,
+                                    row.points
+                                ),
+                            );
+                        }
+                        lan_race::News::Gone(_) => {
+                            racer.entrant.drive = None;
+                            racer.face_record = None;
+                            racer.wall_touch = None;
+                            racer.state38 = 0;
+                            // Gone before its car was made: none is.
+                            racer.made = true;
+                            let text = lan_race::disconnected_text(&racer.entrant.driver, &strings);
+                            match lan_page.as_mut() {
+                                Some(page) => page.messages.push(text),
+                                None => lan_messages.push(text),
+                            }
+                            runlog.event(
+                                "lan",
+                                &format!("race: {} gone, its car off", racer.entrant.driver),
+                            );
+                        }
+                    }
                 }
                 let stepped = Instant::now();
                 let parts_before = opponent_cost.parts_us;
+                racer_begun.clear();
                 for (index, racer) in opponents.iter_mut().enumerate().filter(|_| !intro_hold) {
-                    // A LAN racer: its player's console drives it, placed
-                    // before its step, which reads its progress, laps and
-                    // finish without running its controller.
-                    racer.entrant.remote = racer.lan_slot.is_some();
-                    if let Some(slot) = racer.lan_slot {
-                        let pose = lan_poses.iter().find(|(s, ..)| *s == slot);
-                        if let (Some((_, pose, velocity)), Some(drive)) =
-                            (pose, racer.entrant.drive.as_mut())
-                        {
-                            drive.place_remote(*pose, *velocity);
-                        }
-                    }
+                    // A LAN racer's step is its console's (`remote_frame`).
+                    racer.entrant.remote = racer.lan.map(|lan| lan.input);
                     // Its controller's view (item 180), its contact with the
                     // world over the frame, and its lines for the runs.
                     let racer_tick = ((racer.entrant.clock + game_seconds) * 4000.0) as u32;
@@ -49357,17 +52716,43 @@ fn main() {
                     racer_lap(&mut opponent_cost, 0, &mut lap);
                     let cog = racer_world_begin(racer, game_seconds);
                     racer_lap(&mut opponent_cost, 1, &mut lap);
-                    let step = {
-                        let ground = WorldGround {
-                            physics: &physics,
-                            sections: &section_records,
-                            recent: &racer.recent,
-                        };
-                        racer
-                            .entrant
-                            .step(&frame, index + 1, &mut standings, &ground)
+                    racer_begun.push(Some(RacerBegun {
+                        cog,
+                        tick: racer_tick,
+                        step: career_field::Step::default(),
+                        us: 0,
+                        helped: false,
+                    }));
+                }
+                let mut lap = Instant::now();
+                racers_advance(
+                    settings
+                        .on(pause_menu::Key::TrafficOnSpareCores)
+                        .then_some(&traffic_pool),
+                    &mut opponents,
+                    &mut racer_begun,
+                    &physics,
+                    &section_records,
+                    &|index, entrant, ground| {
+                        entrant.advance(&frame, index + 1, &standings, ground)
+                    },
+                );
+                opponent_cost.steps += racer_begun.iter().flatten().count();
+                opponent_cost.helped.take(&traffic_pool);
+                racer_lap(&mut opponent_cost, 2, &mut lap);
+                for (index, racer) in opponents.iter_mut().enumerate() {
+                    let Some(RacerBegun {
+                        cog,
+                        tick: racer_tick,
+                        mut step,
+                        ..
+                    }) = racer_begun.get(index).copied().flatten()
+                    else {
+                        continue;
                     };
-                    racer_lap(&mut opponent_cost, 2, &mut lap);
+                    // The finishes in the racers' order.
+                    step.settle(index + 1, &mut standings);
+                    let mut lap = Instant::now();
                     // Its world contact waits for the frame's one list, after
                     // every mover (`world_contact_once!`).
                     racer_turns.push((index, cog, racer_tick, racer_world_turn(racer, cog)));
@@ -49387,7 +52772,7 @@ fn main() {
                         // countdown (N32, `0x606FA4`).
                         let first = race_hurry::Finish {
                             drift: setup.mode == test_track::Mode::Drift,
-                            network: false,
+                            network: lan_session.is_some(),
                             descriptor: 2,
                             humans: 1,
                             result: 1,
@@ -49587,6 +52972,8 @@ fn main() {
                     for racer in standings.order().to_vec() {
                         if standings.has_finished(racer)
                             || (racer == 0 && test_finished_at.is_some())
+                            // Its own console says so (`0x602000`).
+                            || (racer != 0 && lan_session.is_some())
                         {
                             continue;
                         }
@@ -49652,11 +53039,63 @@ fn main() {
                         runlog.event("race", "hurry: time's up, the player out");
                     }
                 }
+                // A LAN outrun's own result (6 won, 7 lost), as the room has it.
+                let outrun_own = lan_outrun_race.as_ref().map(|race| race.own);
+                if let Some((code, ms, place)) = outrun_own.filter(|own| own.0 != 0) {
+                    if test_finished_at.is_none() && test_race.fail(code) {
+                        let finish = lan_race::heard_ticks(ms, race_now);
+                        test_race.finished = Some(finish);
+                        test_finished_at = Some(Instant::now());
+                        record_race_close(
+                            &mut runlog,
+                            &mut test_race,
+                            jump_cam.mode,
+                            race_kind,
+                            race_session,
+                        );
+                        test_result_at = test_hud_clock;
+                        standings.assign(0, place, code);
+                        race_live.finished(0, finish);
+                        runlog.event(
+                            "lan",
+                            &format!(
+                                "outrun: the player's result {code}, place {place} at {:.2} s",
+                                ms as f32 / 1000.0
+                            ),
+                        );
+                    }
+                }
+                // A LAN race's "Hurry!" (`0x4EBEC0`).
+                if lan_session.is_some()
+                    && test_finished_at.is_none()
+                    && lan_hud::hurries(&hurry, race_now, game_seconds)
+                {
+                    lan_messages.push(strings.resolve(race_hurry::HURRY_KEY).to_string());
+                }
                 world_contact_once!();
                 // Contact between the cars (N10 c, `racers_contact!`).
                 let contact_started = Instant::now();
                 racers_contact!(opponent_pair_starts);
                 opponent_cost.parts_us[5] += contact_started.elapsed().as_micros() as u64;
+                // A LAN racer's car where the frame leaves it: struck, or
+                // with no snapshot, its next ones blend from there.
+                lan_timed = Instant::now();
+                if let Some(Ok(mut play)) = lan_session
+                    .as_ref()
+                    .filter(|_| !intro_hold)
+                    .map(|play| play.lock())
+                {
+                    lan_cost.lap(lan_cost::Part::Lock, &mut lan_timed);
+                    for racer in &opponents {
+                        if let Some((lan, at)) = racer
+                            .lan
+                            .zip(racer.entrant.drive.as_ref().and_then(|d| d.remote_place()))
+                        {
+                            lan.ended(&mut play.session, lan_now, &at);
+                        }
+                    }
+                    lan_cost.lap(lan_cost::Part::Step, &mut lan_timed);
+                }
                 if !opponents.is_empty() {
                     let racers_us = stepped.elapsed().as_micros() as u64;
                     opponent_cost.step_us += racers_us;
@@ -49666,7 +53105,12 @@ fn main() {
                         block_racers += opponents.len();
                     }
                     if racers_us > RACER_SPIKE_US {
-                        block_notes.push(racer_parts_note(parts_before, opponent_cost.parts_us));
+                        block_notes.push(racer_parts_note(
+                            parts_before,
+                            opponent_cost.parts_us,
+                            &racer_begun,
+                            &opponents,
+                        ));
                     }
                 }
                 // A drag's order is on the shares between its lines on its
@@ -49699,7 +53143,8 @@ fn main() {
                             let bursts = racer.damage.activate(true, enabled);
                             racer.bursts.extend(bursts);
                         }
-                        if standings.result(index + 1) != 0 {
+                        // A LAN racer's result is its own console's.
+                        if standings.result(index + 1) != 0 || racer.lan.is_some() {
                             continue;
                         }
                         let place = standings.last_unranked();
@@ -49785,7 +53230,20 @@ fn main() {
                     }
                     _ => false,
                 };
-                let event = (jump < 20.0)
+                if let Some(race) = lan_outrun_race.as_mut() {
+                    outrun_view = test_finished_at.is_none().then(|| {
+                        race.view(
+                            test_hud_clock,
+                            lan_slots.as_ref().map_or(0, |(you, _)| *you),
+                            [test_position[0], test_position[1], vehicle.z],
+                            &opponents,
+                            race_green_at.is_some(),
+                            settings.get(pause_menu::Key::SpeedUnits) >= 0.5,
+                        )
+                    });
+                }
+                // An outrun has no lap or finish.
+                let event = (jump < 20.0 && !lan_outruns)
                     .then(|| test_race.moved(setup, track, test_previous, test_position))
                     .flatten()
                     .or_else(|| {
@@ -49813,6 +53271,9 @@ fn main() {
                         race_live.finished(0, finish);
                         let place = if !opponents.is_empty() {
                             let place = standings.finished(0);
+                            if lan_session.is_some() {
+                                hurry.network_finish(1, u32::from(place), finish);
+                            }
                             runlog.event(
                                 "opponent",
                                 &format!("player finished {place} of {}", standings.racers()),
@@ -50024,6 +53485,7 @@ fn main() {
                                             );
                                         }
                                     }
+                                    carry_sms(messages);
                                     messages.store(&mut save_game);
                                 }
                                 save_game.bank = Some(bank_balance);
@@ -50135,6 +53597,9 @@ fn main() {
                             );
                             replay_view = Some(ReplayView {
                                 playback: replay::Playback::start(recording),
+                                director: open_director(run_clock),
+                                clock: 0.0,
+                                camera_us: 0,
                                 seek,
                                 back: ReplayBack::PostRace(pages),
                                 tallies: race_tallies.clone(),
@@ -50172,20 +53637,23 @@ fn main() {
                     if choice == race_results::Choice::Quit {
                         if let Some(Ok(mut play)) = lan_session.as_ref().map(|play| play.lock()) {
                             play.close(lan_clock_ms());
+                            lan_closed = true;
                             runlog.event("lan", "the race quit: the game left");
                         }
                     }
-                    // Back to the world or the main menu (`0x4A3E30`,
-                    // `0x4A3E80`), after the race's save point when one is
-                    // due; Prompt's question first, its answer going on.
+                    // Back to the world, the main menu or the crib's World
+                    // Map (`0x4A3E30`, `0x4A3E80`, `0x4A3DC0`), after the
+                    // race's save point when one is due; Prompt's question
+                    // first, its answer going on.
                     let onward = match choice {
                         race_results::Choice::ReturnToExplore
                             if exit != career_post::Exit::Abandon =>
                         {
                             // Its outro plays while Bayview loads (item 170,
-                            // `0x513A50`); a replay has none.
+                            // `0x513A50`); a race from the crib's World Map
+                            // has none.
                             Some(match (career_race.as_ref(), race_outcome) {
-                                (Some(race), Some((won, false))) => boot_request::Request::Outro {
+                                (Some(race), Some((won, true))) => boot_request::Request::Outro {
                                     event: race.event,
                                     won,
                                 },
@@ -50195,10 +53663,12 @@ fn main() {
                         // Quit to Main Menu (`0x4BED40`, N37), the front
                         // end's main menu (N66, `0x4A3E80`).
                         race_results::Choice::Quit => Some(boot_request::Request::MainMenu),
+                        // The crib's screen (`0x4A3DC0`), with no save point.
+                        race_results::Choice::WorldMap => Some(boot_request::Request::Crib),
                         _ => None,
                     };
                     if let Some(request) = onward {
-                        let action = if race_point {
+                        let action = if race_point && choice != race_results::Choice::WorldMap {
                             savegame::at(save_mode(&settings), savegame::Point::Raced)
                         } else {
                             savegame::Action::Nothing
@@ -50242,6 +53712,24 @@ fn main() {
                         // `BeginGameFlowSwitchTrack`).
                         test_restart = true;
                     }
+                }
+                // The race-end scene's loading screen made while the close's
+                // delay runs (180 ticks), let go by a restart before it.
+                if test_finished_at.is_none() {
+                    ending_ahead = None;
+                    ending_asked = false;
+                } else if !ending_asked
+                    && post_race.is_none()
+                    && ending_line.is_some()
+                    && !lan_outruns
+                    && nis_ending::wanted(
+                        nis_ending::RACE,
+                        false,
+                        setup.mode == test_track::Mode::Drag,
+                    )
+                {
+                    ending_asked = true;
+                    ending_ahead = globalb_owner.as_ref().and_then(loading_screen_ahead);
                 }
                 if post_race.is_none()
                     && replay_view.is_none()
@@ -50287,16 +53775,26 @@ fn main() {
                         (globalb_bundle.as_deref(), i16::try_from(setup.track))
                     {
                         let tracks = race_records::tracks(globalb);
-                        let run = race_records::Run::player(
-                            race_records::find(&tracks, id).map(|t| t.flags),
-                            id,
-                            setup.backward,
-                            setup.laps,
-                            &race_tallies.first().cloned().unwrap_or_default(),
-                            i64::from(race_live.finish(0).unwrap_or(0)),
-                            drift.as_ref().map(|drift| drift.total()),
-                        );
-                        record_race(globalb, &run, &mut runlog);
+                        let flags = race_records::find(&tracks, id).map(|t| t.flags);
+                        let finish = i64::from(race_live.finish(0).unwrap_or(0));
+                        let run = if lan_outruns {
+                            // An outrun's (`0x607180`), on its own track.
+                            race_records::Run {
+                                track: id,
+                                ..race_records::Run::outrun(flags, finish as i32)
+                            }
+                        } else {
+                            race_records::Run::player(
+                                flags,
+                                id,
+                                setup.backward,
+                                setup.laps,
+                                &race_tallies.first().cloned().unwrap_or_default(),
+                                finish,
+                                drift.as_ref().map(|drift| drift.total()),
+                            )
+                        };
+                        record_race(globalb_owner.as_ref(), run, &mut runlog);
                     }
                     if let Some(race) = career_race.as_ref() {
                         // The racers still running as the results are made
@@ -50354,8 +53852,13 @@ fn main() {
                             // its finish).
                             let elapsed = test_race.now();
                             let race_laps = u32::from(setup.laps.max(1));
+                            // Not a LAN race's: they race on, their
+                            // results their own consoles' (`lan_race`).
                             let mut running: Vec<usize> = (1..=opponents.len())
-                                .filter(|&racer| !standings.has_finished(racer))
+                                .filter(|&racer| {
+                                    !standings.has_finished(racer)
+                                        && opponents[racer - 1].lan.is_none()
+                                })
                                 .collect();
                             running.sort_by_key(|&racer| standings.place(racer));
                             // `0x5F7EC0` measures from the standings' first
@@ -50463,7 +53966,7 @@ fn main() {
                         // standings'.
                         let mut points =
                             vec![drift.as_ref().map_or(0.0, |drift| f64::from(drift.total()))];
-                        points.extend(racer_totals(&racer_drifts, opponents.len()));
+                        points.extend(racer_totals(&racer_drifts, &opponents));
                         let by_place: Vec<usize> = if drift_race {
                             race_results::drift_order(&points)
                         } else {
@@ -50486,10 +53989,11 @@ fn main() {
                                 .position(|&racer| racer == 0)
                                 .map(|at| at as u32 + 1);
                         }
-                        // A career race over (N4c, `0x541420`): a win pays
-                        // the event's cash once (`D27`) and marks it won, a
-                        // loss nothing; then back to where it was engaged
-                        // (`0x540780`, the saved pose).
+                        // A career race over (N4c, `0x541420`): a first win
+                        // pays the event's cash, but not in a race started
+                        // from the crib's World Map (`career_race::pays`),
+                        // and marks it won, a loss nothing; then back to
+                        // where it was engaged (`0x540780`, the saved pose).
                         // A race lost on the way (`test_track::Run::fail`:
                         // Totaled, a blown engine) has no place: last, and
                         // pays nothing (run 0143 paid a totaled drag as a
@@ -50505,6 +54009,7 @@ fn main() {
                         };
                         // A Quick Race (N66) pays and marks nothing.
                         let won_before = race.quick || save_game.won.contains(&race.hash);
+                        let pays = career_race::pays(won_before, race_from_map);
                         // A tournament's round (N65, `0x54CA60`): its places
                         // into the current round, the event won on the
                         // rounds' points once all are run (`0x5287A0`); a
@@ -50552,8 +54057,11 @@ fn main() {
                             (t.complete(), t.won())
                         });
                         let (event_done, event_won) = tournament.unwrap_or((true, place == 1));
-                        race_outcome = Some((event_won, won_before));
-                        let reward = if won_before || !event_done {
+                        race_outcome = Some((
+                            event_won,
+                            !race.quick && career_race::plays_outro(race_from_map),
+                        ));
+                        let reward = if !pays || !event_done {
                             0
                         } else if tournament.is_some() {
                             if event_won {
@@ -50603,7 +54111,13 @@ fn main() {
                             &format!(
                                 "{} place {place} pays {reward}{} at the menu's exit",
                                 race.name,
-                                if won_before { " (won before)" } else { "" }
+                                if won_before {
+                                    " (won before)"
+                                } else if race_from_map {
+                                    " (from the crib's World Map, `0x85BA67`)"
+                                } else {
+                                    ""
+                                }
                             ),
                         );
                         // The results, the reward when it pays, and the menu
@@ -50715,16 +54229,14 @@ fn main() {
                         // A first win's reputation into its authored stage
                         // (`0x541420`, `0x512B50`: `+0xE0`; D-Day's not),
                         // kept by the save (N21; the sponsors' offer reads
-                        // the previous stage's average).
+                        // the previous stage's average); one of 0 still
+                        // counts its race (`+0xE4`).
                         let authored = race_catalogue
                             .and_then(|catalogue| catalogue.event_by_hash(race.hash))
                             .and_then(|event| usize::try_from(event.stage).ok())
                             .filter(|&stage| stage < career_progress::BLOCKS);
                         if let Some(stage) = authored.filter(|_| {
-                            place == 1
-                                && !won_before
-                                && reputation > 0
-                                && !career_progress::DDAY.contains(&race.hash)
+                            place == 1 && pays && !career_progress::DDAY.contains(&race.hash)
                         }) {
                             // Paid with the post, at the menu's exit.
                             if let Some(post) = career_post.as_mut() {
@@ -50827,9 +54339,7 @@ fn main() {
                             .iter()
                             .position(|record| record.local)
                             .unwrap_or(0);
-                        // The menu's rows (`0x4BEE10`, N37): the port runs a
-                        // race at a time, so `0x513FA0` is fed one round
-                        // with none after it, and it has no replay recorder.
+                        // The menu's rows (`0x4BEE10`, N37).
                         let menu = race_results::rows(&race_results::Gate {
                             // A Quick Race's session 2: Restart, Race Stats,
                             // Replay and Quit to Main Menu (N66).
@@ -50844,11 +54354,11 @@ fn main() {
                                     .is_some_and(|race| race.hash == t.event)
                                     && t.next()
                             }),
+                            world_map: race_from_map,
                             recorder: replay_recording.is_some(),
                             recorded: replay_recording
                                 .as_ref()
                                 .map_or(0, |_| replay_store.lap_count()),
-                            ..race_results::Gate::default()
                         });
                         // The sponsor offer (`0x4A4610`, N37): its two pages
                         // follow the reward and come before the menu.
@@ -50865,6 +54375,7 @@ fn main() {
                                     career_progress::Career::replay(&catalogue, &save_game.won)
                                         .0
                                         .with_reputation(&save_game.reputation)
+                                        .with_uncounted(&save_game.reputation_uncounted)
                                         .with_registered(&catalogue, &save_game.registered)
                                         .held_at(career_progress.as_ref().map(|c| c.stage));
                                 let stage = career_stage(Some(&career));
@@ -50873,7 +54384,13 @@ fn main() {
                                     .and_then(|at| save_game.sponsors.get(at))
                                     .copied()
                                     .unwrap_or(0);
-                                sponsor_pages::offer(&catalogue, &career, stage, selected)
+                                sponsor_pages::offer(
+                                    &catalogue,
+                                    &career,
+                                    stage,
+                                    selected,
+                                    race.rounds,
+                                )
                             });
                         // Both pages' packages or no offer: a page that
                         // cannot draw would hold the flow (runs 0168, 0170).
@@ -50915,11 +54432,7 @@ fn main() {
                             race_results::Pages::new(reward > 0)
                                 .with_tournament(tournament_pages)
                                 .with_racers(post_race_records.len(), local)
-                                .with_menu(if lan_session.is_some() {
-                                    menu.without(race_results::Choice::Restart)
-                                } else {
-                                    menu
-                                })
+                                .with_menu(menu)
                                 .with_asks(asks)
                                 .with_tournament_left(save_game.tournament.as_ref().is_some_and(
                                     |t| t.event == race.hash && t.round + 1 < t.rounds,
@@ -50928,6 +54441,29 @@ fn main() {
                                     post_race_offer.as_ref().map_or(0, |offer| offer.rows.len()),
                                 ),
                         );
+                        // A LAN race's one page, in the results' place
+                        // (`0x4E97E0`): the session's results.
+                        lan_page = lan_session.as_ref().map(|_| lan_race::Page::default());
+                        // A LAN race's pause holds nothing, so the race may
+                        // end under its menu: the menu goes, or its X would
+                        // press the page's Quit unseen.
+                        if lan_page.is_some() && pause_menu_open {
+                            pause_menu_open = false;
+                            pause_menu_opened = None;
+                            race_pause_ask = None;
+                            // And a question over it, which would keep
+                            // the taps from the results.
+                            shop_dialog = None;
+                            shop_dialog_alt = None;
+                            shop_dialog_focus = None;
+                            tap_queue.clear();
+                            runlog.event("pause_menu", "closed by the race's results");
+                        }
+                        // An outrun's two (`0x4C0050`, `0x4C00C0`).
+                        if let (Some(page), Some(pages)) = (lan_page.as_mut(), post_race.as_mut()) {
+                            page.series = lan_outruns.then(lan_race::Series::default);
+                            pages.page = page.page();
+                        }
                         if let Some(pages) = post_race.as_ref() {
                             runlog.event("post_race_page", &pages.page.log_name());
                         }
@@ -50938,8 +54474,10 @@ fn main() {
                         // LOADING state's kind 5, `ending_veil`). A career
                         // or Quick Race is kind 1, never the dyno's.
                         let drag = setup.mode == test_track::Mode::Drag;
+                        // None after an outrun, which ends where it ends.
                         if let Some(line) = ending_line
                             .filter(|_| nis_ending::wanted(nis_ending::RACE, false, drag))
+                            .filter(|_| !lan_outruns)
                         {
                             if race_intro.active() {
                                 race_intro.end();
@@ -51011,7 +54549,7 @@ fn main() {
                             // (`0x6039A9`) until the scene is started or
                             // none is (`0x603630(7)`).
                             let built = Instant::now();
-                            ending_veil = pc_loading_screen(globalb_bundle.as_deref())
+                            ending_veil = loading_screen_up(ending_ahead.take(), globalb_bundle)
                                 .map(|screen| (screen, Instant::now()));
                             runlog.event(
                                 "race_ending",
@@ -51304,7 +54842,7 @@ fn main() {
         // route node under the car (run 0380: two flips on record 170's hill
         // road were put back 85 and 98 m away, mid-tumble).
         if finite_vehicle_pose {
-            let body = overturn_reset::Body::of(
+            let mut body = overturn_reset::Body::of(
                 vehicle.pitch,
                 vehicle.roll,
                 [
@@ -51314,6 +54852,22 @@ fn main() {
                 ],
                 [vehicle.yaw_rate, vehicle.pitch_rate, vehicle.roll_rate],
             );
+            // At rest with no driven wheel down (`0x5ED1B0`), by the last
+            // step's contacts. Not in the dyno, whose rollers or lock hold
+            // the car.
+            if dyno_flow.is_none() {
+                body.stand = Some(overturn_reset::Stand {
+                    down: vehicle.wheels.map(|wheel| wheel.in_contact),
+                    driven: ai_nitrous::driven_wheels(vehicle_config.rear_drive),
+                    body_down: chassis_contacts > 0,
+                    gas: pedals.gas,
+                    neutral: vehicle.drive_train.gear == 1,
+                    tilt: overturn_reset::tilt(vehicle.pitch, vehicle.roll),
+                    lifting: hydraulics.bounce.iter().any(|&amp| amp > 0.0)
+                        || hydraulic_lift.status.iter().any(|&status| status >= 2),
+                    resetting: player_ghost.running(contact_ticks(car_contact_clock)),
+                });
+            }
             let line = |what: &str| {
                 format!(
                     "{what}: up {:.2} speed {:.2} m/s spin {:.2} rad/s pitch {:.0} roll {:.0}",
@@ -51325,9 +54879,14 @@ fn main() {
                 )
             };
             match overturned.step(game_seconds, body) {
-                overturn_reset::Step::Started => {
-                    runlog.event("overturn", &line("at rest overturned, the reset in 1 s"))
-                }
+                overturn_reset::Step::Started => runlog.event(
+                    "overturn",
+                    &line(if body.up_z < overturn_reset::UP_LIMIT {
+                        "at rest overturned, the reset in 1 s"
+                    } else {
+                        "at rest with no driven wheel down (0x5ED1B0), the reset in 1 s"
+                    }),
+                ),
                 overturn_reset::Step::Dropped => runlog.event("overturn", &line("timer dropped")),
                 overturn_reset::Step::Asked if reset_request.is_none() => {
                     reset_request = Some("overturned (0x5A5E20)");
@@ -51501,6 +55060,64 @@ fn main() {
             &mut block_notes,
         );
         let mut stream_error = None::<String>;
+        // The world the contact code reads, brought to the resident records
+        // (`MergedPhysics::update`): on this thread, microseconds, since
+        // each record came indexed from the loader.
+        macro_rules! merge_resident_physics {
+            () => {
+                if physics_dirty {
+                    let merge_started = Instant::now();
+                    match physics.update(&physics_parts(&resident_records)) {
+                        Ok(()) => {
+                            physics_dirty = false;
+                            runlog.event(
+                                "physics_merge",
+                                &format!(
+                                    "records {} triangles {} original {} changed {} evicted {} kib {} us {}",
+                                    physics.records.len(),
+                                    physics.triangles.len(),
+                                    physics.original_collision_triangles,
+                                    physics.changed_records,
+                                    physics.evicted_records,
+                                    physics.bytes() / 1024,
+                                    merge_started.elapsed().as_micros(),
+                                ),
+                            );
+                            // The history may name triangles of a record
+                            // that left; the others keep their numbers.
+                            if physics.evicted_records > 0 {
+                                wheel_contact_history = [None; 4];
+                                ground_recent.clear();
+                            }
+                            // Every car's contact, not the player's alone:
+                            // one standing still would not meet the walls of
+                            // a record that has just come.
+                            player
+                                .contact
+                                .iter_mut()
+                                .chain(opponents.iter_mut().filter_map(|car| car.world.as_mut()))
+                                .chain(
+                                    traffic_world
+                                        .iter_mut()
+                                        .flat_map(|world| world.contacts.iter_mut().flatten()),
+                                )
+                                .for_each(chassis_contact::ContactWorld::world_changed);
+                        }
+                        Err(error) => {
+                            runlog.event(
+                                "physics_merge_error",
+                                &format!("{error} {}", heap_summary()),
+                            );
+                            // Asked again with the set still dirty, once the
+                            // eviction below has made room.
+                            if stream_errors::is_allocation_failure(&error) {
+                                stream_error = Some(error);
+                            }
+                        }
+                    }
+                }
+            };
+        }
         let mut spike_notes = Vec::<String>::new();
         let mut step_started = Instant::now();
 
@@ -51534,7 +55151,7 @@ fn main() {
                     runlog.event(
                         "record_load",
                         &format!(
-                            "record {} {} {:?} physics {} visual {} read_ms {} cook_ms {} total_ms {} wall_ms {:.0} written {} file_kib {} barriers {}/{}",
+                            "record {} {} {:?} physics {} visual {} read_ms {} cook_ms {} total_ms {} wall_ms {:.0} written {} file_kib {} barriers {}/{} index_ms {}",
                             request.record,
                             loaded.cooked.name,
                             loaded.source,
@@ -51548,18 +55165,16 @@ fn main() {
                             loaded.file_bytes / 1024,
                             loaded.barriers.0,
                             loaded.barriers.1,
+                            loaded.index_millis,
                         ),
                     );
-                    if request.wants.physics {
-                        let physics = Arc::new(mem::take(&mut loaded.cooked.physics));
-                        let names = Arc::new(mem::take(&mut loaded.cooked.names));
+                    if let Some(physics) = loaded.physics.take() {
                         match resident_records
                             .iter_mut()
                             .find(|resident| resident.record == request.record)
                         {
                             Some(resident) => {
                                 resident.physics = Some(physics);
-                                resident.names = Some(names);
                                 resident.original_collision_triangles =
                                     loaded.cooked.original_collision_triangles;
                             }
@@ -51567,7 +55182,6 @@ fn main() {
                                 record: request.record,
                                 name: loaded.cooked.name.clone(),
                                 physics: Some(physics),
-                                names: Some(names),
                                 original_collision_triangles: loaded
                                     .cooked
                                     .original_collision_triangles,
@@ -51594,66 +55208,19 @@ fn main() {
                     // made below, rather than after the 2 s a bad record
                     // waits: the record may be the road ahead (run 0244).
                     let allocation = stream_errors::is_allocation_failure(&error);
-                    let since = if allocation {
-                        Instant::now()
-                            .checked_sub(Duration::from_secs_f32(
-                                LOAD_RETRY_SECONDS - ALLOCATION_RETRY_SECONDS,
-                            ))
-                            .unwrap_or_else(Instant::now)
-                    } else {
-                        Instant::now()
-                    };
-                    load_retry_after.insert(request.record, since);
+                    load_retry_after.insert(request.record, load_retry_since(allocation));
                     panorama_hold.failed(request.record);
                     if allocation {
                         stream_error = Some(error);
                     }
                     pending_load = None;
                 }
-                RecordResult::Merged(Ok(merged)) => {
-                    runlog.event(
-                        "physics_merge",
-                        &format!(
-                            "records {} triangles {} original {} changed {} holes {} compactions {} ms {} fallbacks {}",
-                            merged.records.len(),
-                            merged.triangles.len(),
-                            merged.original_collision_triangles,
-                            merged.changed_records,
-                            merged.hole_triangles(),
-                            merged.compactions,
-                            merged.merge_millis,
-                            merged.reserve_fallbacks,
-                        ),
-                    );
-                    // The world the contact code was reading becomes the spare
-                    // the worker may update next, and the fresh one takes over.
-                    physics_spare = Some(std::mem::replace(&mut physics, merged));
-                    // Triangle indices changed under the contact history.
-                    wheel_contact_history = [None; 4];
-                    ground_recent.clear();
-                    if let Some(world) = player.contact.as_mut() {
-                        world.clear();
-                    }
-                    merge_in_flight = false;
-                }
-                RecordResult::Merged(Err((world, error))) => {
-                    runlog.event(
-                        "physics_merge_error",
-                        &format!("{error} {}", heap_summary()),
-                    );
-                    // Emptied by the worker; the next merge builds inside it.
-                    physics_spare = Some(world);
-                    merge_in_flight = false;
-                    // The world is now stale against the resident set, and a
-                    // queued reset waits on a merge that holds its record. Ask
-                    // again; the eviction below makes room for it.
-                    physics_dirty = true;
-                    if stream_errors::is_allocation_failure(&error) {
-                        stream_error = Some(error);
-                    }
-                }
             }
         }
+        // The records that came are in the world the contact code reads
+        // before anything asks it for them this frame: a queued reset just
+        // below, the wheels on the next step.
+        merge_resident_physics!();
         // A queued reset completes on the first frame its records' physics
         // is in the merged world, a merge or not: one queued for a record
         // resident all along waited for a merge nothing asked for, and the
@@ -51668,15 +55235,14 @@ fn main() {
         let placement_records =
             queued_reset.map(|reset| placement_holding(&residency_index, &reset, &vehicle_config));
         if let Some(reset) = queued_reset.filter(|_| {
-            !merge_in_flight
-                && placement_records.as_deref().is_some_and(|holding| {
-                    placement_wait::step(
-                        holding,
-                        |record| physics_ready(&physics, &resident_records, record),
-                        |_| false,
-                        placement_waited,
-                    ) == placement_wait::Wait::Place
-                })
+            placement_records.as_deref().is_some_and(|holding| {
+                placement_wait::step(
+                    holding,
+                    |record| physics_ready(&physics, &resident_records, record),
+                    |_| false,
+                    placement_waited,
+                ) == placement_wait::Wait::Place
+            })
         }) {
             test_position = reset.position;
             let height = placement_height(&physics, &reset);
@@ -51820,14 +55386,18 @@ fn main() {
                 && upload_started.elapsed() < STREAM_TEXTURE_UPLOAD_BUDGET
             {
                 let slot = upload.next_texture;
-                match upload_record_textures(
-                    &mut upload.loaded,
-                    &upload.preserve_alpha,
-                    &mut world_texture_cache,
-                    slot..slot + 1,
-                    &mut upload.gpu_textures,
-                    &mut upload.timing,
-                ) {
+                // A texture expanded for the GPU is up to 4 MiB in one piece:
+                // refused, the record is let go and read again (item 193).
+                match worker_guard::answer(|| {
+                    upload_record_textures(
+                        &mut upload.loaded,
+                        &upload.preserve_alpha,
+                        &mut world_texture_cache,
+                        slot..slot + 1,
+                        &mut upload.gpu_textures,
+                        &mut upload.timing,
+                    )
+                }) {
                     Ok((reused, bytes)) => {
                         upload.reused_textures += reused;
                         upload.owned_texture_bytes += bytes;
@@ -51861,7 +55431,7 @@ fn main() {
                 if retained_upload.is_complete() {
                     finished_upload = visual_upload.take();
                 } else {
-                    match retained_upload.advance() {
+                    match worker_guard::answer(|| retained_upload.advance()) {
                         Ok(done) => {
                             if done {
                                 finished_upload = visual_upload.take();
@@ -51936,7 +55506,6 @@ fn main() {
                         record: upload.record,
                         name: upload.name.clone(),
                         physics: None,
-                        names: None,
                         original_collision_triangles: 0,
                         visual: Some(visual),
                         added_at: Instant::now(),
@@ -51970,7 +55539,6 @@ fn main() {
                         record: upload.record,
                         name: upload.name.clone(),
                         physics: None,
-                        names: None,
                         original_collision_triangles: cooked.original_collision_triangles,
                         visual: Some(visual),
                         added_at: Instant::now(),
@@ -51979,8 +55547,8 @@ fn main() {
                         held: false,
                     }),
                 }
-                // Its props arrive standing, as the original's do when a
-                // section reloads.
+                // Its props arrive standing, but for those struck since the
+                // world was made, as the original's do.
                 prop_world.insert_record(upload.record, &cooked.props);
             }
         }
@@ -51998,6 +55566,33 @@ fn main() {
                     lowest_free_memory.1.min(free.1),
                     lowest_free_memory.2.min(free.2),
                 );
+            }
+            // The heap's last room given up since the last look (item 193):
+            // room made below as after a refused load, no racer begun for a
+            // while, and the room kept again as soon as the heap has it.
+            let mut bytes = 0u32;
+            let given = unsafe { nfsu2_heap_room_given(&mut bytes) };
+            if given > 0 {
+                runlog.event(
+                    "heap_room",
+                    &format!(
+                        "the last room given up {given} times, last for {bytes} bytes; {}",
+                        heap_summary()
+                    ),
+                );
+                if let Some(worker) = free_roam_racer_rx.as_mut() {
+                    worker.again = Some(Instant::now() + RACER_RETRY);
+                }
+                if stream_error.is_none() {
+                    stream_error = Some(format!(
+                        "memory allocation of {bytes} bytes failed but for the last room"
+                    ));
+                }
+            }
+            let kept = unsafe { nfsu2_heap_keep_room() };
+            if kept != heap_room_kept {
+                heap_room_kept = kept;
+                runlog.event("heap_room", &format!("the last room holds {kept} KiB"));
             }
         }
         if frame_number % HEAP_LOG_FRAMES == 0 && frame_number > 0 {
@@ -52243,6 +55838,7 @@ fn main() {
         let now_s = session_started.elapsed().as_secs_f32();
         let uploading = visual_upload.as_ref().map(|upload| upload.record);
         let loading = pending_load.as_ref().map(|pending| pending.request);
+        let aged = Instant::now();
         let resident_states = resident_records
             .iter()
             .filter(|resident| !resident.held)
@@ -52260,8 +55856,8 @@ fn main() {
                     || loading.is_some_and(|request| {
                         request.record == resident.record && request.wants.visual
                     }),
-                added_at_s: now_s - resident.added_at.elapsed().as_secs_f32(),
-                wanted_at_s: now_s - resident.wanted_at.elapsed().as_secs_f32(),
+                added_at_s: now_s - aged.duration_since(resident.added_at).as_secs_f32(),
+                wanted_at_s: now_s - aged.duration_since(resident.wanted_at).as_secs_f32(),
                 cpu_bytes: resident.physics_bytes(),
                 gpu_bytes: resident.gpu_bytes(),
             })
@@ -52311,8 +55907,15 @@ fn main() {
         // The hysteresis counts from when the distance rules last kept a
         // record, not from its load. See residency_policy::HYSTERESIS_S.
         let kept_at = Instant::now();
+        // A replay's camera standing by the road keeps the record it stands
+        // on until it cuts away (ours: the original's streamer follows the
+        // camera).
+        let under_shot = replay_view
+            .as_ref()
+            .and_then(|view| view.director.eye())
+            .and_then(|eye| residency_index.target_record_at_position([eye[0], eye[1]]));
         for resident in resident_records.iter_mut() {
-            if plan.kept.contains(&resident.record) {
+            if plan.kept.contains(&resident.record) || under_shot == Some(resident.record) {
                 resident.wanted_at = kept_at;
             }
         }
@@ -52542,27 +56145,10 @@ fn main() {
         }
         step("actions", &mut spike_notes, &mut step_started);
 
-        // 4. Merge the physics when the set changed and no merge is running.
-        //
-        // The spare buffer goes with the job. There is always one unless a
-        // merge is in flight, which `merge_in_flight` already guards, or a
-        // previous merge failed and its buffer was lost - in which case a
-        // fresh empty one does a full build and the ping-pong resumes.
-        if physics_dirty && !merge_in_flight {
-            let parts = physics_parts(&resident_records);
-            let spare = physics_spare
-                .take()
-                .unwrap_or_else(|| Box::new(record_residency::MergedPhysics::default()));
-            if record_worker
-                .sender
-                .send(RecordJob::Merge(spare, parts))
-                .is_ok()
-            {
-                merge_in_flight = true;
-                physics_dirty = false;
-            }
-        }
-        step("merge_send", &mut spike_notes, &mut step_started);
+        // 4. The records evicted above out of the world, and their memory
+        // back to the heap.
+        merge_resident_physics!();
+        step("merge", &mut spike_notes, &mut step_started);
 
         // 5. Free what the GPU can no longer be reading.
         while retire_queue
@@ -52576,6 +56162,13 @@ fn main() {
         if let Some(error) = stream_error {
             runlog.event("region_prefetch_error", &error);
             if let Some(upload) = visual_upload.take() {
+                // It is read again after the same wait as a load that
+                // failed; a panorama's is not on its way any more.
+                load_retry_after.insert(
+                    upload.record,
+                    load_retry_since(stream_errors::is_allocation_failure(&error)),
+                );
+                panorama_hold.failed(upload.record);
                 // Its GPU resources were never drawn, so they can go now.
                 drop(upload);
                 world_texture_cache.retain(|_, texture| texture.strong_count() > 0);
@@ -52763,6 +56356,15 @@ fn main() {
             );
         }
 
+        // Each stage's end into `pass_cost::RENDER_STAGES`.
+        let mut lap_clock = stream_ended;
+        macro_rules! render_lap {
+            ($stage:expr) => {{
+                let now = Instant::now();
+                render_laps.add($stage, (now - lap_clock).as_micros() as u64);
+                lap_clock = now;
+            }};
+        }
         // The Hydraulics list's turntable preview (item 74, `0x4A6030`,
         // `0x4A6670`): the browsed level's hops on the shop's car, the body
         // on its corners and the wheels kept down, for the draw only.
@@ -52825,11 +56427,11 @@ fn main() {
             }
         }
 
-        let car_world_position = [
-            test_position[0],
-            test_position[1],
-            vehicle.z + player.ground_offset,
-        ];
+        // Inside a shop, on the platform's disc as a turn brings it round.
+        let [car_x, car_y] = garage
+            .as_ref()
+            .map_or(test_position, |view| view.car_stand().0);
+        let car_world_position = [car_x, car_y, vehicle.z + player.ground_offset];
         // The car's up axis's height: the shadow's `A` and the neon glow's
         // `X` (`car_neon`, `NEON.md` A.6, A.7).
         let car_up_z = vehicle.pitch.cos() * vehicle.roll.cos();
@@ -52841,17 +56443,13 @@ fn main() {
             .filter(|_| frame_hold.shadow())
             .and_then(|slot| {
                 let world = &physics;
+                let (low, high) = (player.asset.body_bounds_min, player.asset.body_bounds_max);
+                let (low, high) = car_shadow::footprint([low[0], low[1]], [high[0], high[1]]);
                 let shadow = car_shadow::build(
                     car_world_position,
                     vehicle.heading,
-                    [
-                        player.asset.body_bounds_min[0],
-                        player.asset.body_bounds_min[1],
-                    ],
-                    [
-                        player.asset.body_bounds_max[0],
-                        player.asset.body_bounds_max[1],
-                    ],
+                    low,
+                    high,
                     lighting_config.car_shadow * car_up_z.abs(),
                     &mut |point| {
                         world.drive_surface_grid.top_at(
@@ -52881,6 +56479,7 @@ fn main() {
                         return None;
                     }
                     let (low, high) = racer.car.footprint;
+                    let (low, high) = car_shadow::footprint(low, high);
                     let world = &physics;
                     let shadow = car_shadow::build(
                         pose.origin,
@@ -52902,6 +56501,16 @@ fn main() {
         } else {
             Vec::new()
         };
+        render_lap!(0);
+        // The stage's parts, into `pass_cost::SOUND_PARTS`.
+        let mut sound_clock = lap_clock;
+        macro_rules! sound_lap {
+            ($part:expr) => {{
+                let now = Instant::now();
+                sound_laps.add($part, (now - sound_clock).as_micros() as u64);
+                sound_clock = now;
+            }};
+        }
         let display_gear = vehicle.gear;
         let engine_rpm = vehicle.engine_rpm;
         // The world held, the pause menu or the mark's keyboard up: every
@@ -52928,6 +56537,7 @@ fn main() {
                 performance_fitted.as_ref(),
                 &vehicle_config,
                 sound_stock_turbo.1,
+                race_mode == Some(test_track::Mode::Drift),
             )
             .gear_record_index();
             voice.set_gear(vehicle.gear + 1, record);
@@ -52947,13 +56557,26 @@ fn main() {
                 .map_or(0.0, |point| point * car_driveline::RAD_S_TO_RPM);
             voice.set_accel(change_up, dyno_flow.is_some(), scripted.is_some());
         }
+        // The shop's purge (`shop_purge`): on while its list has the pad and
+        // the button is down, ended with its sound by anything else.
+        let mut purge_commands = Vec::new();
+        shop_purge.frame(
+            garage.is_some()
+                && pause_menu_open
+                && menu.page() == pause_menu::Page::SpecialtyParts
+                && specialty_browse == car_specialties::Row::NitrousPurge
+                && shop_dialog.is_none(),
+            bindings.held_menu(pad_bindings::MenuAction::Option, &pad_now),
+            &mut fe_handle,
+            &mut purge_commands,
+        );
         // The front end's sounds (item 38, `fe_sounds`): the frame's menu
         // actions, each its table's sample, and the bare ids. A question
         // plays nothing as it comes up: the generic dialog (`0x54C050`)
         // has no input-ready sound and no dialog reads SUMMON_DIALOG
         // (`fe_screen_sounds`); until 2026-12-10 the port played it.
         if let Some(bus) = sound_fe.as_ref() {
-            let mut commands = Vec::new();
+            let mut commands = purge_commands;
             let bare = fe_ids.drain(..).filter_map(fe_sounds::id);
             let menus = fe_events
                 .drain(..)
@@ -52993,6 +56616,7 @@ fn main() {
         if let Some(session) = tuning_session.as_mut() {
             session.settle();
         }
+        sound_lap!(0);
         // The car's damage (item 192, `car_damage`): the frame's impulses
         // on its cells, the race's switch on but in a drift (`0x89E7D2`).
         {
@@ -53024,6 +56648,10 @@ fn main() {
                     .and_then(|bytes| car_driveline::find_turbo_curve(bytes, &player.name))
                     .is_some_and(|curve| curve.iter().any(|value| *value > 0.0));
                 sound_stock_turbo = (player.name.clone(), turbo);
+                sound_landing_spans = globalb_bundle
+                    .as_deref()
+                    .and_then(|bytes| car_suspension::landing_spans(bytes, &player.name))
+                    .unwrap_or(car_sounds::BodyInput::default().spans);
             }
             let setup = car_sound_setup(
                 player.index,
@@ -53031,6 +56659,7 @@ fn main() {
                 performance_fitted.as_ref(),
                 &vehicle_config,
                 sound_stock_turbo.1,
+                race_mode == Some(test_track::Mode::Drift),
             );
             if car_sound.as_ref().map(|sounds| sounds.setup) != Some(setup) {
                 // What the old controllers had running ends with them (item
@@ -53078,6 +56707,22 @@ fn main() {
             }
             let paused = world_held || garage.is_some();
             bus.set_paused(paused);
+            // What the pause menu's page is to the sound manager, with the
+            // shop it stands in; the career's line has a hold of its own.
+            let sound_page = pause_menu_open.then(|| menu.page());
+            let sound_shop = shop_visit
+                .and_then(|door| shop_doors.get(door))
+                .map(|door| &door.shop);
+            bus.hold_apart(
+                career_speech::HANDLE,
+                music_pages::holds_speech(
+                    world_held,
+                    sound_page,
+                    sound_shop,
+                    status.is_some(),
+                    sms.is_some(),
+                ),
+            );
             // The mix maps (research note N1, `mix_wiring`): allocated at the
             // families' counts, reloaded (synchronously, N27) whenever a
             // count or the car's sound setup changes, then ticked before the
@@ -53140,6 +56785,7 @@ fn main() {
                 mix_setup = sound_setup;
                 contact_sounds.clear();
             }
+            sound_lap!(1);
             // Every car's contacts into their events (N82, `contact_sound`;
             // the racers' S13 step 5 Task 4): a new event's hit, wired
             // waiting for the mix to hear its receiver. The controls read
@@ -53163,6 +56809,13 @@ fn main() {
                         rumble.impact(feedback, contact.quantity, vehicle_config.mass / 1_000.0);
                     }
                 }
+            }
+            // Whatever touches the player's body holds its hydraulics.
+            if frame_contacts.iter().any(|contact| {
+                contact.car == contact_sound::PLAYER
+                    || contact.pair == contact_sound::Pair::Car(contact_sound::PLAYER)
+            }) {
+                hydraulic_lift.touch();
             }
             for contact in &mut frame_contacts {
                 if let Some(index) = contact_sound::traffic_index(contact.car) {
@@ -53208,6 +56861,14 @@ fn main() {
                     collision_bursts.push((burst, contact.point, carried, contact.car));
                 }
             }
+            // The loose props' own touches (class 2, request 8), theirs the
+            // sound alone.
+            frame_contacts.extend(
+                prop_world
+                    .touches()
+                    .map(|touch| contact_sound::Contact::of_loose(&touch)),
+            );
+            contact_sounds.player = [test_position[0], test_position[1], vehicle.z];
             let mut contact_hits = if paused {
                 Vec::new()
             } else {
@@ -53217,6 +56878,7 @@ fn main() {
                     mix.is_some() && car_sound.is_some(),
                 )
             };
+            sound_lap!(2);
             if let (Some(wiring), Some(sounds)) = (mix.as_mut(), car_sound.as_mut()) {
                 use mix_wiring::{family, object};
                 let car_at = [test_position[0], test_position[1], vehicle.z];
@@ -53405,6 +57067,7 @@ fn main() {
                             })
                         })
                         .collect(),
+                    traffic_wooshes: world_sounds.take_traffic_woosh_pulses().to_vec(),
                     train: world_sounds
                         .train_slots()
                         .iter()
@@ -53413,6 +57076,7 @@ fn main() {
                     speech: bus.is_alive(career_speech::HANDLE),
                     // The music delegate's Ambience exports (`0x47B260`).
                     ambience: music_director.ambience_exports(),
+                    intro: race_intro.holding() && !race_intro.ending() && !career_nis_on,
                 };
                 if wiring.tick(&frame) {
                     contact_hits.extend(contact_sounds.heard());
@@ -53424,6 +57088,8 @@ fn main() {
                     collisions: std::array::from_fn(|receiver| {
                         wiring.channels(family::COLLISION, receiver, object::COLLISION)
                     }),
+                    common: wiring.channels(family::GLOBAL, 0, object::COMMON),
+                    hud: wiring.channels(family::GLOBAL, 0, object::FEHUD),
                 });
                 world_sounds.mix = Some(world_sounds::WorldChannels {
                     traffic: std::array::from_fn(|i| {
@@ -53443,6 +57109,12 @@ fn main() {
                     }),
                     wooshes: std::array::from_fn(|i| {
                         wiring.channels(family::WOOSH, i, object::WOOSH)
+                    }),
+                    traffic_wooshes: std::array::from_fn(|i| {
+                        wiring.channels(family::TRAFFIC, i, object::TRAFFIC_WOOSH)
+                    }),
+                    traffic_landings: std::array::from_fn(|i| {
+                        wiring.channels(family::TRAFFIC, i, object::TRAFFIC_BOTTOM)
                     }),
                     drive_by: wiring.channels(family::PLAYER, 0, object::DRIVE_BY),
                 });
@@ -53574,11 +57246,9 @@ fn main() {
                             shifting: engine.mixer.change.active(),
                         },
                     );
-                    // The wheels as the player's are read (ours: the slip
-                    // pair's magnitudes; the mover's slide while it slides,
-                    // the contact's speed across), each wheel's surface the
-                    // original polygon under its contact, kept while it is
-                    // off the ground.
+                    // The wheels as the player's are read, each wheel's
+                    // surface the original polygon under its contact, kept
+                    // while it is off the ground.
                     let traces = drive.wheel_traces();
                     let mut surfaces = racer.sound_surfaces;
                     let wheels = std::array::from_fn(|k| {
@@ -53595,12 +57265,11 @@ fn main() {
                                 )
                                 .map_or(car_surface::ROAD, car_surface::of_flags);
                         }
-                        let speed = trace.velocity[0].hypot(trace.velocity[1]);
                         car_sounds::WheelInput {
                             in_contact: trace.down,
-                            slip: trace.slide.abs(),
-                            lateral_slip: trace.side.abs().min(30.0),
-                            slip_ratio: (trace.slide.abs() / speed.max(1.0)).min(1.0),
+                            slip: trace.slip,
+                            lateral_slip: trace.side,
+                            friction_use: trace.friction_use,
                         }
                     });
                     racer.sound_surfaces = surfaces;
@@ -53648,6 +57317,7 @@ fn main() {
             // them (ours).
             bus.set_volume(effects_volume(&settings, mix.is_some()));
             world_sounds.effects_volume = Some(mix_sources::sfx_volume(Some(&settings.volumes())));
+            sound_lap!(3);
             // The reverb (item 38, N24): the Tunnel controller at the car on
             // the manager's accepted ticks, the program swapped at the fade's
             // pulse, the engine's streams' sends by its levels and the engine
@@ -53793,6 +57463,7 @@ fn main() {
                     }
                 }
             }
+            sound_lap!(4);
             if let Some(sounds) = car_sound.as_mut().filter(|_| !paused) {
                 let input = car_sounds::Input {
                     // The audio frame's clock is the raw one (N79, item
@@ -53808,25 +57479,26 @@ fn main() {
                     car_id: car_audio::engine_data_at(sounds.setup.engine_row())
                         .map_or(0, |row| row.car_id as i32),
                     backfire: std::mem::take(&mut backfire_request),
-                    // The skids' wheels, in the original's order as the
-                    // vehicle keeps them: the slip speed, its sideways part
-                    // and the tread's slip ratio (taken, SOUND3.md 6).
+                    // The wheels, in the original's order as the vehicle
+                    // keeps them.
                     wheels: std::array::from_fn(|index| {
                         let wheel = &vehicle.wheels[index];
-                        let lateral = (wheel.contact_speed * wheel.slip_angle.tan())
-                            .abs()
-                            .min(30.0);
+                        let [slip, lateral_slip] = vehicle.slip_pair(&vehicle_config, index);
                         car_sounds::WheelInput {
                             in_contact: wheel.in_contact,
-                            slip: wheel.longitudinal_slip.hypot(lateral),
-                            lateral_slip: lateral,
-                            slip_ratio: (wheel.longitudinal_slip.abs()
-                                / wheel.contact_speed.abs().max(1.0))
-                            .min(1.0),
+                            slip,
+                            lateral_slip,
+                            friction_use: wheel.friction_use,
                         }
                         // The dyno's lock: no skid off the held pair.
                         .under(dyno_flow.as_ref().is_some_and(|flow| flow.hold.engaged()))
                     }),
+                    body: car_sounds::BodyInput {
+                        up: car_up_z,
+                        travel: std::array::from_fn(|index| vehicle.wheels[index].travel.x),
+                        spans: sound_landing_spans,
+                        jump_camera: i32::from(jump_cam.mode) == 6,
+                    },
                     speed: vehicle.speed(),
                     slip_angle: vehicle.slip_angle,
                     // Every car's scrapes (S13 step 5 Task 4), one a world
@@ -53843,8 +57515,15 @@ fn main() {
                     // dyno's 8 as a drag).
                     dyno_rollers: dyno_flow.as_ref().is_some_and(dyno_flow::Flow::on_rollers),
                 };
-                // Each contact's hit (N82): its pattern, wired its
-                // receiver's channel by its kind.
+                // The contacts' patterns still playing, then each new hit
+                // (N82): its pattern, wired its receiver's channel by its
+                // kind.
+                sounds.follow_hits(
+                    &mut contact_sounds,
+                    raw_frame_seconds,
+                    &|handle| bus.is_alive(handle),
+                    &mut sound_commands,
+                );
                 for hit in contact_hits.drain(..) {
                     let channels = hit.receiver.and_then(|receiver| {
                         mix.as_ref().map(|wiring| {
@@ -53868,14 +57547,20 @@ fn main() {
                         ),
                     );
                     sounds.hit(&hit, channels, &mut sound_commands);
+                    // A water barrel's first (`0x46AE00`), once a body.
+                    if let (Some(share), Some((record, prop))) = (hit.splash, hit.pair.prop()) {
+                        if prop_world.take_splash(record, prop) {
+                            sounds.splash(&hit, share, channels, &mut sound_commands);
+                        }
+                    }
                 }
                 sounds.update(&input, &|handle| bus.is_alive(handle), &mut sound_commands);
                 hydraulic_sounds.update(
                     car_sounds::slot::HYDRAULICS,
                     hydraulic_lift.status,
-                    hydraulic_pushed,
-                    car_sounds::CHANNEL_LEVEL,
-                    car_sounds::CHANNEL_PAN,
+                    vehicle.hydraulics.pushed.contains(&true),
+                    sounds.hydraulics_gain(),
+                    raw_frame_seconds,
                     &|handle| bus.is_alive(handle),
                     &mut sound_commands,
                 );
@@ -53884,6 +57569,7 @@ fn main() {
                 nitrous_burst_ended |= sounds.take_boost_end();
                 nitrous_boost_started |= sounds.take_boost_start();
             }
+            sound_lap!(5);
             // The world's placed sounds (research note O3): traffic's engines
             // in Bayview with the traffic on, the fountains on track 4000.
             if let Some(listener) = sound_listener.filter(|_| !paused) {
@@ -53902,6 +57588,7 @@ fn main() {
                                     shown: car.shown(),
                                     position: car.position,
                                     speed: velocity[0].hypot(velocity[1]),
+                                    velocity,
                                     horn: world.traffic.horn_sound(index),
                                     car_type: world
                                         .traffic
@@ -53959,37 +57646,72 @@ fn main() {
                     );
                 }
                 // The drive-bys under the city's structures and the wooshes
-                // of the traffic passing (W3).
+                // of the racers, the scenery (item 38, on the list of the
+                // section the car drives over) and the traffic passing.
                 let velocity = vehicle.world_velocity();
                 let player_car = world_sounds::PlayerCar {
                     position: [test_position[0], test_position[1], vehicle.z],
-                    velocity,
+                    velocity: [velocity[0], velocity[1], vehicle.vertical_speed],
                     axis: [vehicle.heading.cos(), vehicle.heading.sin()],
                     forward_speed: vehicle.longitudinal_speed,
                     boosting: nitrous.boosting(nitrous_gas, vehicle.speed()),
                 };
+                let alive = |handle| bus.is_alive(handle);
                 world_sounds.set_patterns(sound_patterns.clone());
-                world_sounds.update_drive_by(player_car, raw_frame_seconds, &mut sound_commands);
-                let velocities: Vec<[f32; 2]> = traffic_world
-                    .as_ref()
-                    .filter(|_| settings.traffic_on())
-                    .map(|world| {
-                        world
-                            .traffic
-                            .cars
-                            .iter()
-                            .map(|car| car.velocity())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                world_sounds.update_wooshes(
-                    &sources,
-                    &velocities,
+                world_sounds.update_drive_by(
                     player_car,
-                    &|handle| bus.is_alive(handle),
+                    raw_frame_seconds,
+                    &alive,
                     &mut sound_commands,
                 );
+                let racers: [Option<world_sounds::RacerSource>; 8] = std::array::from_fn(|i| {
+                    let drive = opponents.get(i)?.entrant.drive.as_ref()?;
+                    Some(world_sounds::RacerSource {
+                        position: drive.position(),
+                        velocity: drive.velocity(),
+                    })
+                });
+                // `0x459000`: while the race drives (stage 4), and outside
+                // one.
+                let driving = !race_intro.active()
+                    && !test_countdown.is_some_and(|countdown| countdown.holds());
+                let scenery = drivable
+                    .as_ref()
+                    .as_ref()
+                    .filter(|_| driving)
+                    .zip(panorama_hold.car_section)
+                    .and_then(|(sections, car)| {
+                        scenery_wooshes.section(u32::from(sections.collision_section(car)))
+                    });
+                world_sounds.update_wooshes(
+                    &racers,
+                    scenery,
+                    player_car,
+                    raw_frame_seconds,
+                    &alive,
+                    &mut sound_commands,
+                );
+                world_sounds.update_traffic_wooshes(
+                    &sources,
+                    player_car,
+                    raw_frame_seconds,
+                    &alive,
+                    &mut sound_commands,
+                );
+                if let Some(world) = traffic_world.as_ref() {
+                    world_sounds.update_traffic_landings(
+                        &|index| world.traffic.stance(index),
+                        i32::from(jump_cam.mode) == 6,
+                        raw_frame_seconds,
+                        &alive,
+                        &mut sound_commands,
+                    );
+                }
+                if let Some(refusal) = scenery_wooshes.take_refusal() {
+                    runlog.event("scenery_woosh", refusal);
+                }
             }
+            sound_lap!(6);
             // The blown engine's stream (item 128, `SOUNDS.md` A): one of
             // its four, at the NIS channel's level, played to its end.
             // The NIS streams' level (group 39, `0x45AC20`): SFXObj_NISStream's
@@ -54021,24 +57743,12 @@ fn main() {
                     options.random = random;
                     music_director.rebind(options);
                 }
-                let phase = if let Some(scene) =
-                    pause_menu_open.then(|| music_scene(menu.page())).flatten()
-                {
-                    let shop = if at_megalow(shop_visit, &shop_doors) {
-                        music_map::FeShop::Megalow
-                    } else if scene == music_runtime::FeScene::PartsShop {
-                        music_map::FeShop::BodyShop
-                    } else {
-                        music_map::FeShop::Other
-                    };
+                let phase = if let Some((scene, shop)) = sound_page.and_then(|page| {
+                    music_pages::front_end(page, sound_shop, customize_boot.is_none())
+                }) {
                     music_runtime::Phase::FrontEnd(scene, shop)
-                } else if music_overlay(
-                    pause_menu_open,
-                    menu.page(),
-                    status.is_some(),
-                    sms.is_some(),
-                )
-                .is_some_and(music_runtime::Overlay::holds_music)
+                } else if music_pages::overlay(sound_page, status.is_some(), sms.is_some())
+                    .is_some_and(music_runtime::Overlay::holds_music)
                 {
                     music_runtime::Phase::Paused
                 } else {
@@ -54110,6 +57820,7 @@ fn main() {
                     runlog.event("music", &line);
                 }
             }
+            sound_lap!(7);
             // The NIS streams (group 49, `0x484510`): the player's slot from
             // the bus, the reads back, the releases, then the crash, the
             // blown engine and the intro through the selector.
@@ -54327,31 +58038,23 @@ fn main() {
                         ),
                         nis_stream::Asked::Taken { ticket, cut: k } => {
                             cut("blown engine", k, &mut sound_commands, &mut runlog);
-                            match effects.blown_engine() {
-                                Ok((entry, stream)) => {
-                                    let level = nis_level(nis_audio::kind::BLOWN);
-                                    runlog.event(
-                                        "nis_audio",
-                                        &format!(
-                                            "blown engine: entry {entry}, {} samples at {} Hz{}",
-                                            stream.samples.len(),
-                                            stream.rate,
-                                            nis_note(nis_audio::kind::BLOWN, level)
-                                        ),
-                                    );
-                                    if nis_selector.sent(ticket, nis_now) {
-                                        sound_commands.push(sound_bank::Command::Stream {
-                                            handle: nis_audio::HANDLE,
-                                            samples: Arc::new(stream.samples),
-                                            rate: stream.rate,
-                                            level,
-                                        });
-                                    }
-                                }
-                                Err(error) => {
-                                    nis_selector.failed(ticket);
-                                    runlog.event("nis_audio", &format!("blown engine: {error}"));
-                                }
+                            let kind = nis_audio::kind::BLOWN;
+                            let spawned = effects.pick_blown_engine().and_then(|candidate| {
+                                spawn_nis_read(
+                                    "blown engine",
+                                    effects.path.clone(),
+                                    candidate,
+                                    ticket,
+                                    kind,
+                                    "blown engine".into(),
+                                    nis_level(kind),
+                                    nis_read_tx.clone(),
+                                )
+                                .map_err(|error| format!("thread spawn failed: {error}"))
+                            });
+                            if let Err(error) = spawned {
+                                nis_selector.failed(ticket);
+                                runlog.event("nis_audio", &format!("blown engine: {error}"));
                             }
                         }
                     }
@@ -54489,7 +58192,9 @@ fn main() {
                             SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2,
                         );
                         let started = Instant::now();
-                        let answer = match nis_audio::read_stream(&line.path, line.place) {
+                        let read =
+                            worker_guard::answer(|| nis_audio::read_stream(&line.path, line.place));
+                        let answer = match read {
                             Ok((entry, stream)) => {
                                 let text = format!(
                                     "{} {}: entry {entry}, {} samples, read and \
@@ -54554,7 +58259,9 @@ fn main() {
                         view: camera_mode.pov().map_or(0, i32::from),
                         watched: weather_sound::Watched {
                             tunnel: world_sounds.tunnel_outputs(),
-                            nis_stream: 0,
+                            nis_stream: i32::from(
+                                race_intro.holding() && !race_intro.ending() && !career_nis_on,
+                            ),
                         },
                         dt: raw_frame_seconds,
                     },
@@ -54641,6 +58348,8 @@ fn main() {
             }
             bus.send(&mut sound_commands);
         }
+        sound_laps.add(8, sound_clock.elapsed().as_micros() as u64);
+        render_lap!(1);
         // The frame's hits, for a test run's rules: walls, props, traffic.
         let frame_hits = sound_hits;
         sound_hits = [0.0; 3];
@@ -54747,14 +58456,164 @@ fn main() {
         } else {
             vehicle.heading
         };
+        // The replay's director (`0x5FB050`, `replay_director`): the camera
+        // cut by itself while the button's index is 0, and the authored shot
+        // showing (`replay_shots`).
+        if let Some(line) = replay_cameras.poll() {
+            runlog.event("replay", &line);
+        }
+        let mut replay_picture = None::<replay_shots::Picture>;
+        if let Some(view) = replay_view.as_mut() {
+            let started = Instant::now();
+            let dt = if frozen { 0.0 } else { frame_seconds };
+            view.clock += f64::from(dt);
+            let pose = (vehicle.heading, vehicle.pitch, vehicle.roll);
+            let at = |local, from| place_car_point(local, from, pose.0, pose.1, pose.2);
+            let (low, high) = (player.asset.body_bounds_min, player.asset.body_bounds_max);
+            let half: [f32; 3] = std::array::from_fn(|k| (high[k] - low[k]) * 0.5);
+            let cog = player
+                .contact
+                .as_ref()
+                .map_or([0.0; 3], |own| own.rigid.cog);
+            let place = at(cog, car_world_position);
+            let axes =
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| at(axis, [0.0; 3]));
+            let velocity = [world_velocity[0], world_velocity[1], vehicle.vertical_speed];
+            let bottoms = vehicle_config.wheels.each_ref().map(|wheel| {
+                at(
+                    [wheel.x, wheel.y, -wheel.radius],
+                    [test_position[0], test_position[1], vehicle.z],
+                )
+            });
+            let heading = ((vehicle.heading.rem_euclid(std::f32::consts::TAU)
+                / std::f32::consts::TAU
+                * 65536.0) as u32
+                & 0xFFFF) as u16;
+            let (_, top_speed) = player_readouts(
+                &mut car_readouts,
+                globalb_bundle.as_deref(),
+                performance_shop.as_ref(),
+                rating_normalisers.as_ref(),
+                &player,
+                performance_parts,
+            );
+            replay_cars.clear();
+            camera_racers(&opponents, &mut replay_cars);
+            if let Some(live) = traffic_world.as_ref().filter(|_| settings.traffic_on()) {
+                camera_traffic(live, &mut replay_cars);
+            }
+            let now = replay_shots::Now {
+                car: replay_shots::Car {
+                    matrix: [
+                        axes[0][0], axes[0][1], axes[0][2], 0.0, axes[1][0], axes[1][1],
+                        axes[1][2], 0.0, axes[2][0], axes[2][1], axes[2][2], 0.0, place[0],
+                        place[1], place[2], 1.0,
+                    ],
+                    origin: car_world_position,
+                    centre: at(
+                        std::array::from_fn(|k| (low[k] + high[k]) * 0.5),
+                        car_world_position,
+                    ),
+                    half_diagonal: half.iter().map(|x| x * x).sum::<f32>().sqrt(),
+                    velocity,
+                    speed: vehicle.speed(),
+                    forward_speed: vehicle.longitudinal_speed,
+                    slip_angle: feng::hud::drift_radians(
+                        heading,
+                        vehicle.world_velocity(),
+                        vehicle.longitudinal_speed,
+                    ),
+                    boost: nitrous
+                        .boosting(nitrous_gas, vehicle.speed())
+                        .then(|| nitrous.fill()),
+                    top_speed,
+                    rpm: vehicle.engine_rpm,
+                    wheel_slips: vehicle.wheels.each_ref().map(|wheel| {
+                        if wheel.sliding {
+                            wheel.longitudinal_slip
+                        } else {
+                            0.0
+                        }
+                    }),
+                    supported: vehicle.wheel_contacts() > 0,
+                },
+                // The road its tracker's node is on, in a race with a route
+                // (`0x5EC0A0`, `0x88F2BE`); a drag has neither.
+                route: race_route
+                    .as_ref()
+                    .filter(|_| race_place.on_route())
+                    .map(|route| {
+                        let road = tracker
+                            .as_ref()
+                            .and_then(|tracker| tracker.route.node)
+                            .zip(tracker_routes.as_ref())
+                            .and_then(|((road, _), file)| {
+                                let segment = file.network.get(&road)?;
+                                let (span, backward) = ai_route::camera_road(segment);
+                                Some(((road as u16, backward), span))
+                            });
+                        replay_shots::OnRoute {
+                            road: road.map(|road| road.0),
+                            span: road.map_or([0.0; 2], |road| road.1),
+                            coordinate: race_place.coordinate,
+                            total: route.total,
+                            rate: velocity[0] * race_place.tangent[0]
+                                + velocity[1] * race_place.tangent[1],
+                        }
+                    }),
+                camera: camera_follow.moving(),
+                clock: view.clock,
+                dt,
+                cars: &replay_cars,
+            };
+            let mut world = ReplayWorld {
+                physics: &physics,
+                candidates: &mut camera_candidates,
+                polygons: &mut camera_polygons,
+                speed: vehicle.speed(),
+                velocity,
+                support_origin: std::array::from_fn(|k| {
+                    bottoms.iter().map(|point| point[k]).sum::<f32>() / 4.0
+                }),
+                mass: vehicle_config.mass,
+                records: &resident_records,
+                index: &residency_index,
+            };
+            let tick = replay_director::Tick {
+                now: run_clock.elapsed().as_secs_f64(),
+                paused: view.playback.transport.pause || view.seek.holding(),
+                index: view.playback.camera,
+                pov: camera_mode.pov(),
+                racer: racer_camera.is_some(),
+                speed: vehicle.speed(),
+            };
+            let library = replay_cameras.library();
+            match view.director.frame(&tick, library, &now, &mut world) {
+                replay_director::Cut::View(pov) => {
+                    if let Some(mode) = CameraMode::of_pov(pov) {
+                        camera_mode = mode;
+                        camera_yaw_offset = 0.0;
+                        camera_align.reset();
+                    }
+                    runlog.event("camera", &format!("replay: the car's view {pov}"));
+                }
+                replay_director::Cut::Shot(track) => {
+                    runlog.event("camera", &format!("replay: {}", library.name(track)));
+                }
+                replay_director::Cut::None => {}
+            }
+            replay_picture = view.director.picture(library, &now, &mut world);
+            view.camera_us = view.camera_us.max(started.elapsed().as_micros() as u32);
+        }
         // The car's own view when the mode is one of the original's and its
         // record has the table (item 67); the runtime's orbit otherwise.
         // The bumper and hood fall back to Far when a segment 2 m up the
         // car's up axis from its model's centre crosses the world
         // (`0x453570`, `camera_constraint::roofed`: a roof, a tunnel's
         // ceiling, or the road with the car on its roof), and stay there
-        // while the camera is held (`0x445AC0`: the crash state with two
-        // wheels down or fewer; the port's car has no hydraulics).
+        // while the camera is held (`0x445AC0`: the hydraulics bouncing or
+        // raised, `0x5ED290`, `0x5ED300`, or the crash state with two wheels
+        // down or fewer).
         let roofed = camera_mode.pov().is_some_and(car_camera::in_car_frame) && {
             let (low, high) = (player.asset.body_bounds_min, player.asset.body_bounds_max);
             let centre: [f32; 3] = std::array::from_fn(|k| (low[k] + high[k]) * 0.5);
@@ -54791,7 +58650,9 @@ fn main() {
             );
             camera_was_roofed = roofed;
         }
-        let camera_held = player_state38 != 0 && vehicle.wheels_in_contact() <= 2;
+        let camera_held = car_hydraulics::bouncing(hydraulics.bounce)
+            || car_hydraulics::raised(hydraulic_lift.extension, hydraulics.pressure)
+            || player_state38 != 0 && vehicle.wheels_in_contact() <= 2;
         if camera_held != camera_was_held {
             runlog.event(
                 "camera",
@@ -55340,6 +59201,10 @@ fn main() {
                 let Some(opponent) = racer.entrant.drive.as_ref() else {
                     continue;
                 };
+                // A LAN racer's score is its own console's (`racer_total`).
+                if racer.lan.is_some() {
+                    continue;
+                }
                 if racer_drifts[index].is_none() {
                     racer_drifts[index] = drift_score::Drift::racer(
                         &drift_styles,
@@ -55446,7 +59311,7 @@ fn main() {
             if let (Some(drift), Some(setup)) = (drift.as_ref(), test_setup.as_ref()) {
                 let total = drift.total();
                 let mut points = vec![f64::from(total)];
-                points.extend(racer_totals(&racer_drifts, opponents.len()));
+                points.extend(racer_totals(&racer_drifts, &opponents));
                 let place = race_results::drift_place(&points);
                 if setup.career {
                     career_place = Some(place);
@@ -55518,6 +59383,9 @@ fn main() {
                 shortcut: style_shortcuts.enter([test_position[0], test_position[1]]),
                 best_lap: std::mem::take(&mut style_best_lap),
                 draft: player_draft,
+                pushed: car_style::corners(vehicle.hydraulics.pushed),
+                lifting: car_style::corners(hydraulic_lift.status.map(|status| status >= 2)),
+                bouncing: car_hydraulics::bouncing(hydraulics.bounce),
                 hit,
                 section: std::mem::take(&mut style_section),
                 lap: std::mem::take(&mut style_lap),
@@ -55526,7 +59394,10 @@ fn main() {
             };
             let total = style.total();
             style.queue_messages = settings.on(pause_menu::Key::Score);
-            let paid = style.frame(&input, true);
+            // The refill is off on Street X (`0x89E7E7`, 0 by `0x53F925`),
+            // as in a drift.
+            let refills = style_mode != car_style::Mode::StreetX;
+            let paid = style.frame(&input, refills);
             // The HUD's frame over the queue (`0x4DA710`), its scripts'
             // lengths the package's own.
             let hud_package = front_end.hud.as_ref();
@@ -55536,7 +59407,9 @@ fn main() {
                     .and_then(|o| o.script(script))
                     .map_or(0.0, |script| script.length as f32 / 1000.0)
             };
-            style.show(&mut trick_hud, style_clock, &script_length);
+            let points = refills && nitrous.setup().capacity > 0.0;
+            style.show(&mut trick_hud, style_clock, &script_length, points);
+            style_glow = trick_hud.glows(style_clock, &script_length);
             if paid != 0.0 {
                 nitrous.refill_by(paid);
             }
@@ -55552,6 +59425,7 @@ fn main() {
                 );
             }
         }
+        render_lap!(2);
         let drift_shown = drift.as_ref().map(|drift| {
             let shown = drift_hud.step(drift, drift_comment, test_hud_clock);
             feng::hud::DriftScore {
@@ -55568,6 +59442,7 @@ fn main() {
                 comment: shown.comment,
                 points: shown.points,
                 points_colour: shown.points_colour(),
+                clock: feng::hud::loop_clock(run_clock.elapsed()),
             }
         });
         // The car's views shake (`0x452ED0`, item 68): with speed over its
@@ -55652,11 +59527,14 @@ fn main() {
                 now: (jump_clock * 4000.0) as u64 as u32,
                 frame: jump_frame,
                 dt: raw_frame_seconds,
-                option: if settings.on(pause_menu::Key::JumpCamera) {
-                    jump_options::DEFAULT
-                } else {
-                    0.0
-                },
+                option: lan_race::jump_camera(
+                    if settings.on(pause_menu::Key::JumpCamera) {
+                        jump_options::DEFAULT
+                    } else {
+                        0.0
+                    },
+                    lan_session.is_some(),
+                ),
                 playing: true,
                 car: jump_cam::CarState {
                     position: car_world_position,
@@ -55711,7 +59589,16 @@ fn main() {
             .as_ref()
             .map(|view| (view.eye, view.look, view.fov_degrees())));
         let scene_camera = scene_camera.or(dyno_shot.map(|s| (s.eye, s.look, s.fov_degrees)));
+        // The Jump Camera slows a replay's jump but asks for no camera there
+        // (`0x6022E0`, `0x604740`: not in flow state 5): the director's.
+        let jump_shot = jump_shot.filter(|_| replay_view.is_none());
         let scene_camera = scene_camera.or(jump_shot.map(|s| (s.eye, s.look, s.fov_degrees)));
+        // The replay's authored shot, under any scene's own camera.
+        let replay_picture = replay_picture.filter(|_| scene_camera.is_none());
+        let scene_camera =
+            scene_camera
+                .or(replay_picture
+                    .map(|picture| (picture.shot.eye, picture.shot.look_at, picture.fov)));
         if let Some((_, _, fov)) = scene_camera {
             set_scene_fov(Some(scene_fov_y(fov)));
         }
@@ -55976,11 +59863,17 @@ fn main() {
             shot
         };
         let camera = match (scene_camera, canon_view, racer_shot) {
-            (Some((eye, look, _)), _, _) => camera_from_shot(car_camera::Shot {
-                eye,
-                look_at: look,
-                up: cover_up.unwrap_or([0.0, 0.0, 1.0]),
-            }),
+            (Some((eye, look, _)), _, _) => {
+                // The next cut is judged by it (`0x448280`).
+                drawn = replay_picture.map(|picture| (picture.shot, picture.fov));
+                camera_from_shot(car_camera::Shot {
+                    eye,
+                    look_at: look,
+                    up: cover_up
+                        .or(replay_picture.map(|picture| picture.shot.up))
+                        .unwrap_or([0.0, 0.0, 1.0]),
+                })
+            }
             // The racer's camera (`0x44EBB0`): its field of view, kept out
             // of the world about the player's car.
             (None, Some(_), Some((shot, fov))) => {
@@ -56058,31 +59951,7 @@ fn main() {
                     // framed about the car's position.
                     let mut others = Vec::new();
                     if let Some(live) = traffic_world.as_ref().filter(|_| settings.traffic_on()) {
-                        for car in live.traffic.cars.iter().filter(|car| car.drawn()) {
-                            let Some(model) = live
-                                .traffic
-                                .models
-                                .get(car.model)
-                                .filter(|model| model.half != [0.0; 3])
-                            else {
-                                continue;
-                            };
-                            let flat = car.velocity();
-                            let rise = match car.state {
-                                traffic::State::Struck { velocity, .. } => velocity[2],
-                                _ => 0.0,
-                            };
-                            others.push(camera_constraint::OtherCar {
-                                eligible: true,
-                                class: camera_constraint::TRAFFIC_CLASS,
-                                position: car.position,
-                                velocity: [flat[0], flat[1], rise],
-                                axes: car.axes,
-                                low: std::array::from_fn(|k| model.centre[k] - model.half[k]),
-                                high: std::array::from_fn(|k| model.centre[k] + model.half[k]),
-                                centre: model.centre,
-                            });
-                        }
+                        camera_traffic(live, &mut others);
                     }
                     let own = (!frozen).then_some(camera_constraint::Own {
                         position: car_world_position,
@@ -56155,6 +60024,7 @@ fn main() {
             });
         }
 
+        render_lap!(3);
         // Skid marks and tyre smoke (item 66), from the wheels as the tyre
         // left them this frame (`0x59DBB0`, `0x5F5730`).
         // Item 111: the marks' life (ours), aged by the game's time, in
@@ -56458,6 +60328,7 @@ fn main() {
                 }
             }
         }
+        render_lap!(4);
         let world_cull_started = Instant::now();
         // The cull's stages into the pass line (item 62), each from the end
         // of the one before it.
@@ -56494,7 +60365,14 @@ fn main() {
         });
         loose_prop_batches.clear();
         anim_part_batches.clear();
-        visible_per_record.resize_with(resident_records.len(), Vec::new);
+        for lists in [
+            &mut visible_backdrop,
+            &mut visible_opaque,
+            &mut visible_blend,
+        ] {
+            lists.resize_with(resident_records.len(), Vec::new);
+        }
+        cutout_sort_keys.clear();
         far_per_record.resize_with(resident_records.len(), Vec::new);
         let mut visible_world_groups = 0usize;
         // Whether a panorama is up this frame (item 90), which the backdrop
@@ -56505,82 +60383,64 @@ fn main() {
         let far_cone = frame_backdrop_cone(camera);
         let world_high = settings.on(pause_menu::Key::WorldDetail);
         let mut far_shown = false;
-        for (slot, resident) in resident_records.iter().enumerate() {
-            let visible = &mut visible_per_record[slot];
-            visible.clear();
-            let far = &mut far_per_record[slot];
-            far.clear();
-            let Some(visual) = resident.visual.as_ref() else {
-                continue;
+        // Each record's lists on this thread and the spare cores' helpers,
+        // a record an index (item 62): the same lists in the same order
+        // (`record_cull::ViewList`), on Developer's Traffic on spare cores.
+        if view_lists.len() < resident_records.len() {
+            view_lists.resize_with(resident_records.len(), std::sync::Mutex::default);
+        }
+        let view_pool = settings
+            .on(pause_menu::Key::TrafficOnSpareCores)
+            .then_some(&traffic_pool);
+        for (first, residents) in (0..)
+            .step_by(VIEW_JOBS)
+            .zip(resident_records.chunks(VIEW_JOBS))
+        {
+            let jobs = cull_jobs(residents);
+            let lists = &view_lists[first..first + residents.len()];
+            let props = &prop_world;
+            let cones = (&view_cone, &far_cone);
+            let view = |slot: usize| {
+                let mut list = lists[slot].lock().unwrap_or_else(|e| e.into_inner());
+                let Some((cull, masks, record, held)) = jobs[slot] else {
+                    list.clear();
+                    return;
+                };
+                // The world detail switch (N64): the high or the normal
+                // meshes' batches, packed (`record_cull`).
+                cull.view(
+                    world_high,
+                    held,
+                    cones,
+                    |prop| match props.prop(record, prop).map(|prop| &prop.state) {
+                        Some(props::PropState::Loose(_)) => record_cull::PropShown::Loose,
+                        Some(props::PropState::Gone) => record_cull::PropShown::Gone,
+                        Some(props::PropState::Standing) | None => record_cull::PropShown::Standing,
+                    },
+                    |section| camera_sections.is_some_and(|seen| seen.contains(&section)),
+                    |precull| precull_hides(masks, precull, precull_cell),
+                    &mut list,
+                );
             };
-            // The world detail switch (N64): the high or the normal meshes'
-            // batches, packed (`record_cull`).
-            for batch in visual.cull.shown(world_high) {
-                let index = batch.index as usize;
-                // An animated part draws with its motion, below.
-                if batch.animated() {
-                    anim_part_batches.push((slot, index));
-                    continue;
-                }
-                // A standing prop draws with the world, a loose one with its
-                // own matrix below, and a gone one not at all.
-                if let Some(prop) = batch.prop() {
-                    match prop_world
-                        .prop(resident.record, prop as usize)
-                        .map(|prop| prop.state)
-                    {
-                        Some(props::PropState::Loose(_)) => {
-                            loose_prop_batches.push((slot, index));
-                            continue;
-                        }
-                        Some(props::PropState::Gone) => continue,
-                        Some(props::PropState::Standing) | None => {}
-                    }
-                }
-                if batch.backdrop() {
-                    if batch.section == 0
-                        || camera_sections.is_some_and(|seen| seen.contains(&batch.section))
-                    {
-                        panorama_shown |= batch.section != 0;
-                        visible.push(index);
-                    }
-                } else if resident.held && batch.section != 0 {
-                    // A far row's batch (item 90, N5): drawn while the
-                    // camera's list names its scene (`0x5E96B0`), at any
-                    // distance, through the world's projection inside its
-                    // far plane and the backdrop's past it.
-                    if !camera_sections.is_some_and(|seen| seen.contains(&batch.section)) {
-                        continue;
-                    }
-                    let (near, beyond) = view_cone::far_row_placement(
-                        &view_cone,
-                        &far_cone,
-                        batch.center,
-                        batch.radius,
-                    );
-                    if !(near || beyond) {
-                        continue;
-                    }
-                    if precull_hides(&visual.world.precull_masks, batch.precull, precull_cell) {
-                        precull_hidden += 1;
-                        continue;
-                    }
-                    if near {
-                        visible.push(index);
-                    }
-                    if beyond {
-                        far.push(index);
-                        far_shown = true;
-                    }
-                } else if view_cone.sees(batch.center, batch.radius) {
-                    if precull_hides(&visual.world.precull_masks, batch.precull, precull_cell) {
-                        precull_hidden += 1;
-                    } else {
-                        visible.push(index);
-                    }
-                }
+            match view_pool {
+                Some(pool) => pool.run(residents.len(), &view),
+                None => (0..residents.len()).for_each(view),
             }
-            visible_world_groups += visible.len() + far.len();
+        }
+        view_helped.take(&traffic_pool);
+        for (slot, list) in view_lists[..resident_records.len()].iter_mut().enumerate() {
+            let list = list.get_mut().unwrap_or_else(|e| e.into_inner());
+            loose_prop_batches.extend(list.loose.iter().map(|&index| (slot, index)));
+            anim_part_batches.extend(list.animated.iter().map(|&index| (slot, index)));
+            precull_hidden += list.hidden;
+            panorama_shown |= list.panorama;
+            far_shown |= !list.far.is_empty();
+            visible_world_groups += list.drawn() + list.far.len();
+            cutout_sort_keys.extend(list.cutouts.iter().map(|&(d, index)| (d, (slot, index))));
+            std::mem::swap(&mut visible_backdrop[slot], &mut list.backdrop);
+            std::mem::swap(&mut visible_opaque[slot], &mut list.opaque);
+            std::mem::swap(&mut visible_blend[slot], &mut list.blend);
+            std::mem::swap(&mut far_per_record[slot], &mut list.far);
         }
         far_batches_drawn = far_per_record.iter().map(Vec::len).sum();
         stage!(pass_cost::Pass::Cull, visible_world_groups);
@@ -56812,6 +60672,7 @@ fn main() {
             pass_cost::Pass::FlareBuild,
             flare_quads.len() + mirror_quads.len()
         );
+        render_lap!(5);
         // The world's texture animations: this frame's picture of each, on
         // the game's 60 Hz clock, which stands while the game does
         // (`0x490020`, `0x7FB720`, N85).
@@ -56859,13 +60720,29 @@ fn main() {
                     }
                 }
             });
+            ANIMATED_TEXTURES.with(|frames| {
+                SCROLLED_TEXTURES.with(|scrolls| {
+                    MOVING_TEXTURES.fill(
+                        frames
+                            .borrow()
+                            .iter()
+                            .map(|(hash, _)| *hash)
+                            .chain(scrolls.borrow().iter().map(|(hash, _)| *hash)),
+                    );
+                });
+            });
         }
         // The world's effects (item 55): every resident record's emitters,
         // stepped (frozen while paused), and their particles as quads.
         // The frame hold's smoke steps (ours): each particle kept for less
         // of its life before the smoke goes.
         effects.set_retention(frame_hold.smoke_share());
-        car_fx.set_retention(frame_hold.smoke_share());
+        // Never shed in a shop, whose purge is all there is.
+        car_fx.set_retention(if garage.is_some() {
+            1.0
+        } else {
+            frame_hold.smoke_share()
+        });
         // Display > Particle System (`0x870CEC`): births stop where the
         // definition's `+0x21` is 0 (`0x492B83`), so the smoke and the car's
         // effects go and the markers' and shops' icons and rings stay; what
@@ -56896,6 +60773,7 @@ fn main() {
             camera.forward,
             world_flares::pixel_scale(camera_fov_y()),
         ));
+        render_lap!(6);
         // The career's event markers (item 177, `event_markers`): each
         // kind's nearest key within 200 m of the car, its icon and ring
         // as the world's effects. Free roam only (`0x605780`); a shop's
@@ -56915,26 +60793,32 @@ fn main() {
                     centre: zone.centre,
                     height: zone.height,
                 };
+                // Bayview's 56 tip zones and its cash zones fit the lists'
+                // slots, so one out of reach takes nothing from another.
+                let car = [test_position[0], test_position[1]];
+                let near = |&(at, centre): &(usize, [f32; 2])| {
+                    event_markers::in_reach(centre, car).map(|_| &route_zones[at])
+                };
                 (
-                    route_zones
+                    tip_places
                         .iter()
+                        .filter_map(near)
                         .filter(|zone| {
-                            zone.kind == 18
-                                && career_messages
-                                    .as_ref()
-                                    .is_some_and(|messages| messages.tip_waiting(zone.name_hash))
+                            career_messages
+                                .as_ref()
+                                .is_some_and(|messages| messages.tip_waiting(zone.name_hash))
                         })
                         .map(marker)
                         .collect(),
-                    route_zones
+                    cash_places
                         .iter()
+                        .filter_map(near)
                         .filter(|zone| {
-                            zone.kind == 19
-                                && career_catalogue.as_ref().is_some_and(|catalogue| {
-                                    catalogue.pickup_at(zone.name_hash).is_some_and(|pickup| {
-                                        pickup.open(stage, &complete, &save_game.pickups)
-                                    })
+                            career_catalogue.as_ref().is_some_and(|catalogue| {
+                                catalogue.pickup_at(zone.name_hash).is_some_and(|pickup| {
+                                    pickup.open(stage, &complete, &save_game.pickups)
                                 })
+                            })
                         })
                         .map(marker)
                         .collect(),
@@ -57014,24 +60898,44 @@ fn main() {
                 );
             }
         }
+        render_lap!(7);
         // The start line's backfire (item 115): a blip in neutral with a
-        // Pro turbo or better pops the nitrous's flame once.
+        // Pro turbo or better pops the nitrous's flame once; and so does a
+        // gear change as it completes (`0x5EBE00`).
         let backfire_pop = if frozen {
             None
         } else {
-            backfire.step(
+            let turbo = performance_levels.get(car_upgrades::Category::Turbo) as f32;
+            let change = backfire.change(
+                car_nitrous::ChangeReading {
+                    gear: if vehicle.reverse_mode {
+                        0
+                    } else {
+                        vehicle.drive_train.gear as i32
+                    },
+                    clutch: Some(vehicle.drive_train.clutched),
+                    held: vehicle.race_held,
+                },
+                turbo,
+                frame_seconds,
+            );
+            let blip = backfire.step(
                 vehicle.gear == 0,
-                performance_levels.get(car_upgrades::Category::Turbo) as f32,
+                turbo,
                 vehicle.engine_rpm,
                 vehicle_config.idle_rpm,
                 vehicle_config.limiter_rpm,
-            )
+            );
+            blip.or(change)
         };
         backfire_request |= backfire_pop.is_some();
         if let Some(intensity) = backfire_pop {
             runlog.event(
                 "backfire",
-                &format!("{:.0} rpm  intensity {intensity:.2}", vehicle.engine_rpm),
+                &format!(
+                    "{:.0} rpm  gear {}  intensity {intensity:.2}",
+                    vehicle.engine_rpm, vehicle.gear
+                ),
             );
         }
         // The nitrous's flame and purge (`SHOPS2.md` 2.1 to 2.4): while it
@@ -57040,7 +60944,11 @@ fn main() {
         // mirrored; each emitter `1 + rate` particles a frame, riding with
         // the car. The backfire's pop is the flame for a frame, its
         // particles scaled by its intensity.
-        if (nitrous.stage() > 0 || backfire_pop.is_some()) && !frozen {
+        // In a shop, the purge under the cursor while its button is held,
+        // from the car on the turntable standing still (`shop_purge`,
+        // `0x61FBA0`).
+        let shop_spray = shop_purge.spraying();
+        if (nitrous.stage() > 0 || backfire_pop.is_some()) && !frozen || shop_spray {
             let frame = affine_matrix_from_transform(|point| {
                 place_car_point(
                     point,
@@ -57056,17 +60964,21 @@ fn main() {
                 [frame[8], frame[9], frame[10], 0.0],
                 [frame[12], frame[13], frame[14], 1.0],
             ];
-            let carried = vehicle.world_velocity();
+            let carried = if shop_spray {
+                [0.0; 2]
+            } else {
+                vehicle.world_velocity()
+            };
             let carried = [carried[0], carried[1], 0.0];
             let seats = &player.asset.effect_seats;
             let mut jets = Vec::<(usize, &[(usize, [[f32; 4]; 4])], [f32; 3], bool)>::new();
             let mut share = 1.0f32;
-            if let Some(intensity) = backfire_pop.filter(|_| nitrous.stage() == 0) {
+            if let Some(intensity) = backfire_pop.filter(|_| nitrous.stage() == 0 && !shop_spray) {
                 share = intensity;
                 for (at, &seat) in seats.exhausts.iter().enumerate() {
                     jets.push((at, &nitro_flame, seat, false));
                 }
-            } else if nitrous.boosting(nitrous_gas, vehicle.speed()) {
+            } else if !shop_spray && nitrous.boosting(nitrous_gas, vehicle.speed()) {
                 for (at, &seat) in seats.exhausts.iter().enumerate() {
                     jets.push((at, &nitro_flame, seat, false));
                 }
@@ -57320,36 +61232,33 @@ fn main() {
         // slot 162; none with no purge part); then the start line's
         // backfire (`0x5F5F4F..0x5F602D`), a full-physics racer's alone, the
         // flame for a frame at its intensity and no sound (`0x469980` drops
-        // the racers' request 9). Each emitter as the player's, keyed as the
-        // racer's intro's (`4096 + 512 x car`) and carried by its velocity.
+        // the racers' request 9). A gear change's flame (`0x5EBE00`) is the
+        // car's own update's, so neither the reach nor the race's end gates
+        // it, on every mover, silent too. Each emitter as the player's, keyed
+        // as the racer's intro's (`4096 + 512 x car`) and carried by its
+        // velocity.
         if !frozen && garage.is_none() {
             for (index, racer) in opponents.iter_mut().enumerate() {
                 let Some(drive) = racer.entrant.drive.as_ref() else {
                     continue;
                 };
-                // Its race over (`+0x998`, `0x60A1D1`): an AI car out of a
-                // Lap KO or done in an outrun, not a finish.
-                if drive.race_over {
-                    continue;
-                }
-                let away = ai_controller::nearest_human(&drive.humans, drive.position());
-                if away >= f64::from(RACER_EFFECTS_REACH) {
-                    continue;
-                }
                 // `0x5995E0(4)`: its turbo's level, its sounds' (`0x4593B0`
                 // reads the same); the `+0x328` flag's half is not read.
-                let pop = drive
-                    .backfire_reading()
-                    .and_then(|(neutral, rpm, idle, limiter)| {
-                        racer.backfire.step(
-                            neutral,
-                            racer.sounds.setup.turbo_level as f32,
-                            rpm,
-                            idle,
-                            limiter,
-                        )
-                    });
-                if let Some(intensity) = pop {
+                let turbo = racer.sounds.setup.turbo_level as f32;
+                let change = racer
+                    .backfire
+                    .change(drive.change_reading(), turbo, frame_seconds);
+                // Its race over (`+0x998`, `0x60A1D1`): an AI car out of a
+                // Lap KO or done in an outrun, not a finish.
+                let near = !drive.race_over
+                    && ai_controller::nearest_human(&drive.humans, drive.position())
+                        < f64::from(RACER_EFFECTS_REACH);
+                let blip = drive.backfire_reading().filter(|_| near).and_then(
+                    |(neutral, rpm, idle, limiter)| {
+                        racer.backfire.step(neutral, turbo, rpm, idle, limiter)
+                    },
+                );
+                if let Some(intensity) = blip {
                     runlog.event(
                         "backfire",
                         &format!(
@@ -57359,7 +61268,12 @@ fn main() {
                         ),
                     );
                 }
-                let stage = usize::from(drive.racer.nitrous_band);
+                let pop = blip.or(change);
+                let stage = if near {
+                    usize::from(drive.racer.nitrous_band)
+                } else {
+                    0
+                };
                 if stage == 0 && pop.is_none() {
                     continue;
                 }
@@ -57665,13 +61579,53 @@ fn main() {
                 }
             }
         }
+        // The struck props' own (`collision_fx::PropBursts`), within each
+        // definition's reach of the view (`+0x80`); shed as the bursts above.
+        if !frozen && !prop_bursts.is_empty() {
+            prop_bursts.step(
+                frame_seconds,
+                |record, prop| prop_world.prop(record, prop)?.seat(),
+                |births| {
+                    let [x, y, z, _] = births.frame[3];
+                    let away = ((x - camera.eye[0]).powi(2)
+                        + (y - camera.eye[1]).powi(2)
+                        + (z - camera.eye[2]).powi(2))
+                    .sqrt();
+                    if car_fx
+                        .emitter(births.emitter)
+                        .is_some_and(|emitter| away < emitter.radius)
+                    {
+                        car_fx.emit_at(
+                            (PROP_FX_KEY, births.emitter),
+                            births.emitter,
+                            births.frame,
+                            births.count,
+                            births.carried,
+                        );
+                    }
+                },
+            );
+        }
+        // The road's smoke let go at a shop's door, and a shop's at the way
+        // out (ours: the original's front end is a world of its own).
+        if garage.is_some() != shop_effects {
+            shop_effects = garage.is_some();
+            car_fx.clear_particles();
+        }
+        // A shop's own clock, the menu holding the world's: its purge flies
+        // while the shop is up.
         car_fx.step(
-            if frozen { 0.0 } else { frame_seconds },
+            if frozen && !shop_effects {
+                0.0
+            } else {
+                frame_seconds
+            },
             camera.eye,
             std::iter::empty::<((usize, usize), &world_effects::Placement)>(),
             &HashMap::new(),
         );
         car_fx_peak = car_fx_peak.max(car_fx.particle_count());
+        let car_effects = effect_quads.len();
         effect_quads.extend(car_fx.quads(
             camera.eye,
             camera.right,
@@ -57808,6 +61762,9 @@ fn main() {
                     frame_number as u32,
                     game_seconds,
                 ));
+        // In the crib's Car Select, a slot with no car hides it too, once its
+        // disc has turned away.
+        let car_hidden = car_hidden || garage.as_ref().is_some_and(GarageView::car_away);
         // This frame's underglow colour, for its tubes and its light on the
         // ground: written as the car is drawn (`0x620AE0`), kept while it
         // is hidden.
@@ -57852,6 +61809,30 @@ fn main() {
                     NEON_TEXTURE,
                 ) {
                     effect_quads.push(quad);
+                }
+            }
+        }
+        // And the car's the lot's platform is taking away.
+        if let (Some(view), Some(leaving)) = (garage.as_ref(), lot_leaving.as_mut()) {
+            if let (Some(turning), Some(neon), Some(car)) = (
+                view.turning.as_ref(),
+                leaving.neon,
+                leaving.car.as_mut().or(lot_held_car.as_mut()),
+            ) {
+                car.neon_written.draw(&neon_clock);
+                if let Some(colour) = car.neon_written.colour(neon) {
+                    StandingCar {
+                        car,
+                        camber_units: leaving.camber_units,
+                        disc: leaving.disc,
+                    }
+                    .neon_quads(
+                        view,
+                        &turning.platform,
+                        colour,
+                        camera,
+                        &mut effect_quads,
+                    );
                 }
             }
         }
@@ -57969,49 +61950,18 @@ fn main() {
             world_flares::pixel_scale(camera_fov_y()),
             |centre, radius| view_cone.sees(centre, radius),
         );
+        // The car's own: its effects and its neon's tubes, a shop's view's.
+        let car_effects = car_effects..effect_quads.len();
         stage!(pass_cost::Pass::EffectStep, effect_quads.len());
+        render_lap!(8);
         // The cutout pass writes depth, so the order it writes it in decides
         // what a transparent texel hides. Drawn far to near, a near card's
         // clear pixels only ever claim depth that nothing later wants; drawn
         // the other way they punch a rectangular hole in whatever tree stands
         // behind. Sorting only the cutout batches keeps the opaque pass in its
         // cache-friendly build order.
-        cutout_draw_order.clear();
-        for (slot, resident) in resident_records.iter().enumerate() {
-            let Some(visual) = resident.visual.as_ref() else {
-                continue;
-            };
-            cutout_draw_order.extend(visible_per_record[slot].iter().copied().filter_map(
-                |index| {
-                    visual.world.batches.get(index).and_then(|batch| {
-                        (batch.alpha_mode == world_semantics::WorldAlphaMode::Cutout as u8)
-                            .then_some((slot, index))
-                    })
-                },
-            ));
-        }
-        // Each batch's distance once, rather than twice a comparison.
-        let distance = |&(slot, index): &(usize, usize)| {
-            resident_records
-                .get(slot)
-                .and_then(|r| r.visual.as_ref())
-                .and_then(|v| v.world.batches.get(index))
-                .map_or(0.0, |batch| {
-                    let offset = [
-                        batch.center[0] - camera.eye[0],
-                        batch.center[1] - camera.eye[1],
-                        batch.center[2] - camera.eye[2],
-                    ];
-                    offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]
-                })
-        };
-        cutout_sort_keys.clear();
-        cutout_sort_keys.extend(
-            cutout_draw_order
-                .iter()
-                .map(|entry| (distance(entry), *entry)),
-        );
-        cutout_sort_keys.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        // The culls left each one's distance (`record_cull::ViewList`).
+        record_cull::far_first(&mut cutout_sort_keys);
         cutout_draw_order.clear();
         cutout_draw_order.extend(cutout_sort_keys.iter().map(|(_, entry)| *entry));
         stage!(pass_cost::Pass::CutoutSort, cutout_draw_order.len());
@@ -58021,24 +61971,7 @@ fn main() {
 
         let world_prepare_started = Instant::now();
         last_world_prepare_ms = world_prepare_started.elapsed().as_secs_f32() * 1000.0;
-        let world_draw_triangles = resident_records
-            .iter()
-            .zip(visible_per_record.iter())
-            .filter_map(|(resident, visible)| {
-                let visual = resident.visual.as_ref()?;
-                Some(
-                    visible
-                        .iter()
-                        .map(|&index| visual.world.batches[index].triangle_count)
-                        .sum::<usize>(),
-                )
-            })
-            .sum::<usize>();
-        let render_triangle_count = resident_records
-            .iter()
-            .map(|r| r.render_triangles)
-            .sum::<usize>();
-
+        render_lap!(9);
         let car_prepare_started = Instant::now();
         let view_projection = vita_world_view_projection_matrix(camera);
         let body_model = affine_matrix_from_transform(|point| {
@@ -58139,7 +62072,7 @@ fn main() {
                     pool_batches.resize_with(resident_records.len(), Vec::new);
                     for (slot, resident) in resident_records.iter().enumerate() {
                         let (Some(visual), Some(visible)) =
-                            (resident.visual.as_ref(), visible_per_record.get(slot))
+                            (resident.visual.as_ref(), visible_opaque.get(slot))
                         else {
                             continue;
                         };
@@ -58261,29 +62194,6 @@ fn main() {
                     outer: nis_intro::FLARE_RADIUS,
                 });
             }
-            // In a shop's set, the set's own three lights and no street's
-            // lamps (`shop_set::set_lights`).
-            let harmonic = match garage
-                .as_ref()
-                .and_then(|view| view.lights)
-                .or(cover_studio.as_ref().and_then(|studio| studio.lights))
-            {
-                Some(lights) => car_light::car_harmonic_keys(
-                    &lights,
-                    &camera_frame,
-                    &car_frame,
-                    [body_model[12], body_model[13], body_model[14]],
-                    &[],
-                    &lighting_config.car_light,
-                ),
-                None => car_light::car_harmonic_scaled(
-                    &camera_frame,
-                    &car_frame,
-                    [body_model[12], body_model[13], body_model[14]],
-                    &car_lamps,
-                    &lighting_config.car_light,
-                ),
-            };
             // Every other frame; a full queue means the last one is still
             // being lit, and this one is dropped.
             // The eye the car's light is taken from (N23, `0x48A6A0`):
@@ -58295,6 +62205,29 @@ fn main() {
             );
             car_light_frame = car_light_frame.wrapping_add(1);
             if car_light_frame % 2 == 0 {
+                // In a shop's set, the set's own three lights and no street's
+                // lamps (`shop_set::set_lights`).
+                let harmonic = match garage
+                    .as_ref()
+                    .and_then(|view| view.lights)
+                    .or(cover_studio.as_ref().and_then(|studio| studio.lights))
+                {
+                    Some(lights) => car_light::car_harmonic_keys(
+                        &lights,
+                        &camera_frame,
+                        &car_frame,
+                        [body_model[12], body_model[13], body_model[14]],
+                        &[],
+                        &lighting_config.car_light,
+                    ),
+                    None => car_light::car_harmonic_scaled(
+                        &camera_frame,
+                        &car_frame,
+                        [body_model[12], body_model[13], body_model[14]],
+                        &car_lamps,
+                        &lighting_config.car_light,
+                    ),
+                };
                 // What the car reflects (item 14): in a shop's set the
                 // showroom cube, looked up in the view as the original looks
                 // its cube up, right, down and forward (`0x5BA9A0`); elsewhere
@@ -58356,6 +62289,13 @@ fn main() {
                         )
                         .0,
                     ),
+                    wheels: standing_wheels
+                        .as_ref()
+                        .and_then(|(car, rims, spinners, brakes)| {
+                            car_light_job::StandingWheels::seen(
+                                car, light_eye, rims, spinners, brakes,
+                            )
+                        }),
                 });
             }
             while let Ok(result) = player.light_worker.results.try_recv() {
@@ -58670,6 +62610,32 @@ fn main() {
                 (scrapes_offered, scrapes_fired, car_fx_peak) = (0, 0, 0);
             }
         }
+        render_lap!(10);
+        // The car the lot's platform is taking away: its parts' places on
+        // its disc, and its light there.
+        let lot_leaving_parts = match (garage.as_ref(), lot_leaving.as_mut()) {
+            (Some(view), Some(leaving)) => view.turning.as_ref().and_then(|turning| {
+                let car = leaving.car.as_mut().or(lot_held_car.as_mut())?;
+                let parts = StandingCar {
+                    car,
+                    camber_units: leaving.camber_units,
+                    disc: leaving.disc,
+                }
+                .parts(view, &turning.platform, front_end_spin);
+                leaving.light_frame = leaving.light_frame.wrapping_add(1);
+                light_standing_car(
+                    car,
+                    &parts,
+                    view,
+                    camera,
+                    &settings,
+                    &lighting_config,
+                    leaving.light_frame % 2 == 1,
+                );
+                Some(parts)
+            }),
+            _ => None,
+        };
         // The front wheels' camber (N75, `car_rims::front_camber_units`): the
         // fitted Pro or Extreme suspension's on the rims, spinners and brakes,
         // the player's car drawn at level A (ours: it has no other level);
@@ -58760,6 +62726,7 @@ fn main() {
         });
         let wheel_mvp: [[f32; 16]; 4] =
             wheel_models.map(|model| multiply_matrix(view_projection, model));
+        render_lap!(11);
         // The opponents' bodies, wheels and brakes (item 160): none past
         // 400 m or outside the view.
         // At the view's scale, `256 / tan(fov / 2)` (`0x5C7EC0`), as the
@@ -58877,13 +62844,11 @@ fn main() {
                     car.light_worker.recycle(result);
                 }
                 // The level the main view wants this frame (item 160), R6's
-                // with the bias; a step of the bias holds the view at the
-                // nearest lit level until this one is lit (ours, `BiasHold`),
-                // every frame, the passes just put in counted.
+                // with the bias, whatever lit level it draws until this one
+                // is lit ([`RacingOpponent::view_levels`]).
                 let main_level = placement
                     .as_ref()
                     .map(|placement| car.drawn_level(placement.lod.body));
-                car.bias_hold.step(racer_detail.bias(), car.lit, main_level);
                 let Some(drive) = racer.entrant.drive.as_ref() else {
                     continue;
                 };
@@ -58934,9 +62899,11 @@ fn main() {
                     glass_damage: racer.damage.any_window(),
                     levels,
                     audio: None,
+                    wheels: None,
                 });
             }
         }
+        render_lap!(12);
         // The hood: open while the paint screen shows the engine's swatches
         // (`0x55CC50` opens it, leaving shuts it), turned about its hinge.
         let hood_split = player.asset.hood_split.as_ref();
@@ -59131,6 +63098,13 @@ fn main() {
         } else {
             spinner_models
         };
+        // Where a front end car's wheels stand, for its next light pass.
+        standing_wheels = (garage.is_some() || cover_studio.is_some()).then_some((
+            body_model,
+            wheel_models,
+            spinner_models,
+            brake_models,
+        ));
         let spinner_mvp: [[f32; 16]; 4] =
             spinner_models.map(|model| multiply_matrix(view_projection, model));
         let spinner_mvp_next: [[f32; 16]; 4] = if front_end_car {
@@ -59200,9 +63174,7 @@ fn main() {
         // has nowhere to apply a tint, and the whole point here is a level
         // that changes every frame. 430 triangles is about 20 KiB of pool
         // against a 2.6 MiB slice.
-        let mut car_light_draw = Vec::<FrameTri>::with_capacity(
-            player.asset.headlight_model.len() + player.asset.brakelight_model.len(),
-        );
+        car_light_draw.clear();
         for (lenses, level, tint) in [
             (&player.asset.headlight_model, head_level, head_tint),
             (&player.asset.brakelight_model, rear_drive, rear_tint),
@@ -59250,7 +63222,11 @@ fn main() {
         }
         dev_overlay_draw.clear();
         if dev_view.shows_original_collision() {
-            build_original_collision_overlay(&mut dev_overlay_draw, &physics.triangles, camera);
+            build_original_collision_overlay(
+                &mut dev_overlay_draw,
+                physics.triangles.iter(),
+                camera,
+            );
         }
 
         last_car_prepare_ms = car_prepare_started.elapsed().as_secs_f32() * 1000.0;
@@ -59262,6 +63238,10 @@ fn main() {
         let gxm_errors = 0usize;
 
         let world_tint = rgba8(255, 255, 255, 255);
+        render_lap!(11);
+        render_laps.end_frame();
+        sound_laps.end_frame();
+        let _ = lap_clock;
         let render_started = Instant::now();
         let stream_status = if let Some(upload) = visual_upload.as_ref() {
             if let Some(retained) = upload.retained_upload.as_ref() {
@@ -59391,13 +63371,14 @@ fn main() {
                 screen_contrast::tint(&controls, &parameters)
             });
         let contrast_frame = contrast_tint.is_some();
-        // Depth of Field (N86, `depth_of_field`): an intro's camera pair
-        // with Options > Display > Depth Of Field on; the depth pass before
-        // the break, the blur and composite in it.
-        let dof_params = intro_update
-            .camera
-            .as_ref()
-            .and_then(|view| view.dof)
+        // Depth of Field (N86, `depth_of_field`): an intro's camera pair, or
+        // a replay's shot's, with Options > Display > Depth Of Field on; the
+        // depth pass before the break, the blur and composite in it.
+        let dof_pair = match intro_update.camera.as_ref() {
+            Some(view) => view.dof,
+            None => replay_picture.and_then(|picture| picture.dof),
+        };
+        let dof_params = dof_pair
             .filter(|_| settings.on(pause_menu::Key::DepthOfField))
             .and_then(|(centre, width)| depth_of_field::parameters(centre, width));
         if dof_params.is_some() && dof_result.is_none() {
@@ -59416,10 +63397,9 @@ fn main() {
             && unsafe { nfsu2_dof_ready() != 0 && nfsu2_depth_alpha_ready() != 0 };
         if dof_frame != dof_logged {
             dof_logged = dof_frame;
-            let pair = intro_update.camera.as_ref().and_then(|view| view.dof);
             runlog.event(
                 "depth_of_field",
-                &match (dof_frame, pair, dof_params) {
+                &match (dof_frame, dof_pair, dof_params) {
                     (true, Some((centre, width)), Some(params)) => format!(
                         "on: focus {centre:.1} m width {width:.1} m, falloff {:.4} offsets {:.4} {:.4}",
                         params.falloff, params.offset1, params.offset2
@@ -59428,7 +63408,29 @@ fn main() {
                 },
             );
         }
-        let break_frame = bloom_frame || drops_frame || motion_frame || contrast_frame || dof_frame;
+        // Light Trails (item 215, `0x5CB565`): the coronas through Over
+        // Bright's S in place of the frame, with Light Glow on, in the world
+        // alone; not in a frame whose alpha Depth of Field has.
+        let trails_on = settings.on(pause_menu::Key::LightTrails) && lighting_config.flares > 0.0;
+        if trails_on && trails_result.is_none() {
+            if let Some((vertex, fragment)) = trail_gxps {
+                let code = unsafe { nfsu2_trails_create(vertex, fragment) };
+                trails_result = Some(code);
+                runlog.event("light_trails", &format!("create 0x{:08X}", code as u32));
+            }
+        }
+        trails_wanted = trails_on
+            && !dof_frame
+            && garage.is_none()
+            && !shoot.as_ref().is_some_and(ShootFlow::cover)
+            && unsafe { nfsu2_trails_ready() } != 0;
+        let trails_frame = trails_wanted && frame_hold.light_trails();
+        let break_frame = bloom_frame
+            || drops_frame
+            || motion_frame
+            || contrast_frame
+            || dof_frame
+            || trails_frame;
         // The player's HUD mask (`hud_mask`, `0x600090`): the result shown
         // (`0x5FFF50`) from the player's finish to the race's close leaves
         // the race-over message alone, in every race but the tuning's test
@@ -59448,21 +63450,37 @@ fn main() {
         if outrun_result.is_some_and(|result| result.3 > hud_mask::FREE_ROAM_SECONDS) {
             outrun_result = None;
         }
+        let result_shown = test_race
+            .close
+            .filter(|_| test_setup.is_some() && post_race.is_none() && replay_view.is_none());
+        let hud_event = test_setup.map(|setup| match setup.mode {
+            test_track::Mode::Drag => hud_mask::Event::Drag,
+            test_track::Mode::Drift => hud_mask::Event::Drift,
+            test_track::Mode::StreetX => hud_mask::Event::StreetX,
+            _ => hud_mask::Event::Race,
+        });
+        let countdown_holds = test_countdown.is_some_and(|countdown| countdown.holds());
+        let tuning_run = test_setup.is_some_and(|setup| !setup.career);
         let hud_mask = hud_mask::mask(&hud_mask::Frame {
             screen: hud_screen,
             race_over: hud_mask::race_over(
                 if test_setup.is_some() { race_kind } else { 0 },
                 !hud_screen,
-                test_race
-                    .close
-                    .filter(|_| {
-                        test_setup.is_some() && post_race.is_none() && replay_view.is_none()
-                    })
-                    .map(|_| 0.0),
+                result_shown.map(|_| 0.0),
                 test_setup
                     .is_some_and(|setup| !setup.career && setup.mode != test_track::Mode::Drag),
             ) || outrun_over_shown,
             racing: test_setup.is_some(),
+            // The countdown while it holds the cars, the tuning's test runs
+            // apart (`0x5F34C0`).
+            countdown: hud_event.filter(|_| !tuning_run && countdown_holds),
+            test_run: hud_event
+                .filter(|_| tuning_run)
+                .map(|event| hud_mask::TestRun {
+                    event,
+                    holds: countdown_holds,
+                    finished: result_shown.is_some(),
+                }),
             // The Jump Camera's modes 6 and 7 (`+0x58`) leave no HUD at all.
             camera: jump_cam.mode,
             // The first night's tutorial while it runs, in the career
@@ -59488,6 +63506,9 @@ fn main() {
                 camera_mode.pov(),
                 Some(car_camera::BUMPER) | Some(car_camera::HOOD)
             ) && !racer_trigger.latch
+                // Nor over a replay's authored shot, whose camera (kind
+                // `0x12`) shows no HUD at all (`0x600090`).
+                && replay_picture.is_none()
                 && hud_mask.shows(hud_mask::REARVIEW),
             garage.is_some() || cutscene.is_some() || shoot.is_some(),
         );
@@ -59512,12 +63533,37 @@ fn main() {
             );
             mirror_target = Some(code);
         }
+        if mirror_shows && mirror_vertices.is_none() && mirror_target == Some(0) {
+            let slices = MIRROR_LAMP_VERTICES * VITA2D_POOL_SLICES as usize;
+            let mut vertices = vec![
+                TextureVertex {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    u: 0.0,
+                    v: 0.0,
+                };
+                slices + rearview::TARGET_QUAD.len()
+            ];
+            for (vertex, [x, y, u, v]) in vertices[slices..].iter_mut().zip(rearview::TARGET_QUAD) {
+                *vertex = TextureVertex { x, y, z: 0.0, u, v };
+            }
+            mirror_vertices = Some(
+                GpuVertexBuffer::from_slice(&vertices).unwrap_or_else(|_| GpuVertexBuffer::empty()),
+            );
+        }
         // The level each racer's mirror image wants, set again below where
         // the mirror draws it (item 160).
         for racer in &opponents {
             racer.car.mirror_level.set(None);
         }
+        traffic_look.begin_frame();
         let mirror_started = Instant::now();
+        // Its lamps shine with the main view's, and whether its shape is laid.
+        let lamps_shine =
+            flare_textures.iter().any(Option::is_some) && lighting_config.flares > 0.0;
+        mirror_lamps.clear();
+        let mut mirror_shaped = false;
         let mirror_drawn = mirror_shows && mirror_target == Some(0) && {
             let place = |point: [f32; 3]| {
                 place_car_point(
@@ -59635,7 +63681,17 @@ fn main() {
                     // The cars but the player's (`0x6316D0`): free roam's
                     // traffic.
                     if let Some(world) = traffic_world.as_ref().filter(|_| settings.traffic_on()) {
-                        let tint = rgba8(TRAFFIC_TINT[0], TRAFFIC_TINT[1], TRAFFIC_TINT[2], 255);
+                        // Lit for this view's camera, as every view lights
+                        // its own (`0x48ED60` takes the view).
+                        let eye = TrafficEye {
+                            eye: mirror.eye,
+                            frame: car_light::Frame {
+                                forward: mirror.forward,
+                                left: mirror.right.map(|v| -v),
+                                up: mirror.up,
+                            },
+                            view: traffic_look::View::Mirror,
+                        };
                         let passes = [
                             RetainedPass::Opaque,
                             RetainedPass::Cutout,
@@ -59643,11 +63699,31 @@ fn main() {
                         ];
                         // At the mirror's own scale (`view+0xC` from its
                         // field of view).
-                        let scale = 256.0 / (rearview::fov() * 0.5).tan();
-                        for car in world.traffic.cars.iter().filter(|car| car.drawn()) {
+                        let scale = rearview::pixel_scale();
+                        nfsu2_set_tint_scale(TRAFFIC_LIGHT_SCALE);
+                        for (index, car) in world.traffic.cars.iter().enumerate() {
+                            if !car.drawn() {
+                                continue;
+                            }
                             let Some(Some(model)) = world.models.get(car.model) else {
                                 continue;
                             };
+                            // Its lamps (`0x5CAED2`), drawn after every car.
+                            if lamps_shine
+                                && (car.position[0] - mirror.eye[0])
+                                    .hypot(car.position[1] - mirror.eye[1])
+                                    < TRAFFIC_LAMP_REACH
+                            {
+                                rearview::push_car(
+                                    &mut mirror_lamps,
+                                    &mirror,
+                                    &car.matrix(),
+                                    model.lamps.iter().copied(),
+                                    car.headlamps_lit(),
+                                    car.braking,
+                                    lighting_config.flares,
+                                );
+                            }
                             if !rearview::sees(&mirror, car.position, model.radius) {
                                 continue;
                             }
@@ -59670,6 +63746,13 @@ fn main() {
                             else {
                                 continue;
                             };
+                            let tint = traffic_tint(
+                                &mut traffic_look,
+                                &eye,
+                                (index, car, model),
+                                &car_lamps,
+                                &lighting_config.car_light,
+                            );
                             _vita2d_ortho_matrix = multiply_matrix(view_projection, car.matrix());
                             draw_retained_car_part(
                                 &mut frame_refusals,
@@ -59679,6 +63762,7 @@ fn main() {
                                 &passes,
                             );
                         }
+                        nfsu2_set_tint_scale(1.0);
                         _vita2d_ortho_matrix = view_projection;
                     }
                     // The opponents (item 160): every car but the player's is in
@@ -59691,12 +63775,27 @@ fn main() {
                             view_projection,
                             mirror.eye,
                             mirror.forward,
-                            256.0 / (rearview::fov() * 0.5).tan(),
+                            rearview::pixel_scale(),
                             racer_detail.bias(),
                             &|centre, radius| rearview::sees(&mirror, centre, radius),
                         ) else {
                             continue;
                         };
+                        if let Some(drive) = racer.entrant.drive.as_ref().filter(|_| lamps_shine) {
+                            rearview::push_car(
+                                &mut mirror_lamps,
+                                &mirror,
+                                &placement.body_model,
+                                racer
+                                    .car
+                                    .lamp_markers
+                                    .iter()
+                                    .map(|marker| (marker.hash, marker.position, marker.direction)),
+                                lighting_config.headlights_on,
+                                drive.parked || drive.racer.driver.longitudinal.brake > 0.05,
+                                lighting_config.flares,
+                            );
+                        }
                         for (world, matrix) in racer.mirror_parts(&placement) {
                             _vita2d_ortho_matrix = matrix;
                             draw_retained_car_part(
@@ -59723,7 +63822,62 @@ fn main() {
                         world_lighting,
                         dev_view,
                     );
+                    // The cars' lamps, then the sections' (`0x5CAEE5`): not
+                    // the light markers' reflectors and traffic lights,
+                    // which only the main view pools.
+                    if lamps_shine {
+                        for flare in resident_records
+                            .iter()
+                            .filter_map(|resident| resident.visual.as_ref())
+                            .flat_map(|visual| visual.flares.iter())
+                            .filter(|flare| {
+                                world_flares::cube_draw(flare.kind)
+                                    == Some(world_flares::CubeDraw::Lamp)
+                            })
+                        {
+                            rearview::push_lamp(
+                                &mut mirror_lamps,
+                                &mirror,
+                                flare,
+                                1.0,
+                                lighting_config.flares,
+                            );
+                        }
+                    }
+                    sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+                    sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+                    if let Some(buffer) = mirror_vertices.as_ref().filter(|b| !b.ptr.is_null()) {
+                        let vertices = buffer.ptr as *mut TextureVertex;
+                        let slices = VITA2D_POOL_SLICES as usize;
+                        if !mirror_lamps.is_empty() {
+                            // This frame's slice: the GPU may still be reading
+                            // the two before.
+                            let slice = (frame_number % slices as u64) as usize;
+                            nfsu2_set_tint_scale(WORLD_SHADER_SCALE);
+                            vita2d_set_blend_mode_add(1);
+                            draw_view_flares(
+                                &mut frame_refusals,
+                                &flare_textures,
+                                &mut mirror_lamps,
+                                [mirror.right, mirror.up],
+                                std::slice::from_raw_parts_mut(
+                                    vertices.add(slice * MIRROR_LAMP_VERTICES),
+                                    MIRROR_LAMP_VERTICES,
+                                ),
+                                "rearview_lamps",
+                            );
+                            vita2d_set_blend_mode_add(0);
+                        }
+                        nfsu2_set_tint_scale(1.0);
+                        mirror_shaped = draw_mirror_shape(
+                            &mut frame_refusals,
+                            &front_end,
+                            vertices.add(slices * MIRROR_LAMP_VERTICES),
+                        );
+                    }
                     nfsu2_set_tint_scale(1.0);
+                    sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
+                    sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
                     nfsu2_end_lean();
                     nfsu2_mirror_end();
                 }
@@ -59785,9 +63939,8 @@ fn main() {
                         world_tint,
                         dev_view,
                         &mut light_spans,
-                        Some((&player, &mirrored_car)),
-                        // A shop turns its car, not its platform.
-                        0.0,
+                        (!car_hidden).then_some((&player, &mirrored_car)),
+                        view.platform_turn(),
                     )
                 }
             }
@@ -59817,7 +63970,7 @@ fn main() {
         // The car in the floor's mirror is a car the front end drew
         // (`0x5CAAD0`'s first `0x630DE0`): the display's spinners half a
         // degree on.
-        let floor_car = floor_drawn;
+        let floor_car = floor_drawn && !car_hidden;
         let (spinner_models, spinner_mvp) = if front_end_car && floor_car {
             front_end_spin.car_drawn(spin_held);
             (spinner_models_next, spinner_mvp_next)
@@ -59977,63 +64130,70 @@ fn main() {
                 lists.iter_mut().for_each(Vec::clear);
             }
             envmap_cutouts.iter_mut().for_each(Vec::clear);
-            for (slot, resident) in resident_records.iter().enumerate() {
-                if !scenery {
-                    break;
-                }
-                let Some(visual) = resident.visual.as_ref() else {
-                    continue;
+            // Each record's walk on this thread and the spare cores' helpers,
+            // as the main view's (`record_cull::RecordCull::faces`).
+            if envmap_lists.len() < resident_records.len() {
+                envmap_lists.resize_with(resident_records.len(), std::sync::Mutex::default);
+            }
+            for (first, residents) in (0..)
+                .step_by(VIEW_JOBS)
+                .zip(resident_records.chunks(VIEW_JOBS))
+                .filter(|_| scenery)
+            {
+                let jobs = cull_jobs(residents);
+                let lists = &envmap_lists[first..first + residents.len()];
+                let props = &prop_world;
+                let (cameras, active) = (&face_cameras, &active);
+                let walk = |slot: usize| {
+                    let mut lists = lists[slot].lock().unwrap_or_else(|e| e.into_inner());
+                    let Some((cull, masks, record, _)) = jobs[slot] else {
+                        lists.iter_mut().for_each(Vec::clear);
+                        return;
+                    };
+                    cull.faces(
+                        world_high,
+                        |face, centre, radius| {
+                            active[face] && car_envmap::sees(&cameras[face], centre, radius)
+                        },
+                        |prop| {
+                            matches!(
+                                props.prop(record, prop).map(|prop| &prop.state),
+                                Some(props::PropState::Standing) | None
+                            )
+                        },
+                        |precull| precull_hides(masks, precull, cube_cell),
+                        &mut lists,
+                    );
                 };
-                // The record's sphere first, then its packed batches
-                // (`record_cull`: the face's test is exact).
-                let record_seen: [bool; 6] = std::array::from_fn(|face| {
-                    active[face]
-                        && visual
-                            .cull
-                            .seen(1.0, |c, r| car_envmap::sees(&face_cameras[face], c, r))
-                });
-                if !record_seen.contains(&true) {
-                    continue;
+                match settings
+                    .on(pause_menu::Key::TrafficOnSpareCores)
+                    .then_some(&traffic_pool)
+                {
+                    Some(pool) => pool.run(residents.len(), &walk),
+                    None => (0..residents.len()).for_each(walk),
                 }
-                for batch in visual.cull.shown(world_high) {
-                    // Nor a solid the original leaves out of views 16 to 21,
-                    // the roadside props (`0x5D6AD0`, `0x488EC0`; item 14).
-                    if batch.animated() || batch.backdrop() || batch.cube_hidden() {
-                        continue;
-                    }
-                    let faces: [bool; 6] = std::array::from_fn(|face| {
-                        record_seen[face]
-                            && car_envmap::sees(&face_cameras[face], batch.center, batch.radius)
-                    });
-                    if !faces.contains(&true) {
-                        continue;
-                    }
-                    if let Some(prop) = batch.prop() {
-                        if !matches!(
-                            prop_world
-                                .prop(resident.record, prop as usize)
-                                .map(|prop| prop.state),
-                            Some(props::PropState::Standing) | None
-                        ) {
-                            continue;
+            }
+            view_helped.take(&traffic_pool);
+            if scenery {
+                for (slot, resident) in resident_records.iter().enumerate() {
+                    let lists = envmap_lists[slot]
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for (face, list) in lists.iter_mut().enumerate() {
+                        if let Some(visual) = resident.visual.as_ref() {
+                            envmap_cutouts[face].extend(
+                                list.iter()
+                                    .copied()
+                                    .filter(|&index| {
+                                        visual.world.batches.get(index).is_some_and(|batch| {
+                                            batch.alpha_mode
+                                                == world_semantics::WorldAlphaMode::Cutout as u8
+                                        })
+                                    })
+                                    .map(|index| (slot, index)),
+                            );
                         }
-                    }
-                    if precull_hides(&visual.world.precull_masks, batch.precull, cube_cell) {
-                        continue;
-                    }
-                    let cutout =
-                        visual
-                            .world
-                            .batches
-                            .get(batch.index as usize)
-                            .is_some_and(|batch| {
-                                batch.alpha_mode == world_semantics::WorldAlphaMode::Cutout as u8
-                            });
-                    for face in (0..6).filter(|&face| faces[face]) {
-                        envmap_visible[face][slot].push(batch.index as usize);
-                        if cutout {
-                            envmap_cutouts[face].push((slot, batch.index as usize));
-                        }
+                        std::mem::swap(&mut envmap_visible[face][slot], list);
                     }
                 }
             }
@@ -60180,22 +64340,28 @@ fn main() {
                         }
                     }
                     // The glows added over it, writing no depth, as the
-                    // display's coronas are drawn.
+                    // display's coronas are drawn: a face binds the main
+                    // view's own effect for them (`0x86EB5C`, `0x5CAD8E`,
+                    // `IDI_WORLDNODEPTH_FX`), whose shader doubles the
+                    // colour.
                     if !envmap_quads.is_empty() {
                         sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
                         sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+                        nfsu2_set_tint_scale(WORLD_SHADER_SCALE);
                         vita2d_set_blend_mode_add(1);
                         let free = flare_used.min(flare_slice.len());
-                        let (runs, used) = draw_cube_flares(
+                        let (runs, used) = draw_view_flares(
                             &mut frame_refusals,
                             &flare_textures,
                             &mut envmap_quads,
-                            &face_camera,
+                            [face_camera.right, face_camera.up],
                             &mut flare_slice[free..],
+                            "cube_flares",
                         );
                         flare_used += used;
                         cube_draws += runs;
                         vita2d_set_blend_mode_add(0);
+                        nfsu2_set_tint_scale(1.0);
                         sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
                         sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
                     }
@@ -60237,6 +64403,7 @@ fn main() {
             let mut pass_clock = Instant::now();
             // The help mask of the last screen drawn this frame (ruling 9).
             let help_screen = std::cell::Cell::new(0u32);
+            SCREENS_KEPT.with(|kept| kept.borrow_mut().next_frame());
             // A cover's back art (`UI_MagazineBack`, `0x565750`) under the
             // car: drawn first, writing no depth, so the car alone covers it.
             if let (Some(flow), Some(package)) = (
@@ -60278,7 +64445,14 @@ fn main() {
             // nothing of the world; a shoot's cover (N46) the car alone, over
             // its back art.
             if studio {
-                for batches in visible_per_record.iter_mut() {
+                for batches in [
+                    &mut visible_backdrop,
+                    &mut visible_opaque,
+                    &mut visible_blend,
+                ]
+                .into_iter()
+                .flatten()
+                {
                     batches.clear();
                 }
                 for batches in far_per_record.iter_mut() {
@@ -60296,7 +64470,17 @@ fn main() {
                 } else {
                     flare_quads.clear();
                 }
-                effect_quads.clear();
+                // The world's effects go, the car's stay on the turntable:
+                // its neon's tubes (`0x615A10` draws every car's, the front
+                // end's too, as the main menu's showroom does).
+                world_effects::keep(
+                    &mut effect_quads,
+                    if garage.is_some() {
+                        car_effects.clone()
+                    } else {
+                        0..0
+                    },
+                );
             }
 
             // The horizon, first and underneath everything.
@@ -60377,7 +64561,7 @@ fn main() {
             let (backdrop_runs, backdrop_skipped) = draw_resident_pass(
                 &mut frame_refusals,
                 &resident_records,
-                &visible_per_record,
+                &visible_backdrop,
                 world_tint,
                 RetainedPass::Backdrop,
                 world_lighting,
@@ -60409,7 +64593,7 @@ fn main() {
                 let late = draw_resident_pass(
                     &mut frame_refusals,
                     &resident_records,
-                    &visible_per_record,
+                    &visible_backdrop,
                     world_tint,
                     RetainedPass::Backdrop,
                     world_lighting,
@@ -60481,7 +64665,7 @@ fn main() {
             let (world_runs, world_skipped) = draw_resident_pass(
                 &mut frame_refusals,
                 &resident_records,
-                &visible_per_record,
+                &visible_opaque,
                 world_tint,
                 RetainedPass::Opaque,
                 world_lighting,
@@ -60501,10 +64685,11 @@ fn main() {
             // The shop's set, placed at the car.
             let (set_runs, set_skipped) = match garage.as_ref() {
                 Some(view) => {
-                    _vita2d_ortho_matrix = multiply_matrix(
+                    let set_matrix = multiply_matrix(
                         vita_world_view_projection_matrix(camera),
                         translation_matrix(view.origin),
                     );
+                    _vita2d_ortho_matrix = set_matrix;
                     let mut drawn = draw_retained_world(
                         &mut frame_refusals,
                         &view.world,
@@ -60515,6 +64700,20 @@ fn main() {
                         world_lighting,
                         dev_view,
                     );
+                    if let Some(turning) = view.turning.as_ref() {
+                        let (runs, skipped) = turning.draw_locks(
+                            &mut frame_refusals,
+                            set_matrix,
+                            &view.textures,
+                            world_tint,
+                            Some(RetainedPass::Opaque),
+                            world_lighting,
+                            dev_view,
+                            &mut light_spans,
+                        );
+                        drawn.0 += runs;
+                        drawn.1 += skipped;
+                    }
                     // The floor after the room: what stands over it has
                     // drawn, so only the floor that shows takes its alpha
                     // into the frame (item 65).
@@ -60528,6 +64727,20 @@ fn main() {
                             RetainedPass::Opaque,
                             world_lighting,
                             dev_view,
+                        );
+                        drawn.0 += runs;
+                        drawn.1 += skipped;
+                    }
+                    if let Some(turning) = view.turning.as_ref() {
+                        let (runs, skipped) = turning.draw(
+                            &mut frame_refusals,
+                            set_matrix,
+                            &view.textures,
+                            world_tint,
+                            Some(RetainedPass::Opaque),
+                            world_lighting,
+                            dev_view,
+                            &mut light_spans,
                         );
                         drawn.0 += runs;
                         drawn.1 += skipped;
@@ -60619,14 +64832,15 @@ fn main() {
                 let (mut light_runs, mut light_skipped) = draw_resident_light(
                     &mut frame_refusals,
                     &resident_records,
-                    &visible_per_record,
+                    &visible_opaque,
                     &mut light_spans,
                 );
                 if let Some(view) = garage.as_ref() {
-                    _vita2d_ortho_matrix = multiply_matrix(
+                    let set_matrix = multiply_matrix(
                         vita_world_view_projection_matrix(camera),
                         translation_matrix(view.origin),
                     );
+                    _vita2d_ortho_matrix = set_matrix;
                     let (runs, skipped) = draw_world_light(
                         &mut frame_refusals,
                         &view.world,
@@ -60644,6 +64858,33 @@ fn main() {
                         );
                         light_runs += runs;
                         light_skipped += skipped;
+                    }
+                    if let Some(turning) = view.turning.as_ref() {
+                        for (runs, skipped) in [
+                            turning.draw(
+                                &mut frame_refusals,
+                                set_matrix,
+                                &view.textures,
+                                world_tint,
+                                None,
+                                world_lighting,
+                                dev_view,
+                                &mut light_spans,
+                            ),
+                            turning.draw_locks(
+                                &mut frame_refusals,
+                                set_matrix,
+                                &view.textures,
+                                world_tint,
+                                None,
+                                world_lighting,
+                                dev_view,
+                                &mut light_spans,
+                            ),
+                        ] {
+                            light_runs += runs;
+                            light_skipped += skipped;
+                        }
                     }
                     _vita2d_ortho_matrix = vita_world_view_projection_matrix(camera);
                 }
@@ -60998,7 +65239,15 @@ fn main() {
                 .filter(|_| !studio && settings.traffic_on())
             {
                 let view_projection = vita_world_view_projection_matrix(camera);
-                let tint = rgba8(TRAFFIC_TINT[0], TRAFFIC_TINT[1], TRAFFIC_TINT[2], 255);
+                let eye = TrafficEye {
+                    eye: camera.eye,
+                    frame: car_light::Frame {
+                        forward: camera.forward,
+                        left: camera.right.map(|v| -v),
+                        up: camera.up,
+                    },
+                    view: traffic_look::View::Main,
+                };
                 let passes = [
                     RetainedPass::Opaque,
                     RetainedPass::Cutout,
@@ -61015,7 +65264,61 @@ fn main() {
                         car.position,
                     ))
                 };
-                for car in world.traffic.cars.iter().filter(|car| car.drawn()) {
+                // Their shadows first, under every one of them (`0x616D30`):
+                // each car's that this view draws, while the car shadow
+                // option is on (`traffic_look`).
+                if frame_hold.shadow() && lighting_config.car_shadow > 0.0 {
+                    let started = Instant::now();
+                    _vita2d_ortho_matrix = view_projection;
+                    for (index, car) in world.traffic.cars.iter().enumerate() {
+                        if !car.drawn() {
+                            continue;
+                        }
+                        let Some(Some(model)) = world.models.get(car.model) else {
+                            continue;
+                        };
+                        if model.shadow.is_none()
+                            || !view_cone.sees(car.position, model.radius)
+                            || traffic_level(car).is_none()
+                        {
+                            continue;
+                        }
+                        traffic_look.lay(
+                            index,
+                            car.model,
+                            traffic_look::Pose {
+                                origin: car.position,
+                                axes: car.axes,
+                            },
+                            model.footprint,
+                            lighting_config.car_shadow,
+                            world.traffic.stand(index),
+                            &mut |point| {
+                                physics.drive_surface_grid.top_at(
+                                    &physics.triangles,
+                                    point,
+                                    car.position[2] + 0.5,
+                                )
+                            },
+                        );
+                    }
+                    let (runs, skipped) = draw_traffic_shadows(
+                        &mut frame_refusals,
+                        &mut traffic_look,
+                        &world.models,
+                        pool_slice_end,
+                    );
+                    traffic_look.tally.shadow_us += started.elapsed().as_micros() as u64;
+                    draw_runs += runs;
+                    skipped_runs += skipped;
+                    lap!(pass_cost::Pass::Shadow, runs);
+                }
+                let mut traffic_runs = 0;
+                nfsu2_set_tint_scale(TRAFFIC_LIGHT_SCALE);
+                for (index, car) in world.traffic.cars.iter().enumerate() {
+                    if !car.drawn() {
+                        continue;
+                    }
                     let Some(Some(model)) = world.models.get(car.model) else {
                         continue;
                     };
@@ -61033,12 +65336,23 @@ fn main() {
                     else {
                         continue;
                     };
+                    let tint = traffic_tint(
+                        &mut traffic_look,
+                        &eye,
+                        (index, car, model),
+                        &car_lamps,
+                        &lighting_config.car_light,
+                    );
                     _vita2d_ortho_matrix = multiply_matrix(view_projection, car.matrix());
                     let (runs, skipped) =
                         draw_retained_car_part(&mut frame_refusals, mesh, textures, tint, &passes);
-                    draw_runs += runs;
+                    traffic_runs += runs;
                     skipped_runs += skipped;
                 }
+                nfsu2_set_tint_scale(1.0);
+                draw_runs += traffic_runs;
+                // With the cars, not in the pool's lap below.
+                lap!(pass_cost::Pass::Car, traffic_runs);
                 // The player's headlamps on the traffic (ours:
                 // the original's pool is projected on the world's
                 // instances alone, view 9): each car in the beam's reach
@@ -61189,9 +65503,9 @@ fn main() {
             // lit (N41), as the player's car below: drawn plain, then its own
             // light pass, specular and reflection of the one shared cube
             // (N23) over what they left in front, its worker's light per
-            // vertex. Until its first pass, and with the row off, in one
-            // colour a car, its own harmonic toward the eye through its paint
-            // (ours: S10's cheaper car light).
+            // vertex. Until its first pass at any level, in one colour a
+            // group of faces, that pass at a few spots of the car (ours,
+            // `racer_colour`).
             let mut opponent_runs = 0;
             let mut opponent_skipped = 0;
             let mut opponent_light_runs = 0;
@@ -61206,11 +65520,23 @@ fn main() {
             let racer_envmap_scale = 4.0
                 * car_light::ENV_WEIGHT_SCALE
                 * settings.get(pause_menu::Key::CarReflectionStrength);
-            for (racer, placement) in opponents.iter().zip(&opponent_mvps) {
+            // One racer a frame at the most takes its colours.
+            let colours_turn = racer_colour::turn(
+                car_light_frame,
+                opponents
+                    .iter()
+                    .zip(&opponent_mvps)
+                    .map(|(racer, placement)| {
+                        let level = racer.view_levels(placement.as_ref()?).0;
+                        (racer.entrant.drive.is_some() && !racer.car.lit_at(level))
+                            .then(|| racer.car.colours.get())
+                    }),
+            );
+            for (index, (racer, placement)) in opponents.iter().zip(&opponent_mvps).enumerate() {
                 let Some(placement) = placement else {
                     continue;
                 };
-                let (level, _) = racer.main_levels(placement);
+                let (level, wheel_level) = racer.view_levels(placement);
                 if racer.car.lit_at(level) {
                     nfsu2_set_tint_scale(1.0);
                     // The car in one pass (item 62, A6): each solid part with
@@ -61327,49 +65653,63 @@ fn main() {
                     }
                     continue;
                 }
-                nfsu2_set_tint_scale(2.0);
-                let tint = racer.entrant.drive.as_ref().map_or(white, |drive| {
+                // Until the car's first pass, in one colour a group of
+                // faces, taken as the pass will light them (`racer_colour`).
+                nfsu2_set_tint_scale(racer_colour::MOST);
+                if let Some(drive) = racer
+                    .entrant
+                    .drive
+                    .as_ref()
+                    .filter(|_| colours_turn == Some(index))
+                {
                     let pose = drive.pose();
-                    let frame = car_light::Frame {
-                        forward: pose.axes[0],
-                        left: pose.axes[1],
-                        up: pose.axes[2],
+                    let pose = racer_look::Pose {
+                        origin: pose.origin,
+                        axes: pose.axes,
                     };
-                    let harmonic = car_light::car_harmonic_scaled(
+                    let (harmonic, eye) = racer_look::light_inputs(
                         &opponent_camera,
-                        &frame,
-                        pose.origin,
+                        camera.eye,
+                        &pose,
                         &car_lamps,
                         &lighting_config.car_light,
                     );
-                    let toward = frame.to_local([
-                        camera.eye[0] - pose.origin[0],
-                        camera.eye[1] - pose.origin[1],
-                        camera.eye[2] - pose.origin[2],
-                    ]);
-                    let length =
-                        (toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2])
-                            .sqrt()
-                            .max(1e-3);
-                    let light = car_light::car_tint(
-                        &harmonic,
-                        toward.map(|v| v / length),
-                        &racer.car.paint,
-                    );
-                    let byte = |v: f32| (v * 0.5 * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba8(byte(light[0]), byte(light[1]), byte(light[2]), 255)
-                });
+                    let sky =
+                        sky_environment
+                            .as_ref()
+                            .filter(|_| reflection_shown)
+                            .map(|environment| car_light::EnvLookup {
+                                environment,
+                                turn: pose.axes,
+                                strength: settings.get(pause_menu::Key::CarReflectionStrength),
+                            });
+                    let specular = lighting_config.car_light.specular;
+                    let colours = racer
+                        .car
+                        .spots
+                        .colours(&harmonic, eye, specular, sky.as_ref());
+                    racer
+                        .car
+                        .colours
+                        .set(racer_colour::Held::taken(car_light_frame, colours));
+                }
+                let [skin, rest, wheels, windows] =
+                    racer.car.colours.get().colours().map(|colour| {
+                        car_light::rgba8(colour.map(|v| v / racer_colour::MOST), 1.0)
+                    });
+                let wheel = racer.car.level_parts(wheel_level).wheel;
                 for passes in [
                     &[RetainedPass::Opaque, RetainedPass::Cutout][..],
                     &[RetainedPass::Blend][..],
                 ] {
                     for (world, matrix) in racer.parts(placement, passes.len() == 2) {
                         _vita2d_ortho_matrix = matrix;
-                        let (runs, skipped) = draw_retained_car_part(
+                        let is_wheel = wheel.is_some_and(|wheel| std::ptr::eq(wheel, world));
+                        let (runs, skipped) = draw_unlit_racer_part(
                             &mut frame_refusals,
                             world,
-                            &racer.car.gpu_textures,
-                            tint,
+                            &racer.car,
+                            [skin, if is_wheel { wheels } else { rest }, windows],
                             passes,
                         );
                         opponent_runs += runs;
@@ -61381,7 +65721,7 @@ fn main() {
                         &mut frame_refusals,
                         decals,
                         &racer.car.gpu_textures,
-                        tint,
+                        rest,
                         placement.body,
                     );
                     opponent_runs += runs;
@@ -61654,6 +65994,26 @@ fn main() {
                 lap!(pass_cost::Pass::Car, car_runs);
             }
 
+            // The car the lot's platform is taking away, beside the one it
+            // brings (item 70), as the showroom's cars draw.
+            if let (Some(parts), Some(car)) = (
+                lot_leaving_parts.as_ref(),
+                lot_leaving
+                    .as_ref()
+                    .and_then(|leaving| leaving.car.as_ref().or(lot_held_car.as_ref())),
+            ) {
+                sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
+                sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
+                draw_standing_car(
+                    &mut frame_refusals,
+                    car,
+                    parts,
+                    vita_world_view_projection_matrix(camera),
+                    lighting_config,
+                    &mut light_spans,
+                );
+            }
+
             // Alpha-cut foliage, grates and fences are drawn after the opaque
             // world and car so their clear texels cannot occlude the road or a
             // building: libvita2d's stock texture shader blends alpha but does
@@ -61710,15 +66070,30 @@ fn main() {
             );
             TRANSLUCENT_FOG.set(None);
             if let Some(view) = garage.as_ref() {
-                _vita2d_ortho_matrix = multiply_matrix(
+                let set_matrix = multiply_matrix(
                     vita_world_view_projection_matrix(camera),
                     translation_matrix(view.origin),
                 );
+                _vita2d_ortho_matrix = set_matrix;
                 for pass in [RetainedPass::Cutout, RetainedPass::Blend] {
                     // The set's blend-2 materials added, writing no depth,
                     // as the original's (`begin_set_added`).
                     if pass == RetainedPass::Blend {
                         begin_set_added(world_lighting);
+                    }
+                    if let Some(turning) = view.turning.as_ref() {
+                        let (runs, skipped) = turning.draw(
+                            &mut frame_refusals,
+                            set_matrix,
+                            &view.textures,
+                            world_tint,
+                            Some(pass),
+                            world_lighting,
+                            dev_view,
+                            &mut light_spans,
+                        );
+                        draw_runs += runs;
+                        skipped_runs += skipped;
                     }
                     let (runs, skipped) = draw_retained_world(
                         &mut frame_refusals,
@@ -61776,7 +66151,7 @@ fn main() {
                         let texture = visual.world.batches.get(index)?.texture?;
                         visual.textures.get(texture)
                     })
-                    .is_some_and(|texture| world_semantics::translucent_texture(texture.hash))
+                    .is_some_and(|texture| texture.translucent)
             };
             let pool_late =
                 |entry: &(usize, usize)| translucent_fog.is_some() && translucent_entry(entry);
@@ -61914,7 +66289,7 @@ fn main() {
             let (effect_runs, effect_skipped) = draw_resident_pass(
                 &mut frame_refusals,
                 &resident_records,
-                &visible_per_record,
+                &visible_blend,
                 emissive_tint(lighting_config),
                 RetainedPass::Blend,
                 None,
@@ -61975,11 +66350,32 @@ fn main() {
                 skipped_runs += rain_skipped;
                 lap!(pass_cost::Pass::Rain, rain_runs);
             }
+            // The city's glow in the sky (item 215, `0x5C7470`): after the
+            // world, before the post effects, in the world alone; the
+            // depth's writes are off since the effects.
+            let world_matrix = _vita2d_ortho_matrix;
+            let horizon_fog_drawn = settings.on(pause_menu::Key::HorizonFog)
+                && !studio
+                && !dev_view.tints_world()
+                && horizon_fog.step(
+                    camera.eye,
+                    camera.forward,
+                    &world_matrix,
+                    [SCREEN_W, SCREEN_H],
+                );
+            horizon_fog_wanted = horizon_fog_drawn;
+            if horizon_fog_drawn && frame_hold.horizon_fog() {
+                let drawn = draw_horizon_fog(&mut frame_refusals, &horizon_fog, pool_slice_end);
+                draw_runs += usize::from(drawn);
+                skipped_runs += usize::from(!drawn);
+                lap!(pass_cost::Pass::HorizonFog, usize::from(drawn));
+            }
             // Over Bright (item 57, `bloom`): the world's scene ends with its
             // depth stored, the chain reads what it drew, and the display's
             // scene begins again with the depth loaded. The glow is added
             // there, and the coronas after it: in the original they are in
-            // the light trails' target, which the bright pass never reads.
+            // the light trails' target, which the bright pass never reads, and
+            // so they are here with that row on (`trails_drawn`).
             // Depth of Field's depth (N86): the gathered draws again into the
             // frame's alpha, after the scene's last reader of it.
             let depth_draws = DEPTH_DRAWS.with(|draws| draws.borrow_mut().take());
@@ -61990,6 +66386,23 @@ fn main() {
                 draw_runs += runs;
                 skipped_runs += skipped;
             }
+            // The coronas for the trails' target (item 215): their depths'
+            // codes into the frame's alpha, whose readers in this scene are
+            // done. Refused, they are drawn on the frame below.
+            let trail_rates = light_trails::Rates::over(raw_frame_seconds, bloom_last_frame);
+            let trails_staged = trails_frame
+                && stage_trails(
+                    &mut frame_refusals,
+                    &flare_textures,
+                    &mut flare_quads,
+                    camera,
+                    trail_rates.gain,
+                    pool_slice_end,
+                );
+            if trails_frame {
+                lap!(pass_cost::Pass::LightTrails, 2 * usize::from(trails_staged));
+            }
+            let mut trails_drawn = false;
             if break_frame {
                 nfsu2_end_lean();
                 vita2d_end_drawing();
@@ -62013,6 +66426,9 @@ fn main() {
                         level.brightness,
                         level.shader_cutoff as f32,
                     );
+                }
+                if trails_frame {
+                    params = params.timed(trail_rates.fade, trail_rates.gain);
                 }
                 let params = params.to_array();
                 // The filter first (`0x5CB9E5`): Over Bright's chain reads its
@@ -62038,9 +66454,13 @@ fn main() {
                 };
                 let bloom_code = if bloom_frame {
                     nfsu2_bloom_run(params.as_ptr())
+                } else if trails_frame {
+                    nfsu2_trails_run(params.as_ptr())
                 } else {
                     0
                 };
+                nfsu2_trails_drop();
+                trails_drawn = trails_staged && bloom_code >= 0;
                 // The rain's drops read a copy of the frame taken here.
                 let snapshot_code = if drops_frame {
                     nfsu2_drops_snapshot()
@@ -62107,7 +66527,7 @@ fn main() {
                     (true, code, _) => code,
                     _ => 0,
                 };
-                let composite_code = if bloom_frame {
+                let composite_code = if bloom_frame || trails_frame {
                     nfsu2_bloom_composite()
                 } else {
                     0
@@ -62149,7 +66569,7 @@ fn main() {
                 lap!(
                     pass_cost::Pass::Bloom,
                     if !bloom_frame {
-                        2
+                        2 + usize::from(trails_frame)
                     } else if nfsu2_bloom_five_active() != 0 {
                         BLOOM_FIVE_DRAWS
                     } else {
@@ -62157,15 +66577,19 @@ fn main() {
                     }
                 );
             }
-            bloom_last_frame = bloom_frame;
+            bloom_last_frame = bloom_frame || trails_frame;
             vita2d_set_blend_mode_add(1);
-            let (flare_runs, flare_skipped) = draw_flares(
-                &mut frame_refusals,
-                &flare_textures,
-                &mut flare_quads,
-                camera,
-                pool_slice_end,
-            );
+            let (flare_runs, flare_skipped) = if trails_drawn {
+                (0, 0)
+            } else {
+                draw_flares(
+                    &mut frame_refusals,
+                    &flare_textures,
+                    &mut flare_quads,
+                    camera,
+                    pool_slice_end,
+                )
+            };
             vita2d_set_blend_mode_add(0);
             nfsu2_set_tint_scale(1.0);
             draw_runs += flare_runs;
@@ -62225,32 +66649,35 @@ fn main() {
                 ),
             );
             // The rearview mirror's quad (`0x5CBF40`), after the world and
-            // before the HUD, its picture reversed; opaque (ours).
+            // before the HUD, its picture reversed, blended by its shape.
             if mirror_drawn {
                 draw_mirror_quad(
                     &mut frame_refusals,
                     nfsu2_mirror_texture(),
                     &rearview::quad([SCREEN_W, SCREEN_H]),
+                    mirror_shaped,
                     pool_slice_end,
                 );
             }
 
-            let hud_textures = resident_records
-                .iter()
-                .filter_map(|resident| resident.visual.as_ref())
-                .flat_map(|visual| visual.textures.iter().cloned())
-                .collect::<Vec<_>>();
-            let (texture_status, texture_ready) = texture_pipeline_hud(&hud_textures);
-            let here_name = resident_records
-                .iter()
-                .find(|resident| resident.record == current_target_record)
-                .map(|resident| resident.name.as_str())
-                .unwrap_or("----");
-
             let full_status = settings.get(pause_menu::Key::StatusLines) >= 0.5;
             if !full_status {
                 draw_text(font, 18, 25, green, 0.66, &format!("{measured_fps:.1} FPS"));
+                // A LAN race's connection beside it (`ConnectionMark`).
+                if !lan_mark.text.is_empty() {
+                    let color = match lan_mark.connection {
+                        lan_bridge::Connection::Good => green,
+                        lan_bridge::Connection::Fair => yellow,
+                        lan_bridge::Connection::Bad => rgba8(230, 80, 70, 255),
+                    };
+                    draw_text(font, lan_mark_x, 25, color, 0.66, &lan_mark.text);
+                }
             } else {
+                let here_name = resident_records
+                    .iter()
+                    .find(|resident| resident.record == current_target_record)
+                    .map(|resident| resident.name.as_str())
+                    .unwrap_or("----");
                 draw_text(
                     font,
                     18,
@@ -62258,9 +66685,11 @@ fn main() {
                     green,
                     0.66,
                     &format!(
-                        "{}  {:.1} FPS  {}  {}  LOG:{}{}  {}",
+                        "{}  {:.1} FPS  {}{}{}  {}  LOG:{}{}  {}",
                         here_name,
                         measured_fps,
+                        lan_mark.text,
+                        if lan_mark.text.is_empty() { "" } else { "  " },
                         camera_mode.label(),
                         if dev_view == DevView::Off {
                             "RET"
@@ -62293,8 +66722,8 @@ fn main() {
                     }
                 }
                 // A career race's finish (N4c): the place and what it pays,
-                // until the way back (ours: the original's results screens
-                // are not built).
+                // from the line until the results pages open
+                // (`race_results`). Ours.
                 if let (Some(place), Some(race), None) =
                     (career_place, career_race.as_ref(), post_race)
                 {
@@ -62326,6 +66755,12 @@ fn main() {
             }
 
             if full_status {
+                let (texture_status, texture_ready) = texture_pipeline_hud(
+                    resident_records
+                        .iter()
+                        .filter_map(|resident| resident.visual.as_ref())
+                        .flat_map(|visual| visual.textures.iter().map(|texture| &**texture)),
+                );
                 draw_text(
                     font,
                     690,
@@ -62373,7 +66808,16 @@ fn main() {
                 .as_ref()
                 .map_or(0.0, |fitted| fitted.amount(car_upgrades::Category::Turbo));
             let turbo_peak = *turbo_peaks
-                .entry((player.name.clone(), (turbo_amount * 1000.0).round() as i32))
+                .entry((
+                    player.name.clone(),
+                    (turbo_amount * 1000.0).round() as i32,
+                    performance_fitted
+                        .as_ref()
+                        .is_some_and(|fitted| fitted.unique[4]),
+                    // The profile the car is built with, a test run's its
+                    // own.
+                    performance_fitted.as_ref().and_then(|fitted| fitted.tuning),
+                ))
                 .or_insert_with(|| {
                     let peak = || -> Option<f32> {
                         let globalb = globalb_bundle.as_deref()?;
@@ -62405,8 +66849,11 @@ fn main() {
                 if frozen { 0.0 } else { frame_seconds },
             );
             let turbo_boost = turbo_spool.boost();
+            // Options > Gauges off leaves a drag its place and its test
+            // run's panel, features of their own (`0x200`, `0x800`).
+            let gauges_on = settings.on(pause_menu::Key::Gauges);
             let hud_drawn = match hud_package.filter(|_| {
-                settings.on(pause_menu::Key::Gauges)
+                (gauges_on || test_mode == Some(test_track::Mode::Drag))
                     && !hud_hold
                     && !pause_menu_open
                     && hud_mask.shows(hud_mask::GAUGES)
@@ -62458,6 +66905,16 @@ fn main() {
                     if pulse.is_none() {
                         drag_pulse_since = None;
                     }
+                    // The red line blinks after a poor change while the revs
+                    // stay past it and "OverRev" is not up (`0x4C7090`).
+                    let over = vehicle.drive_train.quality < 0.0
+                        && !matches!(drag_message, Some((drag_rules::Message::OverRev, _)))
+                        && rpm > vehicle_config.red_line_rpm;
+                    drag_redline_since = over.then(|| {
+                        drag_redline_since
+                            .filter(|&at| at <= test_hud_clock)
+                            .unwrap_or(test_hud_clock)
+                    });
                     let gauges = feng::hud::DragGauges {
                         rpm,
                         limiter: vehicle_config.limiter_rpm,
@@ -62484,6 +66941,7 @@ fn main() {
                         // Position on, and more than one racer in all, so
                         // not a test run's.
                         position: (settings.on(pause_menu::Key::RacePosition)
+                            && hud_mask.shows(hud_mask::RACE_POSITION)
                             && standings.racers() > 1)
                             .then(|| (standings.place(0), standings.racers() as u32)),
                         race_time: test_race.lap_clock(),
@@ -62497,12 +66955,18 @@ fn main() {
                             .map_or(256.0, |texture| texture.height as f32),
                         message: drag_message
                             .map(|(message, at)| (message.key(), (test_hud_clock - at) * 1000.0)),
+                        redline_blink: drag_redline_since.map(|at| (test_hud_clock - at) * 1000.0),
+                        clock: feng::hud::loop_clock(run_clock.elapsed()),
                     };
                     let mut changes = feng::hud::drag_changes(&gauges, package, &strings);
                     // A test run's panel and notices (N78, `test_panel`),
                     // at the right where the position sits and at the centre.
                     let panel = test_setup.is_some_and(|setup| !setup.career);
-                    let mut groups = feng::hud::drag_groups(&gauges).to_vec();
+                    let mut groups = if gauges_on {
+                        feng::hud::drag_groups(&gauges).to_vec()
+                    } else {
+                        vec![(feng::hud::drag_place(&gauges), feng::canvas::Anchor::Right)]
+                    };
                     if panel {
                         let rows = test_panel::drag_panel(
                             &test_drag,
@@ -62567,13 +67031,18 @@ fn main() {
                         gear,
                         clutch_in: vehicle.drive_train.clutch_in(),
                         turbo: has_turbo.then_some(turbo_boost),
-                        nitrous: (nitrous.setup().capacity > 0.0).then(|| nitrous.fill()),
+                        // None in a drift's or Street X's countdown.
+                        nitrous: (nitrous.setup().capacity > 0.0
+                            && hud_mask.shows(hud_mask::NITROUS))
+                        .then(|| nitrous.fill()),
                         hud_index: hud_shown,
                         tints: hud_tints,
                         shift: None,
                         // A drift test run's angle (`0x4DA590`), the car's
                         // heading in the 16-bit circle against its travel.
-                        drift_angle: (test_mode == Some(test_track::Mode::Drift)).then(|| {
+                        drift_angle: (test_mode == Some(test_track::Mode::Drift)
+                            && hud_mask.shows(hud_mask::DRIFT))
+                        .then(|| {
                             let turn = vehicle.heading.rem_euclid(std::f32::consts::TAU)
                                 / std::f32::consts::TAU
                                 * 65536.0;
@@ -62584,6 +67053,7 @@ fn main() {
                                 gear,
                             )
                         }),
+                        clock: feng::hud::loop_clock(run_clock.elapsed()),
                     };
                     // The shift light (`0x4C6B08`): the gear's change-up
                     // point, the gearbox's table (`car_driveline::shift_map`,
@@ -62603,7 +67073,12 @@ fn main() {
                             .map(|point| (point * car_driveline::RAD_S_TO_RPM, class)),
                         ..gauges
                     };
-                    let changes = feng::hud::changes(&gauges, &strings);
+                    let mut changes = feng::hud::changes(&gauges, &strings);
+                    if test_mode == Some(test_track::Mode::Drift)
+                        && !hud_mask.shows(hud_mask::DRIFT)
+                    {
+                        feng::hud::hide_drift_angle(&mut changes);
+                    }
                     let quads =
                         screen_quads(&help_screen, package, &changes, &front_end.fonts, &strings);
                     let (runs, skipped) = clear_frame_alpha(&mut frame_refusals, pool_slice_end);
@@ -62628,12 +67103,18 @@ fn main() {
             // `GPS_Search_Group`): the satellite and "Searching Connection"
             // while it looks, with "Unable to contact satellite" or "Unable
             // to find a path" after a failure while it looks again; hidden
-            // once it guides.
+            // once it guides. The minimap's own feature holds it
+            // (`0x4F73E0`, bit `0x1`): none with the map off.
             if let (Some(package), Some(guide)) = (front_end.hud.as_ref(), guidance.as_ref()) {
                 if guide.mode < 3
                     && !pause_menu_open
                     && garage.is_none()
-                    && hud_mask.shows(hud_mask::BANK)
+                    && hud_mask.shows(hud_mask::TRACK_MAP)
+                    && hud_options::map_mode(
+                        settings.get(pause_menu::Key::MapMode),
+                        settings.get(pause_menu::Key::RaceMapMode),
+                        test_setup.is_some() || outrun.is_some(),
+                    ) != hud_options::MapMode::Off
                 {
                     let mut changes = feng::Changes::default();
                     changes.only =
@@ -62647,6 +67128,14 @@ fn main() {
                     };
                     error.hidden = Some(message.is_none());
                     error.text = message.map(str::to_string);
+                    // The rings round the car and the failure's words run
+                    // their loops (`Init`'s chains).
+                    let clock = feng::hud::loop_clock(run_clock.elapsed());
+                    error.script = Some((feng::feng_hash("ANIMATE"), clock));
+                    for ring in minimap::TARGET_RINGS {
+                        changes.by_hash.entry(ring).or_default().script =
+                            Some((feng::feng_hash("PULSE"), clock));
+                    }
                     let quads =
                         screen_quads(&help_screen, package, &changes, &front_end.fonts, &strings);
                     let (runs, skipped) = draw_front_end_at(
@@ -62712,12 +67201,16 @@ fn main() {
             outrun_prompt_at =
                 outrun_hud::notice::re_post(outrun_prompt_at, engage_shown, encounter_clock as f32);
             // The widget's sounds as its notice shows and a second on
-            // (`0x4AB9F0`), while the HUD runs it.
+            // (`0x4AB9F0`), while the HUD runs it. The widget is on
+            // whenever no race runs (`0x5EA8E0`) and the outrun's bar while
+            // one does (`0x5F349F`): Options > Gauges hides neither, only
+            // the gauges, the nitrous, a drag's heat and a drift's angle
+            // and points (`0x5F32A0`).
             if !pause_menu_open
                 && replay_view.is_none()
                 && garage.is_none()
                 && cutscene.is_none()
-                && settings.on(pause_menu::Key::Gauges)
+                && outrun.is_none()
             {
                 let shown = engage_notice
                     .map(|(kind, at)| (kind, (notice_now - at) as f32))
@@ -62742,11 +67235,11 @@ fn main() {
                     && hud_mask.shows(hud_mask::EVENT_INDICATOR)
                     && test_setup.is_none()
                     && career_race.is_none()
+                    && outrun.is_none()
                     && !pause_menu_open
                     && garage.is_none()
                     && cutscene.is_none()
                     && sms.is_none()
-                    && settings.on(pause_menu::Key::Gauges)
                 {
                     let ticks = (boot_started.elapsed().as_secs_f64()
                         * f64::from(objective_queue::TICKS_PER_SECOND))
@@ -62785,7 +67278,6 @@ fn main() {
                     && hud_mask.shows(hud_mask::EVENT_INDICATOR)
                     && garage.is_none()
                     && cutscene.is_none()
-                    && settings.on(pause_menu::Key::Gauges)
                 {
                     let changes =
                         outrun_hud::prompt_changes((encounter_clock as f32 - at).max(0.0) * 1000.0);
@@ -62816,7 +67308,7 @@ fn main() {
                     && replay_view.is_none()
                     && garage.is_none()
                     && cutscene.is_none()
-                    && settings.on(pause_menu::Key::Gauges)
+                    && outrun.is_none()
                 {
                     let changes =
                         outrun_hud::notice_changes(kind, ((notice_now - at) * 1000.0) as f32);
@@ -62865,7 +67357,6 @@ fn main() {
                     && sms.is_none()
                     && status.is_none()
                     && mag_question.is_none()
-                    && settings.on(pause_menu::Key::Gauges)
                 {
                     let changes = tutorial_pulse
                         .and_then(|(seconds, length)| outrun_hud::pulse_changes(seconds, length))
@@ -62890,7 +67381,6 @@ fn main() {
                     && hud_mask.shows(hud_mask::GETAWAY)
                     && garage.is_none()
                     && cutscene.is_none()
-                    && settings.on(pause_menu::Key::Gauges)
                 {
                     let width = front_end
                         .textures
@@ -62950,12 +67440,15 @@ fn main() {
             // The bank at the top right in free roam (N42, `HUD_SingleRace`
             // of `InGameFreeRoam.bun`): `Cash_header`'s "Bank:" and
             // `CASH_DATA` the career's bank, `%$d`; `0x600090`'s bit
-            // `0x80000`, off in a race and under the menus.
+            // `0x80000`, off in a race and under the menus. No option asks
+            // for it (`0x6004F4..0x600506`: the career's session with no
+            // race, so not a Free Run or an outrun) nor for the task's
+            // countdown (`0x6004C9`).
             let free_roam_hud = test_setup.is_none()
+                && career_free_roam
                 && !pause_menu_open
                 && garage.is_none()
-                && cutscene.is_none()
-                && settings.on(pause_menu::Key::Gauges);
+                && cutscene.is_none();
             // While a task runs the bank gives its place to the countdown
             // (`0x4A9EF0` on `0x501680`; `magazine_task::countdown`).
             let bank_visible = free_roam_hud
@@ -62993,8 +67486,9 @@ fn main() {
                     let mut changes = feng::Changes::default();
                     changes.only = Some([BANK_GROUP].into_iter().collect());
                     changes.by_hash.entry(BANK_GROUP).or_default().hidden = Some(false);
-                    changes.by_hash.entry(BANK_DATA).or_default().text =
-                        Some(feng::money(bank_balance));
+                    let data = changes.by_hash.entry(BANK_DATA).or_default();
+                    data.text = Some(feng::money(bank_balance));
+                    data.script = cash_hud.flash(run_seconds).map(|ms| (cash_hud::FLASH, ms));
                     let quads =
                         screen_quads(&help_screen, package, &changes, &front_end.fonts, &strings);
                     let (runs, skipped) = draw_front_end_at(
@@ -63035,12 +67529,61 @@ fn main() {
                 }
             }
 
+            // The neighbourhood's name (`hud_lines`), on the map's bit
+            // (Explore Map Mode, `0x5EA8E0`), and a shoot's reward; a
+            // shop's, a shoot's or a race's return builds the HUD anew.
+            if garage.is_some() || shoot.is_some() || test_setup.is_some() {
+                region_name = hud_lines::RegionName::default();
+            }
+            let lines_visible = career_mode
+                && test_setup.is_none()
+                && !pause_menu_open
+                && !hud_hold
+                && garage.is_none();
+            let region_visible = lines_visible
+                && hud_mask.shows(hud_mask::TRACK_MAP)
+                && hud_options::map_mode(
+                    settings.get(pause_menu::Key::MapMode),
+                    settings.get(pause_menu::Key::RaceMapMode),
+                    false,
+                ) != hud_options::MapMode::Off;
+            if region_name.update(region_visible, district_car.key, run_seconds, &strings) {
+                runlog.event("region_name", strings.resolve(district_car.key));
+            }
+            let reward_visible = lines_visible && hud_mask.shows(hud_mask::SHOOT_REWARD);
+            if shoot_reward.update(reward_visible, run_seconds, &strings, language::current()) {
+                runlog.event("shoot_reward", "the line shown");
+            }
+            if let Some(package) = front_end.hud.as_ref() {
+                for changes in [
+                    region_name.changes(run_seconds).filter(|_| region_visible),
+                    shoot_reward.changes(run_seconds).filter(|_| reward_visible),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let quads =
+                        screen_quads(&help_screen, package, &changes, &front_end.fonts, &strings);
+                    let (runs, skipped) = draw_front_end_at(
+                        &mut frame_refusals,
+                        &front_end,
+                        &quads,
+                        pool_slice_end,
+                        feng::canvas::Anchor::Centre,
+                    );
+                    draw_runs += runs;
+                    skipped_runs += skipped;
+                }
+            }
+
             // A style moment's points and name at the right (N47,
             // `HUD_SingleRace`'s `SP_Trick_Point` and `SP_Trick_Type`, R3's
             // `0x4AB780`): Options > Score, free roam and the races but a
             // drift, whose own HUD scores.
             if let Some(package) = front_end.hud.as_ref() {
-                if (trick_hud.kind_shown || trick_hud.point_shown)
+                // Options > Gauges takes the glow with the arc (`0x4DA8DC`).
+                let glow = style_glow.filter(|_| settings.on(pause_menu::Key::Gauges));
+                if (trick_hud.kind_shown || trick_hud.point_shown || glow.is_some())
                     && settings.on(pause_menu::Key::Score)
                     && hud_mask.shows(hud_mask::SCORES)
                     && style_mode != car_style::Mode::Drift
@@ -63049,7 +67592,18 @@ fn main() {
                     && cutscene.is_none()
                 {
                     let mut changes = feng::Changes::default();
-                    changes.only = Some([car_style::TRICK_POINT, car_style::TRICK_TYPE].into());
+                    changes.only = Some(
+                        [
+                            car_style::TRICK_POINT,
+                            car_style::TRICK_TYPE,
+                            car_style::GLOW_OBJECT,
+                        ]
+                        .into(),
+                    );
+                    let object = changes.by_hash.entry(car_style::GLOW_OBJECT).or_default();
+                    object.hidden = Some(glow.is_none());
+                    object.script = glow
+                        .map(|script| (script.hash, (style_clock - script.at).max(0.0) * 1000.0));
                     let kind_text = strings.get(trick_hud.kind_hash).map(str::to_string);
                     for (hash, shown, script, text) in [
                         (
@@ -63100,7 +67654,9 @@ fn main() {
                     let lap_info = settings.on(pause_menu::Key::LapInfo);
                     let view = race_hud::View {
                         countdown: test_countdown.filter(|countdown| countdown.display() != 0),
-                        laps: (!race_hud::shows_completed(setup.track, setup.sprint()))
+                        // Nor an outrun's (`0x4AA1B0`, race kind 7).
+                        laps: (!race_hud::shows_completed(setup.track, setup.sprint())
+                            && !lan_outruns)
                             .then(|| (test_race.lap_shown(setup), setup.laps)),
                         // A sprint's or a downhill drift's share of its
                         // route (`0x4AA1B0`'s "Completed"), the player's
@@ -63111,19 +67667,26 @@ fn main() {
                         // As the board below is drawn.
                         leaderboard: (setup.mode == test_track::Mode::Drift
                             || !opponents.is_empty())
+                            && !lan_outruns
                             && settings.on(pause_menu::Key::Leaderboard),
                         lap_time: test_board.shown(test_hud_clock, test_race.lap_clock()),
                         notice: test_board
                             .notice(test_hud_clock)
                             .filter(|_| lap_info && hud_mask.shows(hud_mask::LAP_INFO)),
-                        // A Lap KO's racers those still in (`0x4EBB10`).
-                        position: (
-                            standings.place(0),
-                            race_knockout::shown_racers(
-                                race_kind,
-                                standings.racers() as u32,
-                                standings.results(),
-                            ),
+                        // A Lap KO's racers those still in (`0x4EBB10`),
+                        // and an outrun's.
+                        position: lan_outrun_race.as_ref().map_or_else(
+                            || {
+                                (
+                                    standings.place(0),
+                                    race_knockout::shown_racers(
+                                        race_kind,
+                                        standings.racers() as u32,
+                                        standings.results(),
+                                    ),
+                                )
+                            },
+                            |race| race.place,
                         ),
                         // The live stats panel (`0x5F34C0`'s feature
                         // `0x800`, N3): the tuning's test runs alone
@@ -63142,6 +67705,11 @@ fn main() {
                                 best_lap: test_race.best_seconds(),
                                 current_g: test_g.current,
                                 maximum_g: test_g.maximum,
+                                heading: if setup.mode == test_track::Mode::StreetX {
+                                    race_hud::STREET_X_KEY
+                                } else {
+                                    race_hud::CIRCUIT_KEY
+                                },
                             }),
                         // The drift's own rows (N78, `0x4C9BE0..0x4C9C70`).
                         drift: (setup.mode == test_track::Mode::Drift && !setup.career).then(
@@ -63194,6 +67762,7 @@ fn main() {
                     // only while the mask holds it: Race Position off hides
                     // the count, the race's timer running on.
                     if drifting
+                        && lan_session.is_none()
                         && hurry.running()
                         && test_race.result.is_none()
                         && settings.on(pause_menu::Key::RacePosition)
@@ -63215,7 +67784,8 @@ fn main() {
                             feng::canvas::Anchor::Centre,
                         ));
                     }
-                    if drifting || !opponents.is_empty() {
+                    // No board in an outrun (`0x5F33B0`, race kind 7).
+                    if (drifting || !opponents.is_empty()) && !lan_outruns {
                         // The race's clock (`now - race+0x10` in `0x5F82D0`'s
                         // terms, its start 0): it runs on past the player's
                         // finish, so a finished racer's gap grows.
@@ -63272,10 +67842,8 @@ fn main() {
                                     score: if racer == 0 {
                                         drift.as_ref().map_or(0.0, |drift| drift.total())
                                     } else {
-                                        racer_drifts
-                                            .get(racer - 1)
-                                            .and_then(Option::as_ref)
-                                            .map_or(0.0, drift_score::Drift::total)
+                                        racer_total(&racer_drifts, racer - 1, &opponents[racer - 1])
+                                            as f32
                                     },
                                     live: true,
                                     ..race_board::Entry::default()
@@ -63378,10 +67946,24 @@ fn main() {
                             ));
                         }
                     }
-                    // A drift's points (`drift_score`, `0x4C85D0`), by side.
-                    if let Some(score) = drift_shown.filter(|_| hud_mask.shows(hud_mask::SCORES)) {
+                    // A drift's points (`drift_score`, `0x4C85D0`), by side:
+                    // the totals the points' feature (Options > Score but
+                    // in the tuning's run, `0x5F34C0`), the warning, comment
+                    // and running points the drift's (Options > Gauges,
+                    // `0x5F32A0`).
+                    let totals = (!setup.career || settings.on(pause_menu::Key::Score))
+                        && hud_mask.shows(hud_mask::SCORES);
+                    let running =
+                        settings.on(pause_menu::Key::Gauges) && hud_mask.shows(hud_mask::DRIFT);
+                    if let Some(score) = drift_shown.filter(|_| totals || running) {
                         let changes = feng::hud::drift_score_changes(&score, package, &strings);
                         for (objects, anchor) in feng::hud::drift_score_groups() {
+                            if !match anchor {
+                                feng::canvas::Anchor::Left => totals,
+                                _ => running,
+                            } {
+                                continue;
+                            }
                             parts.push((
                                 feng::Changes {
                                     only: Some(objects.into_iter().collect()),
@@ -63391,13 +67973,48 @@ fn main() {
                             ));
                         }
                     }
+                    // The online HUD (`lan_hud`): the messages, "%s
+                    // disconnected" and "Hurry!", and the seconds left once
+                    // a racer has finished, at the left, a drag's under its
+                    // centre as its package has them.
+                    if lan_session.is_some() {
+                        let anchor = if setup.mode == test_track::Mode::Drag {
+                            feng::canvas::Anchor::Centre
+                        } else {
+                            feng::canvas::Anchor::Left
+                        };
+                        if let Some(text) = lan_messages.shown(lan_clock_ms()) {
+                            let line = lan_hud::line(lan_race::HUD_LINE, text.to_string());
+                            parts.push((line, anchor));
+                        }
+                        if let Some(clock) = lan_hud::clock(&hurry, test_race.now()) {
+                            parts.push((clock, anchor));
+                        }
+                    }
                     // A drag lost (`0x4C7F00`): Blown engine! or Totaled!.
-                    if let Some(changes) = test_race.result.and_then(|code| {
+                    // `RACE_OVER`'s, so none in a tuning's run but a drag's.
+                    let race_over = hud_mask.shows(hud_mask::RACE_OVER);
+                    if let Some(changes) = test_race.result.filter(|_| race_over).and_then(|code| {
                         race_hud::race_over(code, test_hud_clock - test_result_at, &strings)
                     }) {
                         parts.push((changes, feng::canvas::Anchor::Centre));
+                    } else if let Some((code, ticks)) = test_race
+                        .result
+                        .zip(test_race.finished)
+                        .filter(|_| lan_outruns)
+                    {
+                        // An outrun won or lost, and its time (its results 6
+                        // and 7).
+                        let changes = race_hud::outrun_over(
+                            code == net_session::RESULT_WON,
+                            i64::from(ticks),
+                            None,
+                            test_hud_clock - test_result_at,
+                            &strings,
+                        );
+                        parts.push((changes, feng::canvas::Anchor::Centre));
                     } else if let Some((place, racers, ticks, points, at)) =
-                        finish_shown.filter(|_| test_race.result.is_none())
+                        finish_shown.filter(|_| race_over && test_race.result.is_none())
                     {
                         // A finish (N42): the place over "Your time:" or a
                         // drift's "Your score:", until the HUD goes.
@@ -63421,6 +68038,58 @@ fn main() {
                     {
                         parts.push((changes, feng::canvas::Anchor::Centre));
                     }
+                    // The names over the other players' cars, each laid out
+                    // once (`lan_hud::Tags`).
+                    let mut lan_timed = Instant::now();
+                    lan_tags.clear();
+                    if lan_look.racing && settings.on(pause_menu::Key::ShowPlayerNames) {
+                        let eye = lan_hud::Eye {
+                            matrix: vita_world_view_projection_matrix(camera),
+                            at: camera.eye,
+                            forward: camera.forward,
+                            screen: [SCREEN_W, SCREEN_H],
+                        };
+                        for racer in &opponents {
+                            let Some((lan, drive)) = racer.lan.zip(racer.entrant.drive.as_ref())
+                            else {
+                                continue;
+                            };
+                            let pose = drive.pose();
+                            let place = lan_hud::tag_place(&eye, pose.origin, pose.axes[2])
+                                .filter(|_| !drive.race_over);
+                            if let Some(place) = place {
+                                let name = &racer.entrant.driver;
+                                lan_tags.place(lan.slot, name, place, eye.screen, |changes| {
+                                    screen_quads(
+                                        &help_screen,
+                                        package,
+                                        changes,
+                                        &front_end.fonts,
+                                        &strings,
+                                    )
+                                    .to_vec()
+                                });
+                            }
+                        }
+                    }
+                    for (quads, anchor) in [
+                        (&lan_tags.left, feng::canvas::Anchor::Left),
+                        (&lan_tags.right, feng::canvas::Anchor::Right),
+                    ] {
+                        if quads.is_empty() {
+                            continue;
+                        }
+                        let (runs, skipped) = draw_front_end_at(
+                            &mut frame_refusals,
+                            &front_end,
+                            quads,
+                            pool_slice_end,
+                            anchor,
+                        );
+                        draw_runs += runs;
+                        skipped_runs += skipped;
+                    }
+                    lan_cost.lap(lan_cost::Part::Names, &mut lan_timed);
                     for (changes, anchor) in parts {
                         let quads = screen_quads(
                             &help_screen,
@@ -63445,15 +68114,21 @@ fn main() {
             // The replay screen (item 175, `UI_ReplayControl.fng`): its
             // transport, the bar and its marks, the lap and the time, and
             // the bottom band while a seek shows it; SELECT hides it whole
-            // but the band (ours: the original keeps its hint).
+            // but the band and a pressed icon's blink (ours: the original
+            // keeps its hint).
             if let (Some(view), Some(recording)) = (replay_view.as_ref(), replay_recording.as_ref())
             {
                 let name = replay::PACKAGE.to_ascii_lowercase();
-                if let Some(package) = front_end
-                    .post_race
-                    .get(&name)
-                    .filter(|_| !view.playback.transport.hidden || view.seek.band)
-                {
+                let replay_ms = run_clock.elapsed().as_secs_f32() * 1000.0;
+                let package = front_end.post_race.get(&name);
+                if let Some(package) = package {
+                    replay::lay_out_touch(package, &view.playback.transport);
+                }
+                if let Some(package) = package.filter(|_| {
+                    !view.playback.transport.hidden
+                        || view.seek.band
+                        || view.playback.blinks.running(replay_ms).next().is_some()
+                }) {
                     let screen = replay::Screen {
                         transport: view.playback.transport,
                         // A pending seek's time while it waits (`0xC98356BA`).
@@ -63477,8 +68152,9 @@ fn main() {
                         laps: test_setup
                             .as_ref()
                             .map_or(1, |setup| i32::from(setup.laps.max(1))),
-                        clock_ms: run_clock.elapsed().as_secs_f32() * 1000.0,
+                        clock_ms: replay_ms,
                         band: view.seek.band,
+                        blinks: view.playback.blinks,
                     };
                     let changes = replay::screen_changes(package, &screen);
                     let quads =
@@ -63495,9 +68171,40 @@ fn main() {
                 }
             }
 
+            // A LAN race's players while they load (`0x4BC300`).
+            if let Some((grid, package)) = lan_grid
+                .as_ref()
+                .filter(|_| lan_waiting && !lan_closed && !pause_menu_open)
+                .and_then(|grid| {
+                    let page = lan_screens::PRE_RACE.to_ascii_lowercase();
+                    Some((grid, front_end.post_race.get(&page)?))
+                })
+            {
+                let quads = screen_quads(
+                    &help_screen,
+                    package,
+                    &grid.changes(&strings),
+                    &front_end.fonts,
+                    &strings,
+                );
+                let (runs, skipped) = draw_front_end_at(
+                    &mut frame_refusals,
+                    &front_end,
+                    &quads,
+                    pool_slice_end,
+                    feng::canvas::Anchor::Centre,
+                );
+                draw_runs += runs;
+                skipped_runs += skipped;
+            }
+
             // The post-race pages (N4c, `race_results`) over the race: the
             // results, the reward, the menu; down while the race-end scene
             // loads (`0x4A46B0`, `ending_veil`).
+            if !post_race.is_some_and(|pages| pages.page == race_results::Page::Results) {
+                // Each opening of the results starts at the finish times.
+                post_race_column = race_results::TimeColumn::default();
+            }
             if let Some(asked) = post_race.filter(|_| !pause_menu_open && ending_veil.is_none()) {
                 // A question draws the menu on its row under the dialog.
                 let mut pages = asked;
@@ -63523,7 +68230,30 @@ fn main() {
                                         &strings,
                                     )
                                 }
-                                _ => race_results::results_changes(&post_race_rows, &strings),
+                                _ => match lan_page.as_ref() {
+                                    Some(page) => page.changes(&strings),
+                                    None => {
+                                        let mut changes = race_results::results_changes(
+                                            &post_race_rows,
+                                            &strings,
+                                        );
+                                        // Not in a drift nor a test run
+                                        // (`0x4E9B70..0x4E9B89`).
+                                        if test_setup.is_some_and(|setup| {
+                                            setup.career && setup.mode != test_track::Mode::Drift
+                                        }) {
+                                            post_race_column.step(frame_seconds);
+                                            if post_race_column.behind() {
+                                                race_results::behind_changes(
+                                                    &mut changes,
+                                                    &post_race_rows,
+                                                    &strings,
+                                                );
+                                            }
+                                        }
+                                        changes
+                                    }
+                                },
                             }
                         }
                         // A tournament's round (`0x4EA490`, `0x4EA570`): the
@@ -63531,18 +68261,24 @@ fn main() {
                         race_results::Page::TournResults => {
                             post_race_slide = feng::scroller::Slide::default();
                             post_race_slide_row = 0;
-                            race_results::tourn_results_changes(&post_race_rows)
+                            match lan_page.as_ref() {
+                                Some(page) => page.changes(&strings),
+                                None => race_results::tourn_results_changes(&post_race_rows),
+                            }
                         }
                         race_results::Page::TournStandings => {
                             post_race_slide = feng::scroller::Slide::default();
                             post_race_slide_row = 0;
                             let tournament = save_game.tournament.as_ref();
-                            race_results::standings_changes(
-                                &post_race_rows,
-                                &tournament.map(|t| t.points()).unwrap_or_default(),
-                                tournament.is_some_and(|t| t.round + 1 < t.rounds),
-                                &strings,
-                            )
+                            match lan_page.as_ref() {
+                                Some(page) => page.changes(&strings),
+                                None => race_results::standings_changes(
+                                    &post_race_rows,
+                                    &tournament.map(|t| t.points()).unwrap_or_default(),
+                                    tournament.is_some_and(|t| t.round + 1 < t.rounds),
+                                    &strings,
+                                ),
+                            }
                         }
                         race_results::Page::Reward => {
                             post_race_slide = feng::scroller::Slide::default();
@@ -63559,7 +68295,8 @@ fn main() {
                             // The intro's text is the package's own (N37).
                             feng::Changes::default()
                         }
-                        race_results::Page::Sponsor(at) | race_results::Page::Confirm(at) => {
+                        race_results::Page::Sponsor(at)
+                        | race_results::Page::Confirm { at, .. } => {
                             match post_race_offer.as_ref() {
                                 Some(offer) => {
                                     let target = sponsor_pages::slide_target(package, at);
@@ -63641,6 +68378,56 @@ fn main() {
                     );
                     draw_runs += runs;
                     skipped_runs += skipped;
+                    if let Some(page) = lan_page.as_ref() {
+                        help_screen.set(help_screen.get() | page.help_bits());
+                    }
+                    // The host's restart asked of a LAN race's client
+                    // (`0x4E97E0`'s dialog), over its page.
+                    if let Some(dialog) = lan_page
+                        .as_ref()
+                        .filter(|page| page.view.restart_asked)
+                        .and_then(|_| {
+                            front_end
+                                .post_race
+                                .get(&race_results::DIALOG.to_ascii_lowercase())
+                        })
+                    {
+                        let changes = lan_race::restart_dialog(
+                            run_clock.elapsed().as_secs_f32() * 1000.0,
+                            &strings,
+                        );
+                        // Each button its own key: the page has no focus for
+                        // a tap to move first.
+                        let key = |button: [u32; 2], action: pad_bindings::MenuAction| {
+                            button.map(|hash| (hash, action.button()))
+                        };
+                        let keys = [
+                            key(question_yes(), pad_bindings::MenuAction::Accept),
+                            key(question_no(), pad_bindings::MenuAction::Back),
+                        ];
+                        feng::touch_layout::set(
+                            dialog,
+                            feng::touch_layout::Rows::Keys {
+                                keys: fe_touch::hash_keys(dialog, &keys.concat()),
+                            },
+                        );
+                        let quads = screen_quads(
+                            &help_screen,
+                            dialog,
+                            &changes,
+                            &front_end.fonts,
+                            &strings,
+                        );
+                        let (runs, skipped) = draw_front_end_at(
+                            &mut frame_refusals,
+                            &front_end,
+                            &quads,
+                            pool_slice_end,
+                            feng::canvas::Anchor::Centre,
+                        );
+                        draw_runs += runs;
+                        skipped_runs += skipped;
+                    }
                     // The menu's question (`0x558790`): the dialog over the
                     // menu (ours: the menu is not dimmed, `0x96DDA9E6`
                     // being a message the static settle does not run).
@@ -63675,34 +68462,38 @@ fn main() {
                         skipped_runs += skipped;
                     }
                     // The sponsor's question (`0x4C14C0`, N37), over the
-                    // contract: the original's strings in the port's own
-                    // box, X Yes and CIRCLE No.
-                    if let (race_results::Page::Confirm(at), Some(offer)) =
-                        (pages.page, post_race_offer.as_ref())
-                    {
+                    // contract as the menu's over the menu.
+                    if let (race_results::Page::Confirm { at, yes }, Some(offer), Some(dialog)) = (
+                        pages.page,
+                        post_race_offer.as_ref(),
+                        front_end
+                            .post_race
+                            .get(&sponsor_pages::DIALOG.to_ascii_lowercase()),
+                    ) {
                         if let Some(row) = offer.rows.get(at) {
-                            // The port's own box has no package text to
-                            // stand in for a label a file lacks.
-                            let (yes, no) = sponsor_pages::answers(&strings);
-                            let (yes, no) = (yes.unwrap_or_default(), no.unwrap_or_default());
-                            draw_rectangle(0.0, 0.0, SCREEN_W, SCREEN_H, rgba8(0, 0, 0, 140));
-                            draw_rectangle(220.0, 190.0, 520.0, 150.0, rgba8(22, 29, 38, 250));
-                            draw_text(
-                                font,
-                                250,
-                                250,
-                                white,
-                                MENU_ITEM_SCALE,
-                                &sponsor_pages::question(&strings, row),
+                            let changes = sponsor_pages::question_changes(
+                                &strings,
+                                row,
+                                yes,
+                                run_clock.elapsed().as_secs_f32() * 1000.0,
                             );
-                            draw_text(
-                                font,
-                                250,
-                                310,
-                                yellow,
-                                FONT_SCALE,
-                                &bindings.menu_line(&format!("X {yes}   CIRCLE {no}")),
+                            two_buttons(dialog, !yes, true, &question_yes(), &question_no());
+                            let quads = screen_quads(
+                                &help_screen,
+                                dialog,
+                                &changes,
+                                &front_end.fonts,
+                                &strings,
                             );
+                            let (runs, skipped) = draw_front_end_at(
+                                &mut frame_refusals,
+                                &front_end,
+                                &quads,
+                                pool_slice_end,
+                                feng::canvas::Anchor::Centre,
+                            );
+                            draw_runs += runs;
+                            skipped_runs += skipped;
                         }
                     }
                 }
@@ -63888,7 +68679,7 @@ fn main() {
                                         first: *first,
                                         count: mailbox.list.len(),
                                         selected: mailbox.selection,
-                                        accept: true,
+                                        key: pad_bindings::MenuAction::Accept.button(),
                                     },
                                 );
                             }
@@ -64178,127 +68969,97 @@ fn main() {
                             std::f32::consts::FRAC_PI_2
                         },
                     };
-                    let north = view.north_on_screen();
-                    let rim = minimap::RADIUS + 2.0;
-                    // Each piece in the package's colour (FENG.md 4.5): the ring
-                    // at alpha 100, the north marker orange at 200, the car
-                    // green, and the shops (below) the safe house tinted by kind.
-                    let mut pieces = vec![
-                        (Some(map), view.fan(), white),
-                        (
-                            minimap_art[0].as_deref(),
-                            minimap::border(),
-                            rgba8(255, 255, 255, 100),
-                        ),
-                        (
-                            minimap_art[1].as_deref(),
-                            minimap::turned_quad(
-                                [
-                                    minimap::CENTRE[0] + rim * north.sin(),
-                                    minimap::CENTRE[1] - rim * north.cos(),
-                                ],
-                                [9.0, 4.5],
-                                north,
-                            )
-                            .to_vec(),
-                            rgba8(207, 128, 48, 200),
-                        ),
-                    ];
-                    // The shops' doors (`<KIND>INDICATOR_%d`), on the disc or
-                    // pinned at its rim.
+                    // The pieces as the package's depths order them
+                    // (`minimap`), each drawn as it is reached: the ring, the
+                    // filter's note, the map, the icons, the player's arrow,
+                    // the north marker, the GPS's target.
+                    let (_, hud_name) = race_hud_package(test_setup.map(|setup| setup.mode));
+                    // A race's map holds the map and the racers alone (run
+                    // 0140 mark 2, run 0147 mark 2), an outrun's the keys as
+                    // free roam left them (`0x607180` makes no new list).
+                    let racing = test_setup.is_some();
+                    if let Some(ring) = minimap_art[0].as_deref() {
+                        let (runs, skipped) = draw_screen_triangles(
+                            &mut frame_refusals,
+                            ring,
+                            &minimap::border(hud_name),
+                            rgba8(255, 255, 255, minimap::BORDER_ALPHA),
+                            pool_slice_end,
+                        );
+                        draw_runs += runs;
+                        skipped_runs += skipped;
+                    }
+                    // "Filter" while a category is crossed out on the World
+                    // Map (`0x4DA640`), none in an outrun, a race of kind 7
+                    // (`0x500B60`).
+                    if let Some(package) = front_end.hud.as_ref().filter(|_| {
+                        career_view.is_some()
+                            && !racing
+                            && outrun.is_none()
+                            && !save_game.map_hidden.is_empty()
+                    }) {
+                        let quads = screen_quads(
+                            &help_screen,
+                            package,
+                            &map_filter_note,
+                            &front_end.fonts,
+                            &strings,
+                        );
+                        let (runs, skipped) = draw_front_end_at(
+                            &mut frame_refusals,
+                            &front_end,
+                            &quads,
+                            pool_slice_end,
+                            feng::canvas::Anchor::Left,
+                        );
+                        draw_runs += runs;
+                        skipped_runs += skipped;
+                    }
+                    let mut piece =
+                        |texture: Option<&GpuTexture>, corners: &[[f32; 4]], tint: u32| {
+                            if let Some(texture) = texture {
+                                let (runs, skipped) = draw_screen_triangles(
+                                    &mut frame_refusals,
+                                    texture,
+                                    corners,
+                                    tint,
+                                    pool_slice_end,
+                                );
+                                draw_runs += runs;
+                                skipped_runs += skipped;
+                            }
+                        };
+                    piece(Some(map), &view.fan(), white);
                     let half = minimap::ICON_SIZE * 0.5;
                     // While the GPS runs only its place's keys show
                     // (`0x4CA6D0`, `0x529410`).
                     let gps_place = guidance.as_ref().map(|guide| guide.zone_hash);
-                    // A race's map holds the map, its route and the racers
-                    // alone (run 0140 mark 2, run 0147 mark 2).
-                    let racing = test_setup.is_some();
-                    for door in shop_doors.iter().filter(|_| !racing) {
-                        if gps_place.is_some_and(|zone| zone != door.zone.name_hash) {
-                            continue;
-                        }
-                        // A shop shows by its key, as on the World Map
-                        // (`0x4EC8C0` over `0x533310`'s keys, `0x533110`'s
-                        // shop branch: its stage, its discovery found, the
-                        // car lot alone before the first car; item 204, run
-                        // 0232's six of the city's doors).
-                        if career_view.as_ref().is_some_and(|shown| {
-                            !shown.keys.iter().any(|(key, _)| {
-                                matches!(key.owner, career::Owner::Shop(_))
-                                    && key.zone_hash == door.zone.name_hash
-                            })
-                        }) {
-                            continue;
-                        }
-                        if let Some([r, g, b]) = minimap::shop_tint(door.shop.kind) {
-                            pieces.push((
-                                minimap_art[3].as_deref(),
-                                minimap::turned_quad(
-                                    view.icon_at(door.zone.centre),
-                                    [half, half],
-                                    0.0,
-                                )
-                                .to_vec(),
-                                rgba8(r, g, b, 255),
-                            ));
-                        }
-                    }
-                    // The career's races, messages and special places
-                    // (`career`): each key's indicator (`0x4AC248`).
-                    if let (Some(catalogue), Some(career), false) =
-                        (career_catalogue.as_ref(), career_view.as_ref(), racing)
-                    {
-                        for (key, zone) in &career.keys {
-                            if matches!(key.owner, career::Owner::Shop(_))
-                                || gps_place.is_some_and(|place| place != key.zone_hash)
-                            {
-                                continue;
-                            }
-                            let kind = usize::from(career::key_type(catalogue, key)).min(16);
-                            let Some(([r, g, b], art)) = minimap::career_icon(
-                                career::MINIMAP_FEATURE[kind],
-                                career::sponsor_icon(catalogue, key),
-                            ) else {
-                                continue;
-                            };
-                            pieces.push((
-                                minimap_art[art].as_deref(),
-                                minimap::turned_quad(
-                                    view.icon_at(zone_middle(&route_zones[*zone])),
-                                    [half, half],
-                                    0.0,
-                                )
-                                .to_vec(),
-                                rgba8(r, g, b, 255),
-                            ));
-                        }
-                    }
-                    // The GPS's target (`0x5010C0`, `target697D2BCA`): the
-                    // selector, 50 of the disc's 128 units, at its place.
-                    if let Some(guide) = guidance.as_ref().filter(|_| !racing) {
-                        let selector = 25.0 * minimap::RADIUS / 64.0;
-                        pieces.push((
-                            gps_selector.as_deref(),
-                            minimap::turned_quad(
-                                view.icon_at([guide.target[0], guide.target[1]]),
-                                [selector, selector],
-                                0.0,
-                            )
-                            .to_vec(),
-                            white,
-                        ));
-                    }
-                    // The opponents (run 0147 mark 2: orange arrows, as
-                    // the original's), each the car's arrow in its HUD
-                    // package's colour, the leader opaque and the rest at
-                    // half (N34, `0x4AC460`), under the player's.
-                    let (_, hud_name) = race_hud_package(test_setup.map(|setup| setup.mode));
-                    // A race's, and free roam's ambient racers' (S13: one icon
-                    // a car of the session's ambient range, `0x4EC950`,
-                    // `0x4ECAB0`), each placed one whose race is not over; an
-                    // outrun's tinted by its rank, none outside one opaque.
-                    for (index, racer) in opponents.iter().enumerate() {
-                        let Some(drive) = racer.entrant.drive.as_ref() else {
+                    let task_held = career_view.as_ref().is_some_and(|view| view.task.is_some());
+                    let reach = minimap::icon_reach(
+                        racing || outrun.is_some(),
+                        guidance.is_some(),
+                        career_view.as_ref().is_some_and(|view| view.stage == 0),
+                        task_held,
+                    );
+                    // The opponents (run 0147 mark 2: orange arrows, as the
+                    // original's), each the car's arrow in its HUD package's
+                    // colour, the leader opaque and the rest at half (N34,
+                    // `0x4AC460`): a race's, and free roam's ambient racers'
+                    // (S13: one icon a car of the session's ambient range,
+                    // `0x4EC950`, `0x4ECAB0`), each placed one whose race is
+                    // not over; an outrun's tinted by its rank, none outside
+                    // one opaque. The career's go while a magazine's task is
+                    // held (`0x4CA733`). Under the other icons: only an
+                    // eighth racer's is above any, and no race with icons has
+                    // eight.
+                    let [player_half, racer_half] = minimap::arrow_halves(hud_name);
+                    let racers_shown =
+                        !(task_held && test_setup.as_ref().is_none_or(|setup| setup.career));
+                    for index in minimap_racers.into_iter().filter(|_| racers_shown) {
+                        let Some(drive) = opponents
+                            .get(index)
+                            .and_then(|racer| racer.entrant.drive.as_ref())
+                        else {
                             continue;
                         };
                         // A race-over racer has no icon (`0x4CA718`).
@@ -64319,43 +69080,100 @@ fn main() {
                             continue;
                         };
                         let pose = drive.pose();
-                        pieces.push((
+                        let Some(at) = view.icon_at([pose.origin[0], pose.origin[1]], reach) else {
+                            continue;
+                        };
+                        let heading = pose.axes[0][1].atan2(pose.axes[0][0]);
+                        piece(
                             minimap_art[2].as_deref(),
-                            minimap::turned_quad(
-                                view.icon_at([pose.origin[0], pose.origin[1]]),
-                                [7.5, 7.5],
-                                view.heading_on_screen(pose.axes[0][1].atan2(pose.axes[0][0])),
-                            )
-                            .to_vec(),
+                            &minimap::turned_quad(at, racer_half, view.heading_on_screen(heading)),
                             rgba8(r, g, b, a),
-                        ));
+                        );
                     }
-                    pieces.push((
+                    match career_view.as_ref() {
+                        // The career's keys (`career`, `0x4AC248`), the shops
+                        // among them (item 204: `0x4EC8C0` over `0x533310`'s
+                        // keys), sorted as the view is made.
+                        // None of a category crossed out on the World Map,
+                        // but with a task held, the GPS on or the first
+                        // night's tutorial running (`0x4CA7B5`).
+                        Some(career) if !racing => {
+                            let filter: &[u8] =
+                                if gps_place.is_some() || task_held || tutorial.active() {
+                                    &[]
+                                } else {
+                                    &save_game.map_hidden
+                                };
+                            for icon in &career.icons {
+                                if gps_place.is_some_and(|place| place != icon.zone_hash)
+                                    || world_map::key_hidden(filter, icon.key_type)
+                                {
+                                    continue;
+                                }
+                                let Some(at) = view.icon_at(icon.place, reach) else {
+                                    continue;
+                                };
+                                let [r, g, b] = icon.tint;
+                                piece(
+                                    minimap_art[icon.art].as_deref(),
+                                    &minimap::turned_quad(at, [half, half], 0.0),
+                                    rgba8(r, g, b, 255),
+                                );
+                            }
+                        }
+                        // The city's doors with no career to key them (ours).
+                        None if !racing => {
+                            for door in &shop_doors {
+                                if gps_place.is_some_and(|zone| zone != door.zone.name_hash) {
+                                    continue;
+                                }
+                                let (Some([r, g, b]), Some(at)) = (
+                                    minimap::shop_tint(door.shop.kind),
+                                    view.icon_at(door.zone.centre, reach),
+                                ) else {
+                                    continue;
+                                };
+                                piece(
+                                    minimap_art[3].as_deref(),
+                                    &minimap::turned_quad(at, [half, half], 0.0),
+                                    rgba8(r, g, b, 255),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    let [r, g, b] = minimap::PLAYER_TINT;
+                    piece(
                         minimap_art[2].as_deref(),
-                        minimap::turned_quad(
+                        &minimap::turned_quad(
                             minimap::CENTRE,
-                            [9.0, 9.0],
+                            player_half,
                             view.heading_on_screen(vehicle.heading),
-                        )
-                        .to_vec(),
-                        rgba8(48, 207, 48, 255),
-                    ));
+                        ),
+                        rgba8(r, g, b, 255),
+                    );
+                    let [r, g, b, a] = minimap::NORTH_TINT;
+                    piece(minimap_art[1].as_deref(), &view.north(), rgba8(r, g, b, a));
+                    // The GPS's target (`0x4CAE60`, `target697D2BCA`): its two
+                    // rings at its place, or pinned however far it is.
+                    if let Some(guide) = guidance.as_ref().filter(|_| !racing) {
+                        let target = [guide.target[0], guide.target[1]];
+                        if let Some(at) = view.icon_at(target, f32::INFINITY) {
+                            let clock = feng::hud::loop_clock(run_clock.elapsed());
+                            let [r, g, b] = minimap::TARGET_TINT;
+                            for ring in 0..minimap::TARGET_RINGS.len() {
+                                let (half, alpha) = minimap::target_ring(ring, clock);
+                                piece(
+                                    gps_selector.as_deref(),
+                                    &minimap::turned_quad(at, [half, half], 0.0),
+                                    rgba8(r, g, b, alpha),
+                                );
+                            }
+                        }
+                    }
                     // No route line over a race's map: the original draws none
                     // (the PC's screenshots, run 0158 mark 1: on all
                     // races); it was ours from run 0140.
-                    for (index, (texture, corners, tint)) in pieces.iter().enumerate() {
-                        if let Some(texture) = texture {
-                            let (runs, skipped) = draw_screen_triangles(
-                                &mut frame_refusals,
-                                texture,
-                                corners,
-                                *tint,
-                                pool_slice_end,
-                            );
-                            draw_runs += runs;
-                            skipped_runs += skipped;
-                        }
-                    }
                 }
             }
             lap!(
@@ -64383,8 +69201,6 @@ fn main() {
             // FENG.md 3.1 and 3.2): the root's and Options' icon rows over the
             // world, no veil.
             let icon_page = menu.page();
-            // Bayview's tuning pages closed by START: the shop's set alone.
-            let pause_menu_open = pause_menu_open && !tuning_hidden;
             // Whether a browser with the side column drew this frame.
             let mut side_column_drawn = false;
             // A cover's View in the gallery's place, its picture once read.
@@ -64790,7 +69606,8 @@ fn main() {
                             .filter(|row| !row.performance)
                             .and_then(|row| {
                                 let (db, _) = shop_parts.as_ref()?;
-                                Some(db.name(db.parts.get(row.value as usize)?).to_string())
+                                let part = db.parts.get(row.value as usize)?;
+                                Some(fe_text::database_name(&strings, db, part).to_string())
                             })
                         {
                             changes.object("ICON_TITLE").text =
@@ -65088,11 +69905,16 @@ fn main() {
                             (Some(slot), Some(option)) => (
                                 if parts.is_some() && shown == fitted {
                                     fe_text::installed_mark(
-                                        &option.label,
+                                        fe_text::part_name(
+                                            &strings,
+                                            option.label_hash,
+                                            &option.label,
+                                        ),
                                         fe_text::word(&strings, fe_text::INSTALLED),
                                     )
                                 } else {
-                                    option.label.clone()
+                                    fe_text::part_name(&strings, option.label_hash, &option.label)
+                                        .to_string()
                                 },
                                 // A part the car owns costs nothing to fit
                                 // again (`0x566490`), so its price reads 0
@@ -65157,17 +69979,19 @@ fn main() {
                                 parts,
                                 name,
                                 price: feng::money(price),
-                                total: if parts.is_some() {
-                                    feng::money(price)
-                                } else {
-                                    "0".to_string()
-                                },
+                                total: String::new(),
                             },
                             pulse,
                         );
-                        // Customize installs for nothing: no price (`0x545510`, the
-                        // price object shown in the career only).
-                        hide_customize_price(&mut changes);
+                        // The career's shops alone show a price (`0x545510`).
+                        hide_prices(&mut changes, in_garage(shop_visit, &shop_doors));
+                        // The Body shop has no cart, so no "Total Cost"
+                        // (`0x54FB55`).
+                        changes
+                            .by_hash
+                            .entry(feng::browser::TOTAL_GROUP)
+                            .or_default()
+                            .hidden = Some(true);
                         // A row the career locks (`0x545700`'s `+0x22`): its
                         // padlock while selected (`0x51DF00`).
                         feng::padlock(
@@ -65380,14 +70204,25 @@ fn main() {
                     }
                     _ => false,
                 };
-            // The Car Specialties shop in the parts browser (FENG.md 5.2,
-            // SHOPS2.md 5): its rows along the top, a row's parts down the
-            // left with the highlighted one's name and price; the car in view.
+            // The Car Specialties shop (FENG.md 5.2, SHOPS2.md 5): its rows
+            // along the top in `UI_ICEMAIN`, the Neon page's in
+            // `UI_CustomNeonMain`; a row's parts down the left, with the
+            // highlighted one's name and price, in the overlay the row opens
+            // over it; the car in view.
+            //
+            // The Neon page's rows (`0x548010`), on it and on its rows'
+            // lists.
+            let neon_page = icon_page == pause_menu::Page::Neon
+                || icon_page == pause_menu::Page::SpecialtyParts
+                    && car_specialties::NEON_PAGE.contains(&specialty_browse);
             let front_end_drawn = front_end_drawn
                 || match (
                     pause_menu_open,
                     icon_page,
-                    specialties_package(&front_end),
+                    // Asked for with a menu up, not in every frame driven.
+                    pause_menu_open
+                        .then(|| specialties_packages(&front_end, neon_page))
+                        .flatten(),
                     specialties.as_ref(),
                 ) {
                     (
@@ -65397,15 +70232,10 @@ fn main() {
                         | pause_menu::Page::Neon
                         | pause_menu::Page::TrunkAudio
                         | pause_menu::Page::TrunkSlots,
-                        Some(package),
+                        Some([main, overlay]),
                         Some(catalogue),
                     ) => {
                         use car_specialties::Row;
-                        // The Neon page's rows (`0x548010`), on it and on
-                        // its rows' lists.
-                        let neon_page = icon_page == pause_menu::Page::Neon
-                            || icon_page == pause_menu::Page::SpecialtyParts
-                                && car_specialties::NEON_PAGE.contains(&specialty_browse);
                         // The Trunk Audio pages: the layout and the
                         // components, or the positions.
                         let slot_rows: Vec<Row> = trunk_positions
@@ -65416,6 +70246,13 @@ fn main() {
                             (pause_menu::Page::TrunkSlots, _)
                             | (pause_menu::Page::SpecialtyParts, Row::TrunkSlot(_)) => {
                                 Some(&slot_rows)
+                            }
+                            // The layouts opened with none fitted.
+                            (pause_menu::Page::SpecialtyParts, Row::TrunkAudio)
+                                if menu.goes_back_to(icon_page)
+                                    != Some(pause_menu::Page::TrunkAudio) =>
+                            {
+                                Some(&car_specialties::TRUNK_STOCK)
                             }
                             (pause_menu::Page::TrunkAudio, _)
                             | (pause_menu::Page::SpecialtyParts, Row::TrunkAudio) => {
@@ -65430,10 +70267,11 @@ fn main() {
                         } else {
                             pause_menu::Page::Specialties
                         };
+                        let garage = in_garage(shop_visit, &shop_doors);
                         let rows: &[Row] = match trunk_rows {
                             Some(rows) if !rows.is_empty() => rows,
                             _ if neon_page => &car_specialties::NEON_PAGE,
-                            _ => Row::main(in_garage(shop_visit, &shop_doors)),
+                            _ => Row::main(garage),
                         };
                         let trunk = trunk_rows.is_some();
                         let categories = rows
@@ -65441,161 +70279,59 @@ fn main() {
                             .map(|&row| feng::IconRow {
                                 icon: if neon_page {
                                     row.neon_icon()
+                                } else if trunk {
+                                    row.trunk_icon()
                                 } else {
                                     front_end.shop_icons.get(row.icon()).copied().unwrap_or(0)
                                 },
-                                label: if trunk {
-                                    row.trunk_label()
-                                } else if neon_page {
-                                    row.neon_label().to_string()
-                                } else {
-                                    row.label().to_string()
-                                },
+                                label: row.text(
+                                    if trunk {
+                                        row.trunk_label()
+                                    } else if neon_page {
+                                        row.neon_label()
+                                    } else {
+                                        row.label()
+                                    },
+                                    &strings,
+                                ),
                             })
                             .collect::<Vec<_>>();
-                        let category = if matches!(
-                            icon_page,
-                            pause_menu::Page::Specialties
-                                | pause_menu::Page::Neon
-                                | pause_menu::Page::TrunkAudio
-                                | pause_menu::Page::TrunkSlots
-                        ) {
-                            menu.selected().min(rows.len() - 1)
-                        } else {
+                        let listing = icon_page == pause_menu::Page::SpecialtyParts;
+                        let category = if listing {
                             rows.iter()
                                 .position(|&row| row == specialty_browse)
                                 .unwrap_or(0)
+                        } else {
+                            menu.selected().min(rows.len() - 1)
                         };
-                        let (_, size) = feng::icon_master(package);
+                        let (_, size) = feng::icon_master(main);
                         if icon_slide_page != Some(slide_key) {
-                            let target = feng::scroller::target(category, size);
-                            icon_slide = feng::scroller::Slide {
-                                from: target,
-                                to: target,
-                                elapsed: feng::scroller::SLIDE_SECONDS,
-                            };
+                            icon_slide = feng::scroller::Slide::placed(feng::scroller::target(
+                                category, size,
+                            ));
                             icon_slide_page = Some(slide_key);
                         }
                         icon_slide.retarget(feng::scroller::target(category, size));
                         icon_slide.step(frame_seconds);
-                        let row = rows[category];
-                        // The career's listed parts (`0x539960`) on the parts
-                        // page.
-                        let all_parts = catalogue.parts(row);
-                        let parts_list: Vec<&car_specialties::Part> =
-                            if icon_page == pause_menu::Page::SpecialtyParts {
-                                (0..specialty_listed.len(all_parts.len()))
-                                    .filter_map(|at| all_parts.get(specialty_listed.item(at)?))
-                                    .collect()
-                            } else {
-                                all_parts.iter().collect()
-                            };
-                        let fitted = catalogue
-                            .fitted(row, custom_part(&player.custom, row.car_slot()))
-                            .map(|part| part.hash);
-                        let parts = (icon_page == pause_menu::Page::SpecialtyParts).then(|| {
-                            let selected = menu.selected().min(parts_list.len().saturating_sub(1));
-                            column_slide.retarget(feng::column::target(selected, 16.0));
-                            column_slide.step(frame_seconds);
-                            (parts_list.len(), selected, column_slide.at())
-                        });
-                        if parts.is_none() {
-                            let at = parts_list
-                                .iter()
-                                .position(|part| Some(part.hash) == fitted)
-                                .unwrap_or(0);
-                            let rest = feng::column::target(at, 16.0);
-                            column_slide = feng::scroller::Slide {
-                                from: rest,
-                                to: rest,
-                                elapsed: feng::scroller::SLIDE_SECONDS,
-                            };
-                        }
-                        let shown = match parts {
-                            Some((_, selected, _)) => parts_list.get(selected).copied(),
-                            None => parts_list
-                                .iter()
-                                .find(|part| Some(part.hash) == fitted)
-                                .copied(),
-                        };
-                        // The Spinners row shows the fitted spinner (`car_rims`).
-                        let spinner = (row == car_specialties::Row::Spinners).then(|| {
-                            player
-                                .source
-                                .rim()
-                                .filter(|rim| rim.is_spinner())
-                                .map_or_else(
-                                    || fe_text::word(&strings, fe_text::NONE).to_string(),
-                                    car_rims::Rim::label,
-                                )
-                        });
-                        let (name, price) = match (spinner, shown) {
-                            (Some(label), _) => (label, 0),
-                            (None, shown) => match shown {
-                                Some(part) => {
-                                    let label =
-                                        fe_text::part_name(&strings, part.label_hash, &part.name)
-                                            .to_string();
-                                    (
-                                        if parts.is_some() && Some(part.hash) == fitted {
-                                            fe_text::installed_mark(
-                                                &label,
-                                                fe_text::word(&strings, fe_text::INSTALLED),
-                                            )
-                                        } else if !row.built() {
-                                            format!("{label} (not built)")
-                                        } else {
-                                            label
-                                        },
-                                        shop_prices.as_ref().map_or(0, |prices| {
-                                            prices.price(row.shop_item(), part.level)
-                                        }),
-                                    )
-                                }
-                                None => (
-                                    if row.built() {
-                                        fe_text::word(&strings, fe_text::NONE)
-                                    } else {
-                                        "not built"
-                                    }
-                                    .to_string(),
-                                    0,
-                                ),
-                            },
-                        };
                         let pulse = pause_menu_opened
                             .map_or(0.0, |opened| opened.elapsed().as_secs_f32() * 1000.0);
-                        side_column.step(package, parts.is_some(), frame_seconds * 1000.0);
-                        side_column_drawn = true;
-                        let mut changes = feng::parts_browser(
-                            package,
-                            &feng::PartsBrowser {
-                                mini_icon: None,
-                                column: side_column,
-                                // A label (`0x548098`, `0x495460`).
-                                header: strings
-                                    .get(car_specialties::HEADER)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                categories,
-                                category,
-                                category_slide: icon_slide.at(),
-                                parts,
-                                name,
-                                price: feng::money(price),
-                                total: if parts.is_some() {
-                                    feng::money(price)
-                                } else {
-                                    "0".to_string()
-                                },
-                            },
+                        // A label (`0x5593E0`, `0x5470F0`, `0x548098`).
+                        let header = strings
+                            .get(car_specialties::header(neon_page, trunk, garage))
+                            .unwrap_or_default();
+                        let mut changes = feng::icon_screen(
+                            main,
+                            &categories,
+                            category,
+                            icon_slide.at(),
+                            Some(header),
                             pulse,
                         );
-                        // Customize installs for nothing: no price (`0x545510`, the
-                        // price object shown in the career only).
-                        hide_customize_price(&mut changes);
+                        if listing {
+                            feng::touch_layout::cover(main);
+                        }
                         // A row the career locks (`0x539D00`): its padlock
-                        // while selected (`0x51DF00`), where the browser has
+                        // while selected (`0x51DF00`), where the screen has
                         // one.
                         let locked = icon_page == pause_menu::Page::Specialties
                             && specialty_locked(
@@ -65606,17 +70342,86 @@ fn main() {
                             );
                         feng::padlock(&mut changes, locked);
                         feng::bank_line(&mut changes, bank_balance);
-                        let quads = screen_quads(
-                            &help_screen,
-                            package,
-                            &changes,
-                            &front_end.fonts,
-                            &strings,
-                        );
-                        let (runs, skipped) =
-                            draw_front_end(&mut frame_refusals, &front_end, &quads, pool_slice_end);
-                        draw_runs += runs;
-                        skipped_runs += skipped;
+                        let quads =
+                            screen_quads(&help_screen, main, &changes, &front_end.fonts, &strings);
+                        let row = rows[category];
+                        // The career's listed parts (`0x539960`).
+                        let parts = catalogue.parts(row);
+                        let fitted = catalogue
+                            .fitted(row, custom_part(&player.custom, row.car_slot()))
+                            .map(|part| part.hash);
+                        // The list, drawn after the rows on its own: both are
+                        // the kept screens' (item 62).
+                        let mut overlaid = None;
+                        if listing {
+                            let count = specialty_listed.len(parts.len());
+                            let selected = menu.selected().min(count.saturating_sub(1));
+                            column_slide.retarget(feng::column::target(selected, 16.0));
+                            column_slide.step(frame_seconds);
+                            let shown = specialty_listed
+                                .item(selected)
+                                .and_then(|item| parts.get(item));
+                            let (name, price) = shown.map_or_else(
+                                || (fe_text::word(&strings, fe_text::NONE).to_string(), 0),
+                                |part| {
+                                    let label =
+                                        fe_text::part_name(&strings, part.label_hash, &part.name);
+                                    (
+                                        if Some(part.hash) == fitted {
+                                            fe_text::installed_mark(
+                                                label,
+                                                fe_text::word(&strings, fe_text::INSTALLED),
+                                            )
+                                        } else {
+                                            label.to_string()
+                                        },
+                                        shop_prices.as_ref().map_or(0, |prices| {
+                                            prices.price(row.shop_item(), part.level)
+                                        }),
+                                    )
+                                },
+                            );
+                            let mut changes = feng::parts_browser(
+                                overlay,
+                                &feng::PartsBrowser {
+                                    parts: Some((count, selected, column_slide.at())),
+                                    name,
+                                    price: feng::money(price),
+                                    // The overlay has no rows, no total and,
+                                    // its Event Handler having no `ASSLESS`,
+                                    // no side column to run.
+                                    ..Default::default()
+                                },
+                                pulse,
+                            );
+                            // The career's shops alone show a price (`0x547F30`,
+                            // `0x548D20`).
+                            hide_prices(&mut changes, garage);
+                            overlaid = Some(screen_quads(
+                                &help_screen,
+                                overlay,
+                                &changes,
+                                &front_end.fonts,
+                                &strings,
+                            ));
+                        } else {
+                            let at = parts
+                                .iter()
+                                .position(|part| Some(part.hash) == fitted)
+                                .unwrap_or(0);
+                            column_slide =
+                                feng::scroller::Slide::placed(feng::column::target(at, 16.0));
+                        }
+                        for quads in [Some(quads), overlaid].iter().flatten() {
+                            let (runs, skipped) = draw_front_end(
+                                &mut frame_refusals,
+                                &front_end,
+                                quads,
+                                pool_slice_end,
+                            );
+                            draw_runs += runs;
+                            skipped_runs += skipped;
+                        }
                         shop_foot(
                             front_end.help_bar.is_some(),
                             font,
@@ -65624,7 +70429,7 @@ fn main() {
                             SHOP_FOOT_Y,
                             yellow,
                             FONT_SCALE,
-                            &bindings.menu_line(if parts.is_some() {
+                            &bindings.menu_line(if listing {
                                 "UP/DOWN change part   X install   CIRCLE back"
                             } else {
                                 "LEFT/RIGHT category   X choose   CIRCLE leave"
@@ -65718,6 +70523,7 @@ fn main() {
                                         .entry(feng::paint_screen::TOTAL)
                                         .or_default()
                                         .text = Some(feng::money(total));
+                                    hide_prices(&mut changes, false);
                                     feng::bank_line(&mut changes, bank_balance);
                                     screen_quads(
                                         &help_screen,
@@ -65793,6 +70599,7 @@ fn main() {
                                         },
                                         pulse,
                                     );
+                                    hide_prices(&mut changes, false);
                                     feng::bank_line(&mut changes, bank_balance);
                                     screen_quads(
                                         &help_screen,
@@ -65870,9 +70677,8 @@ fn main() {
                                     },
                                     pulse,
                                 );
-                                // Customize installs for nothing: no price (`0x545510`, the
-                                // price object shown in the career only).
-                                hide_customize_price(&mut changes);
+                                // The career's shops alone show a price (`0x545510`).
+                                hide_prices(&mut changes, in_garage(shop_visit, &shop_doors));
                                 feng::bank_line(&mut changes, bank_balance);
                                 screen_quads(
                                     &help_screen,
@@ -65987,6 +70793,7 @@ fn main() {
                                 .entry(feng::paint_screen::TOTAL)
                                 .or_default()
                                 .text = Some(feng::money(total));
+                            hide_prices(&mut changes, false);
                             // The Decals row locked by the career's brands
                             // (`0x548200`): its padlock while selected
                             // (`0x51DF00`).
@@ -66124,6 +70931,7 @@ fn main() {
                                 },
                                 pulse,
                             );
+                            hide_prices(&mut changes, false);
                             feng::bank_line(&mut changes, bank_balance);
                             screen_quads(
                                 &help_screen,
@@ -66164,7 +70972,9 @@ fn main() {
             // The Decal Shop (`tools/research-decals-paint/READS.md` 5):
             // `UI_DecalMain`'s rows where it is, and over it on a position
             // `UI_DecalsOverlay`'s list, the decal's name and price; the
-            // cart's total and the bank.
+            // cart's total and the bank. (The original opens
+            // `UI_DecalsOverlayInvis`, `0x5530F0`, the same list drawn
+            // clear until its `CALL` fades it in.)
             let front_end_drawn = front_end_drawn
                 || match (
                     pause_menu_open,
@@ -66194,13 +71004,18 @@ fn main() {
                         .min(rows.len().saturating_sub(1));
                         let (_, size) = feng::icon_master(main);
                         let target = feng::scroller::target(selected, size);
-                        if icon_slide_page != Some(pause_menu::Page::DecalZones) {
-                            icon_slide = feng::scroller::Slide {
-                                from: target,
-                                to: target,
-                                elapsed: feng::scroller::SLIDE_SECONDS,
-                            };
+                        // An area opened or left builds the row again in
+                        // place (`0x5469F0`, `0x538A30`), so it does not
+                        // slide from the last area's icon. The original
+                        // fades the page out over 140 ms and in over 180
+                        // round it (`FORWARD`, `CALL`), a transition the
+                        // port runs on no page (`feng::Package::rest`).
+                        if icon_slide_page != Some(pause_menu::Page::DecalZones)
+                            || icon_slide_decals != decal_menu
+                        {
+                            icon_slide = feng::scroller::Slide::placed(target);
                             icon_slide_page = Some(pause_menu::Page::DecalZones);
+                            icon_slide_decals = decal_menu;
                         }
                         icon_slide.retarget(target);
                         icon_slide.step(frame_seconds);
@@ -66214,14 +71029,21 @@ fn main() {
                         );
                         let mut changes =
                             feng::icon_screen(main, &rows, selected, icon_slide.at(), None, pulse);
+                        if icon_page == pause_menu::Page::Decals {
+                            feng::touch_layout::cover(main);
+                        }
                         changes
                             .by_hash
                             .entry(feng::paint_screen::TOTAL)
                             .or_default()
                             .text = Some(feng::money(total));
+                        hide_prices(&mut changes, false);
                         feng::bank_line(&mut changes, bank_balance);
-                        let mut quads =
+                        let quads =
                             screen_quads(&help_screen, main, &changes, &front_end.fonts, &strings);
+                        // The decals' overlay, drawn after it on its own: both
+                        // lists are the kept screens' (item 62).
+                        let mut overlaid = None;
                         if icon_page == pause_menu::Page::Decals {
                             if let Some(overlay) =
                                 graphics_package(&front_end, "ui_decalsoverlay.fng")
@@ -66291,11 +71113,10 @@ fn main() {
                                     },
                                     pulse,
                                 );
-                                // Customize installs for nothing: no price (`0x545510`, the
-                                // price object shown in the career only).
-                                hide_customize_price(&mut changes);
+                                // The career's shops alone show a price (`0x545510`).
+                                hide_prices(&mut changes, in_garage(shop_visit, &shop_doors));
                                 feng::bank_line(&mut changes, bank_balance);
-                                quads.extend(screen_quads(
+                                overlaid = Some(screen_quads(
                                     &help_screen,
                                     overlay,
                                     &changes,
@@ -66304,10 +71125,16 @@ fn main() {
                                 ));
                             }
                         }
-                        let (runs, skipped) =
-                            draw_front_end(&mut frame_refusals, &front_end, &quads, pool_slice_end);
-                        draw_runs += runs;
-                        skipped_runs += skipped;
+                        for quads in [Some(quads), overlaid].iter().flatten() {
+                            let (runs, skipped) = draw_front_end(
+                                &mut frame_refusals,
+                                &front_end,
+                                quads,
+                                pool_slice_end,
+                            );
+                            draw_runs += runs;
+                            skipped_runs += skipped;
+                        }
                         shop_foot(
                             front_end.help_bar.is_some(),
                             font,
@@ -66395,9 +71222,13 @@ fn main() {
                                 .map_or(0.0, |opened| opened.elapsed().as_secs_f32() * 1000.0)
                                 % 1000.0,
                         ));
-                        changes.object("SCROLLBAR_ARROW_1").hidden = Some(selected == 0);
-                        changes.object("SCROLLBAR_ARROW_2").hidden =
-                            Some(selected + 1 >= car_choices.len());
+                        career_car_select::scroll_bar(
+                            &mut changes,
+                            package,
+                            selected,
+                            car_choices.len(),
+                            select_entry.is_some(),
+                        );
                         if let Some(entry) = select_entry {
                             // `0x4EE210` hides the lot's filter, the
                             // customise prompt, the triggers and the trade;
@@ -66629,7 +71460,7 @@ fn main() {
                             slide.step(frame_seconds);
                             slide.at()
                         };
-                        let quads = if icon_page == pause_menu::Page::Performance {
+                        let screens = if icon_page == pause_menu::Page::Performance {
                             let rows = PERF_ORDER
                                 .iter()
                                 .map(|&category| feng::IconRow {
@@ -66665,13 +71496,14 @@ fn main() {
                             );
                             feng::padlock(&mut changes, locked);
                             feng::bank_line(&mut changes, bank_balance);
-                            screen_quads(
+                            let categories = screen_quads(
                                 &help_screen,
                                 categories,
                                 &changes,
                                 &front_end.fonts,
                                 &strings,
-                            )
+                            );
+                            [Some(categories), None, None]
                         } else {
                             // The package screen, under the parts when they
                             // are open, with its first row highlighted; the
@@ -66836,9 +71668,8 @@ fn main() {
                                 },
                                 pulse,
                             );
-                            // Customize installs for nothing: no price (`0x545510`, the
-                            // price object shown in the career only).
-                            hide_customize_price(&mut changes);
+                            // The career's shops alone show a price (`0x545510`).
+                            hide_prices(&mut changes, in_garage(shop_visit, &shop_doors));
                             for (slot, _) in not_installed
                                 .iter()
                                 .flatten()
@@ -66860,13 +71691,23 @@ fn main() {
                             // (`0x51DF00`).
                             feng::padlock(&mut changes, row_locked);
                             feng::bank_line(&mut changes, bank_balance);
-                            let mut quads = screen_quads(
+                            // The parts' list and the brands over it, each
+                            // drawn on its own: the lists are the kept
+                            // screens' (item 62).
+                            let (mut listed, mut branded) = (None, None);
+                            let quads = screen_quads(
                                 &help_screen,
                                 packages,
                                 &changes,
                                 &front_end.fonts,
                                 &strings,
                             );
+                            let shop = match row {
+                                0 => help_bar::Shop::ChooseParts,
+                                1..=3 => help_bar::Shop::Package,
+                                _ => help_bar::Shop::ReturnToStock,
+                            };
+                            help_screen.set(help_bar::shop_mask(help_screen.get(), shop));
                             if icon_page == pause_menu::Page::PerfParts {
                                 // Every part of the category's packages, one
                                 // row each, and the torque and power it gives
@@ -66961,7 +71802,7 @@ fn main() {
                                     [&figures[0], &figures[1]],
                                     pulse,
                                 );
-                                quads.extend(screen_quads(
+                                listed = Some(screen_quads(
                                     &help_screen,
                                     parts_package,
                                     &changes,
@@ -67007,7 +71848,7 @@ fn main() {
                                     step.selected,
                                     pulse,
                                 );
-                                quads.extend(screen_quads(
+                                branded = Some(screen_quads(
                                     &help_screen,
                                     brands_package,
                                     &changes,
@@ -67015,12 +71856,18 @@ fn main() {
                                     &strings,
                                 ));
                             }
-                            quads
+                            [Some(quads), listed, branded]
                         };
-                        let (runs, skipped) =
-                            draw_front_end(&mut frame_refusals, &front_end, &quads, pool_slice_end);
-                        draw_runs += runs;
-                        skipped_runs += skipped;
+                        for quads in screens.iter().flatten() {
+                            let (runs, skipped) = draw_front_end(
+                                &mut frame_refusals,
+                                &front_end,
+                                quads,
+                                pool_slice_end,
+                            );
+                            draw_runs += runs;
+                            skipped_runs += skipped;
+                        }
                         shop_foot(
                             front_end.help_bar.is_some(),
                             font,
@@ -67110,6 +71957,60 @@ fn main() {
                 } else {
                     false
                 };
+            // The dyno's Results (item 80, `dyno_screens`); with no scene to
+            // drive a run, the Chart first while its curves draw out (ours).
+            let front_end_drawn = front_end_drawn
+                || match tuning_session
+                    .as_ref()
+                    .filter(|_| pause_menu_open && icon_page == pause_menu::Page::Dyno)
+                {
+                    Some(session) => {
+                        let draw = if dyno_flow.is_none() && session.progress() < 1.0 {
+                            draw_dyno_chart
+                        } else {
+                            draw_dyno_results
+                        };
+                        let drawn = draw(
+                            &mut frame_refusals,
+                            &front_end,
+                            &help_screen,
+                            session,
+                            settings.get(pause_menu::Key::SpeedUnits) >= 0.5,
+                            &strings,
+                            pool_slice_end,
+                        );
+                        if let Some((runs, skipped)) = drawn {
+                            draw_runs += runs;
+                            skipped_runs += skipped;
+                        }
+                        drawn.is_some()
+                    }
+                    None => false,
+                };
+            // A tuning category's page (item 80, `tuning_screens`).
+            let front_end_drawn = front_end_drawn
+                || match tuning_session
+                    .as_ref()
+                    .filter(|_| pause_menu_open && icon_page == pause_menu::Page::TuneSliders)
+                {
+                    Some(session) => {
+                        let drawn = draw_tuning_page(
+                            &mut frame_refusals,
+                            &front_end,
+                            &help_screen,
+                            session,
+                            menu.selected(),
+                            &strings,
+                            pool_slice_end,
+                        );
+                        if let Some((runs, skipped)) = drawn {
+                            draw_runs += runs;
+                            skipped_runs += skipped;
+                        }
+                        drawn.is_some()
+                    }
+                    None => false,
+                };
             // The settings pages in the original's options list (`feng`,
             // FENG.md 3.3), over the world.
             let front_end_drawn = front_end_drawn
@@ -67196,7 +72097,12 @@ fn main() {
                                                     .and_then(|(db, _)| {
                                                         let part =
                                                             db.parts.get(row.value as usize)?;
-                                                        Some(db.name(part).to_string())
+                                                        Some(
+                                                            fe_text::database_name(
+                                                                &strings, db, part,
+                                                            )
+                                                            .to_string(),
+                                                        )
                                                     })
                                                     .unwrap_or_default()
                                             },
@@ -67357,19 +72263,6 @@ fn main() {
                                 dev_list::place::STICK_TEXT_Y as i32,
                             );
                         }
-                        if let Some(session) = tuning_session
-                            .as_ref()
-                            .filter(|_| icon_page == pause_menu::Page::Dyno)
-                        {
-                            draw_dyno_chart(
-                                font,
-                                session,
-                                settings.get(pause_menu::Key::SpeedUnits) >= 0.5,
-                                &strings,
-                                [470.0, 420.0, 320.0, 120.0],
-                                false,
-                            );
-                        }
                         let tuned_count = settings.tuned().count();
                         if tuned_count > 0 {
                             draw_text(
@@ -67509,25 +72402,42 @@ fn main() {
                     }
                     None => false,
                 };
+            // A LAN race over under the pause: the next one's seconds
+            // (`Online_Timer`, `lan_hud`), over the pause's own screens.
+            if let (true, Some(package), Some(timer)) = (
+                pause_menu_open,
+                front_end.hud.as_ref(),
+                lan_look.timer(&strings),
+            ) {
+                let quads = screen_quads(&help_screen, package, &timer, &front_end.fonts, &strings);
+                let (runs, skipped) = draw_front_end_at(
+                    &mut frame_refusals,
+                    &front_end,
+                    &quads,
+                    pool_slice_end,
+                    feng::canvas::Anchor::Left,
+                );
+                draw_runs += runs;
+                skipped_runs += skipped;
+            }
             // The dyno run's Chart (item 80, N8, `0x53D0A0`): the curves drawn
             // out to the run's progress while the car revs, the pages closed.
             // Up from the run's start until Accept, whole with its peaks
-            // at the run's end (`dyno_flow::chart_up`), at the original's
-            // place: x 79, y 73, 486 by 312 of the canvas (`0x7FA3C0`).
+            // at the run's end (`dyno_flow::chart_up`).
             if !pause_menu_open && dyno_flow.as_ref().is_some_and(|flow| flow.chart_up()) {
                 if let Some(session) = tuning_session.as_ref() {
-                    let screen = [SCREEN_W, SCREEN_H];
-                    let scale = feng::canvas::scale(screen);
-                    let at =
-                        feng::canvas::to_screen([79.0, 73.0], screen, feng::canvas::Anchor::Centre);
-                    draw_dyno_chart(
-                        font,
+                    let (runs, skipped) = draw_dyno_chart(
+                        &mut frame_refusals,
+                        &front_end,
+                        &help_screen,
                         session,
                         settings.get(pause_menu::Key::SpeedUnits) >= 0.5,
                         &strings,
-                        [at[0], at[1] + 312.0 * scale, 486.0 * scale, 312.0 * scale],
-                        true,
-                    );
+                        pool_slice_end,
+                    )
+                    .unwrap_or_default();
+                    draw_runs += runs;
+                    skipped_runs += skipped;
                 }
             }
             // A race's prompt (N4a): what `UI_EngageRaceDialog` shows
@@ -67586,6 +72496,7 @@ fn main() {
                         draw_rectangle(0.0, 0.0, SCREEN_W, SCREEN_H, rgba8(0, 0, 0, 184));
                         let screen = map_screen.get_or_insert_with(|| {
                             MapScreen::opening(
+                                package,
                                 world_map::texel_of(&calibration, test_position),
                                 world_map_entries(
                                     career_view.as_ref(),
@@ -67595,9 +72506,13 @@ fn main() {
                                     &calibration,
                                     &strings,
                                 ),
+                                &save_game.map_hidden,
                             )
                         });
                         let view = screen.view;
+                        let crossed = |row: &world_map::LegendRow| {
+                            world_map::category_hidden(&save_game.map_hidden, row.category)
+                        };
                         let changes = feng::world_map_screen(
                             package,
                             &feng::WorldMapScreen {
@@ -67606,13 +72521,18 @@ fn main() {
                                 legend: screen
                                     .rows
                                     .iter()
-                                    .map(|row| {
+                                    .enumerate()
+                                    .map(|(index, row)| {
                                         let entry = &screen.entries[row.markers[0]];
+                                        let hidden = crossed(row);
                                         feng::LegendLine {
                                             icon: feng::feng_hash(MAP_ART_NAMES[entry.art]),
                                             tint: entry.tint,
                                             label: entry.label.clone(),
                                             sponsor: row.sponsor,
+                                            hidden,
+                                            faded: hidden
+                                                && (screen.faded || screen.category != Some(index)),
                                         }
                                     })
                                     .collect(),
@@ -67632,36 +72552,50 @@ fn main() {
                                 triggers: [bindings.menu_line("L"), bindings.menu_line("R")],
                                 buttons: [
                                     bindings.menu_line("X GPS or Teleport"),
+                                    // The legend's row's Accept, in the help
+                                    // bar's words for it (`0x400_0000`,
+                                    // `0x800_0000`); none with no row.
+                                    screen
+                                        .category
+                                        .and_then(|row| screen.rows.get(row))
+                                        .and_then(|row| {
+                                            strings.get(world_map::filter_words(crossed(row)))
+                                        })
+                                        .map(|words| {
+                                            format!(
+                                                "{} {words}",
+                                                bindings.key_word(pad_bindings::Chord::plain(
+                                                    pad_bindings::Input::Select
+                                                ))
+                                            )
+                                        })
+                                        .unwrap_or_default(),
+                                    bindings.menu_line("CIRCLE Back"),
+                                    "Sticks: cursor, zoom".to_string(),
                                     // Deactivate GPS the original's
                                     // `DEACTIVATE_GPS` (`0x11159F62`, the help
                                     // bar's `0x2000_0000`), in the language
                                     // shown; the PC's `PC_NAV_` one is never
                                     // drawn.
-                                    match guidance
-                                        .is_some()
-                                        .then(|| strings.label("DEACTIVATE_GPS"))
-                                        .flatten()
-                                    {
-                                        Some(word) => {
-                                            format!("{} {word}", bindings.menu_line("SQUARE"))
-                                        }
-                                        None => bindings.menu_line(if guidance.is_some() {
-                                            "SQUARE Deactivate GPS"
-                                        } else {
-                                            "Sticks: cursor, zoom"
-                                        }),
-                                    },
-                                    bindings.menu_line("CIRCLE Back"),
+                                    guidance
+                                        .as_ref()
+                                        .map(|_| {
+                                            format!(
+                                                "{} {}",
+                                                bindings.menu_line("SQUARE"),
+                                                strings.resolve_label("DEACTIVATE_GPS")
+                                            )
+                                        })
+                                        .unwrap_or_default(),
                                 ],
                                 keys: [
                                     pad_bindings::MenuAction::Accept.button(),
-                                    if guidance.is_some() {
-                                        pad_bindings::MenuAction::Option.button()
-                                    } else {
-                                        0
-                                    },
+                                    pad_bindings::CTRL_SELECT,
                                     pad_bindings::MenuAction::Back.button(),
+                                    0,
+                                    pad_bindings::MenuAction::Option.button(),
                                 ],
+                                row_key: pad_bindings::CTRL_SELECT,
                             },
                             screen.opened.elapsed().as_secs_f32() * 1_000.0,
                         );
@@ -67672,8 +72606,17 @@ fn main() {
                             &front_end.fonts,
                             &strings,
                         );
+                        // The frame and the map first, then the markers in
+                        // the package's own order (`minimap::IconOrder`): the
+                        // racers, the keys, the car; then what it draws over
+                        // them, the picked place's rings and the legend.
+                        let over = quads
+                            .iter()
+                            .position(|quad| screen.over.get(quad.object) == Some(&true))
+                            .unwrap_or(quads.len());
+                        let (under, over) = quads.split_at(over);
                         let (runs, skipped) =
-                            draw_front_end(&mut frame_refusals, &front_end, &quads, pool_slice_end);
+                            draw_front_end(&mut frame_refusals, &front_end, under, pool_slice_end);
                         draw_runs += runs;
                         skipped_runs += skipped;
                         // Over the image: a canvas place (from its centre) on
@@ -67689,8 +72632,41 @@ fn main() {
                         };
                         let half = view.icon_size() * 0.5 * unit;
                         let mut pieces: Vec<(Option<&GpuTexture>, [[f32; 4]; 6], u32)> = Vec::new();
-                        for entry in &screen.entries {
-                            if !view.contains(entry.texel) {
+                        // Every marker is the same size, the racers' and the
+                        // car's too (`0x4B09E0`). A racer takes an indicator
+                        // if it is placed (`0x4B0740`, from 0).
+                        let arrow = |world: [f32; 2], heading: f32, [r, g, b]: [u8; 3]| {
+                            let texel = world_map::texel_of(&calibration, world);
+                            view.contains(texel).then(|| {
+                                (
+                                    minimap_art[2].as_deref(),
+                                    minimap::turned_quad(
+                                        on_screen(view.canvas_of(texel)),
+                                        [half, half],
+                                        std::f32::consts::FRAC_PI_2 - heading,
+                                    ),
+                                    rgba8(r, g, b, 255),
+                                )
+                            })
+                        };
+                        for index in screen.racers {
+                            let placed = opponents
+                                .iter()
+                                .filter_map(|racer| racer.entrant.drive.as_ref())
+                                .nth(index);
+                            if let Some(drive) = placed {
+                                let pose = drive.pose();
+                                pieces.extend(arrow(
+                                    [pose.origin[0], pose.origin[1]],
+                                    pose.axes[0][1].atan2(pose.axes[0][0]),
+                                    minimap::MAP_RACER_TINT,
+                                ));
+                            }
+                        }
+                        for &index in &screen.drawn {
+                            let entry = &screen.entries[index];
+                            // None of a category crossed out (`0x4B0CC0`).
+                            if screen.hidden[index] || !view.contains(entry.texel) {
                                 continue;
                             }
                             let [r, g, b] = entry.tint;
@@ -67704,6 +72680,10 @@ fn main() {
                                 rgba8(r, g, b, 255),
                             ));
                         }
+                        pieces.extend(arrow(test_position, vehicle.heading, minimap::PLAYER_TINT));
+                        // The GPS's place, ringed (ours: the original's rings
+                        // are the picked place's alone, and its map opens on
+                        // the GPS's).
                         if let Some(guide) = guidance.as_ref() {
                             let target = world_map::texel_of(
                                 &calibration,
@@ -67722,19 +72702,6 @@ fn main() {
                                 ));
                             }
                         }
-                        let car = world_map::texel_of(&calibration, test_position);
-                        if view.contains(car) {
-                            let size = 6.0 * unit;
-                            pieces.push((
-                                minimap_art[2].as_deref(),
-                                minimap::turned_quad(
-                                    on_screen(view.canvas_of(car)),
-                                    [size, size],
-                                    std::f32::consts::FRAC_PI_2 - vehicle.heading,
-                                ),
-                                rgba8(48, 207, 48, 255),
-                            ));
-                        }
                         for (texture, corners, tint) in &pieces {
                             if let Some(texture) = texture {
                                 let (runs, skipped) = draw_screen_triangles(
@@ -67748,6 +72715,10 @@ fn main() {
                                 skipped_runs += skipped;
                             }
                         }
+                        let (runs, skipped) =
+                            draw_front_end(&mut frame_refusals, &front_end, over, pool_slice_end);
+                        draw_runs += runs;
+                        skipped_runs += skipped;
                         true
                     }
                     _ => false,
@@ -67772,6 +72743,7 @@ fn main() {
                         (context.as_ref(), globalb_bundle.as_deref())
                     {
                         let installed = body_installed.unwrap_or(player.asset.body);
+                        let setup = setup_preview.map(|(slot, part, _)| (slot, part));
                         let showing = car_rating::Showing {
                             body: Some(body_preview.map_or(player.asset.body, |(body, _)| body)),
                             cart: &graphics_cart,
@@ -67782,7 +72754,10 @@ fn main() {
                                         && paint_area == car_paint::Area::Base
                                 })
                                 .map(|(hash, _)| hash),
-                            setup: setup_preview.map(|(slot, part, _)| (slot, part)),
+                            setup,
+                            alone: setup.is_some_and(|word| {
+                                vinyl_browsed_alone(&player, &graphics_cart, word)
+                            }),
                             rim: rim_preview.map(|(hash, _)| hash),
                             specialty: specialty_preview
                                 .map(|(row, hash, _)| (row.car_slot(), hash)),
@@ -67841,6 +72816,34 @@ fn main() {
                     draw_runs += runs;
                     skipped_runs += skipped;
                 }
+            }
+            // A shop's own words over its screen's mask (`help_bar::Shop`;
+            // the package screen's where it is drawn).
+            let shop_bar = match menu.page() {
+                _ if !pause_menu_open => None,
+                pause_menu::Page::BodyParts => Some(help_bar::Shop::Parts),
+                pause_menu::Page::Vinyls => Some(help_bar::Shop::Vinyls),
+                pause_menu::Page::VinylLayers => {
+                    layer_repaints(&player, &graphics_cart, menu.selected().min(3))
+                        .then_some(help_bar::Shop::Repaint)
+                }
+                pause_menu::Page::Decals => Some(help_bar::Shop::Decals),
+                pause_menu::Page::Paint | pause_menu::Page::VinylColours => {
+                    Some(help_bar::Shop::Swatches)
+                }
+                pause_menu::Page::SpecialtyParts => match specialty_browse {
+                    car_specialties::Row::NitrousPurge => Some(help_bar::Shop::Purge),
+                    car_specialties::Row::SplitHoods => Some(help_bar::Shop::Hoods),
+                    car_specialties::Row::Doors => Some(help_bar::Shop::Doors),
+                    _ => None,
+                },
+                page if tuning_menu::back_refused(page, test_setup.is_some()) => {
+                    Some(help_bar::Shop::DynoMain)
+                }
+                _ => None,
+            };
+            if let Some(shop) = shop_bar {
+                help_screen.set(help_bar::shop_mask(help_screen.get(), shop));
             }
             // The PC's help bar under the screen drawn (ruling 9,
             // `0x54E6E0`): opened again as the mask changes, the name and,
@@ -68475,8 +73478,14 @@ fn main() {
                                 body_installed.unwrap_or(player.asset.body).choice[slot.index()];
                             let options = player.asset.body_catalogue.options(slot);
                             let (text, tint) = match options.get(fitted) {
-                                Some(option) if fitted != 0 => (option.label.as_str(), green),
-                                Some(option) => (option.label.as_str(), colour),
+                                Some(option) if fitted != 0 => (
+                                    fe_text::part_name(&strings, option.label_hash, &option.label),
+                                    green,
+                                ),
+                                Some(option) => (
+                                    fe_text::part_name(&strings, option.label_hash, &option.label),
+                                    colour,
+                                ),
                                 None => ("none offered", white),
                             };
                             draw_text(font, 480, y as i32, tint, MENU_BODY_SCALE, text);
@@ -68559,7 +73568,7 @@ fn main() {
                                     y as i32,
                                     colour,
                                     MENU_ITEM_SCALE,
-                                    &option.label,
+                                    fe_text::part_name(&strings, option.label_hash, &option.label),
                                 );
                                 let level = match option.level {
                                     0 => "stock",
@@ -69079,7 +74088,6 @@ fn main() {
                 skipped_runs += skipped;
             }
             // Gameplay > Save's Prompt, over everything, the menu included.
-            key_targets.clear();
             shop_dialog_drawn = false;
             if let (true, Some(dialog)) = (pause_menu_open, shop_dialog.as_ref()) {
                 draw_rectangle(0.0, 0.0, SCREEN_W, SCREEN_H, rgba8(0, 0, 0, 140));
@@ -69094,8 +74102,11 @@ fn main() {
                     .fonts
                     .get(&feng::feng_hash(generic_dialog::MEASURE_FONT))
                     .map_or(32.0, |font| font.line_height as f32);
-                let name =
-                    generic_dialog::package(dialog.asked.package, dialog.text.len(), line_height);
+                let name = generic_dialog::package(
+                    dialog.asked.package,
+                    strings.file_bytes(&dialog.text),
+                    line_height,
+                );
                 if let Some(package) = front_end.shoot.get(&name.to_ascii_lowercase()) {
                     let word = |key: u32| strings.get(key).map(str::to_string);
                     let changes = generic_dialog::changes(
@@ -69438,29 +74449,106 @@ fn main() {
         // pause's 20 s of silence would drop the player (item 203).
         let mut lan_back: Option<String> = None;
         let mut lan_lost = false;
-        if let Some(Ok(mut play)) = lan_session.as_ref().map(|play| play.lock()) {
+        let mut lan_again: Option<net_session::Carry> = None;
+        let mut lan_timed = Instant::now();
+        if let Some(Ok(mut play)) = lan_session
+            .as_ref()
+            .filter(|_| !lan_closed)
+            .map(|play| play.lock())
+        {
+            lan_cost.lap(lan_cost::Part::Lock, &mut lan_timed);
             for line in play.pump(lan_clock_ms()) {
                 runlog.event("lan", &line);
             }
             for event in play.session.take_events() {
-                runlog.event("lan", &format!("race: {event:?}"));
+                runlog.event("lan", &format!("race: {}", event.line()));
                 match event {
                     net_session::SessionEvent::RaceStart { start_ms } => {
                         lan_start_ms = Some(start_ms);
                     }
                     // The results' time out: every console back to the
                     // front end's room, the session carried again.
-                    net_session::SessionEvent::BackToRoom => {
-                        lan_back = play.session.carry().map(|carry| carry.to_text());
-                    }
+                    net_session::SessionEvent::BackToRoom => lan_leaving.told(lan_clock_ms()),
                     // The server lost (its 20 s of silence or its close),
                     // in the race or on its results: the client reset and
                     // out (`0x588FB0`), the Author's force quit, the notice
                     // on the server list.
-                    net_session::SessionEvent::ConnectionLost => lan_lost = true,
+                    // So with the game's host gone, or its server without
+                    // the game as this console comes back to it.
+                    net_session::SessionEvent::ConnectionLost
+                    | net_session::SessionEvent::Refused(_)
+                    | net_session::SessionEvent::Notice {
+                        notice:
+                            net_wire::Notice::HostQuit
+                            | net_wire::Notice::NoGame
+                            | net_wire::Notice::Kicked,
+                        ..
+                    } => lan_lost = true,
+                    // The host's restart asked of this client on its page
+                    // (`0x4E97E0`).
+                    net_session::SessionEvent::Notice {
+                        notice: net_wire::Notice::RestartRequested,
+                        ..
+                    } => lan_restart = Some(lan_clock_ms()),
+                    // Every answer in, or an outrun's next.
+                    net_session::SessionEvent::LoadRace { .. } => {
+                        lan_restart = None;
+                        lan_leaving.told(lan_clock_ms());
+                    }
                     _ => {}
                 }
             }
+            let now = lan_clock_ms();
+            if let Some(room) = play.session.room() {
+                lan_look = lan_hud::Look::of(room, play.session.host_ms(now));
+            }
+            match lan_leaving.goes(now, &play.session) {
+                Some(carry) if lan_race::to_race(&carry) => lan_again = Some(carry),
+                Some(carry) => lan_back = Some(carry.to_text()),
+                None => {}
+            }
+            // The results page from the session, a few times a second.
+            if let Some(page) = lan_page.as_mut().filter(|page| page.stale(now)) {
+                if let Some(game) = play.session.snapshot(now).game {
+                    page.refresh(&game, now, lan_restart.is_some(), |slot| {
+                        let index = opponents
+                            .iter()
+                            .position(|racer| racer.lan.is_some_and(|lan| lan.slot == slot));
+                        let car = index.map_or(player.name.as_str(), |index| {
+                            opponents[index].car.name.as_str()
+                        });
+                        // `Car_Data_n`'s label (`0x4D746E`): nothing where a
+                        // file lacks it.
+                        let car = strings
+                            .label(&format!("CAR_NAME_{car}"))
+                            .unwrap_or_default()
+                            .to_string();
+                        (index.map_or(0, |index| index + 1), car)
+                    });
+                }
+            }
+        }
+        if lan_session.is_some() {
+            lan_cost.lap(lan_cost::Part::Pump, &mut lan_timed);
+            if let Some(line) = lan_cost.frame() {
+                runlog.event("lan_cost", &line);
+            }
+        }
+        // The race again (`0x603DE0`), its session carried as the room's
+        // start carries it.
+        if let (Some(carry), Some(boot_request::Request::QuickRace { car, manual, .. })) =
+            (lan_again, boot_request)
+        {
+            // The room's game again: an outrun's next is on another track.
+            let request = boot_request::Request::QuickRace {
+                setup: lan_bridge::race_setup(&carry.room.settings),
+                car,
+                manual,
+            };
+            let text = carry.to_text();
+            let written = fs::write(LAN_CARRY_PATH, text);
+            runlog.event("lan", &format!("the race again, the carry {written:?}"));
+            relaunch(request, &mut runlog, globalb_bundle.as_deref());
         }
         if let Some(text) = lan_back {
             let written = fs::write(LAN_CARRY_PATH, text);
@@ -69517,33 +74605,46 @@ fn main() {
                     runlog.event("alloc_sample", &alloc_sample::line(sample));
                 }
             }
+            let (kept, in_part) = SCREENS_KEPT.with(|kept| kept.borrow_mut().take_kept());
             runlog.event(
                 "pass_cost",
                 &format!(
-                    "{}; screens built {} at {:.2} ms a frame, {} of them kept",
+                    "{}; screens built {} at {:.2} ms a frame, {} of them kept, {} in part",
                     pass_cost.line(),
                     SCREEN_QUADS_BUILT.swap(0, std::sync::atomic::Ordering::Relaxed) / 120,
                     SCREEN_QUADS_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
                         / 1000.0
                         / 120.0,
-                    SCREENS_KEPT.with(|kept| kept.borrow_mut().take_kept()) / 120,
+                    kept / 120,
+                    in_part / 120,
                 ),
             );
             runlog.event(
                 "frame_laps",
                 &format!("{} {}", frame_laps.line(), take_alloc_counts()),
             );
+            settle_race_records(&mut runlog, false);
+            runlog.event("render_laps", &render_laps.line());
+            render_laps.clear();
+            runlog.event("sound_laps", &sound_laps.line());
+            sound_laps.clear();
             // Traffic's frame (`traffic::Traffic::update_on`): its cost on
             // the main thread and how many of its cars' moves the spare
             // cores' helpers ran.
-            if traffic_moves > 0 {
+            // The main thread's sleeps on them: how many, their time a frame
+            // and the longest, of each kind of work.
+            if traffic_moves > 0
+                || [traffic_helped, contact_helped, view_helped]
+                    .iter()
+                    .any(|tally| tally.waits > 0)
+            {
                 runlog.event(
                     "traffic_cost",
                     &format!(
-                        "{:.2} ms a frame, {:.1} cars moved a frame, {} of {} moves on the helpers ({} helpers, {})",
+                        "{:.2} ms a frame, {:.1} cars moved a frame, {} of {} moves on the helpers ({} helpers, {}), {}; the world's contact {} on them, {}; {:.1} records a frame of the view and the car cube, {}; {}",
                         traffic_cost_us as f32 / 1000.0 / 120.0,
                         traffic_moves as f32 / 120.0,
-                        traffic_pool.take_helped(),
+                        traffic_helped.helped,
                         traffic_moves,
                         traffic_pool.helpers(),
                         if settings.on(pause_menu::Key::TrafficOnSpareCores) {
@@ -69551,11 +74652,21 @@ fn main() {
                         } else {
                             "off"
                         },
+                        traffic_helped.waited(120),
+                        contact_helped.helped,
+                        contact_helped.waited(120),
+                        view_helped.helped as f32 / 120.0,
+                        view_helped.waited(120),
+                        traffic_look.tally.line(120),
                     ),
                 );
             }
+            traffic_look.tally = traffic_look::Tally::default();
             traffic_cost_us = 0;
             traffic_moves = 0;
+            traffic_helped = fork_join::Tally::default();
+            contact_helped = fork_join::Tally::default();
+            view_helped = fork_join::Tally::default();
             frame_laps.clear();
             // The window's worst block frame, its `physics_to_stream`
             // bracket, by step (runs 0201 and 0205: 188 to 259 ms unnamed).
@@ -69635,6 +74746,16 @@ fn main() {
 
             fps_window_frames = 0;
             fps_window = Instant::now();
+            if let Some(Ok(play)) = lan_session.as_ref().map(|play| play.lock()) {
+                lan_mark.update(play.session.hosting(), play.session.rtt_ms());
+                match CString::new(format!("{measured_fps:.1} FPS")) {
+                    Ok(fps) if !font.is_null() => {
+                        let width = unsafe { vita2d_pgf_text_width(font, 0.66, fps.as_ptr()) };
+                        lan_mark_x = 32 + width;
+                    }
+                    _ => {}
+                }
+            }
         }
 
         last_frame_ms = frame_started.elapsed().as_secs_f32() * 1000.0;
@@ -69661,7 +74782,28 @@ fn main() {
         } else {
             0.0
         };
-        runlog.sample(vita_runlog::RuntimeSample {
+        // The triangles in view, summed only for a row that is written.
+        let triangles = || {
+            let of = |slot: usize, index: usize| {
+                resident_records[slot]
+                    .visual
+                    .as_ref()
+                    .and_then(|visual| visual.world.batches.get(index))
+                    .map_or(0, |batch| batch.triangle_count)
+            };
+            let listed = [&visible_backdrop, &visible_opaque, &visible_blend]
+                .into_iter()
+                .flat_map(|lists| lists.iter().enumerate())
+                .flat_map(|(slot, list)| list.iter().map(move |&index| of(slot, index)))
+                .sum::<usize>();
+            let cutouts = cutout_draw_order
+                .iter()
+                .map(|&(slot, index)| of(slot, index))
+                .sum::<usize>();
+            let resident = resident_records.iter().map(|r| r.render_triangles).sum();
+            (listed + cutouts, resident)
+        };
+        let sample = vita_runlog::RuntimeSample {
             fps: measured_fps,
             frame_ms: last_frame_ms,
             physics_ms: last_physics_ms,
@@ -69703,8 +74845,6 @@ fn main() {
             saturated_wheels,
             wheel_contacts,
             chassis_contacts,
-            draw_triangles: world_draw_triangles,
-            total_triangles: render_triangle_count,
             draw_runs,
             skipped_runs,
             gxm_errors,
@@ -69728,17 +74868,13 @@ fn main() {
             pending_loads: usize::from(pending_load.is_some())
                 + usize::from(visual_upload.is_some())
                 + waiting_visuals.len(),
-        });
+        };
+        runlog.sample(sample, triangles);
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetainedPass {
-    Backdrop,
-    Opaque,
-    Cutout,
-    Blend,
-}
+/// The pass a draw is made in, and a batch's own.
+use record_cull::Pass as RetainedPass;
 
 impl RetainedPass {
     /// The pass's name in the run log.
@@ -69959,43 +75095,8 @@ fn physics_triangles_over(
     out: &mut Vec<usize>,
 ) {
     out.clear();
-    let (cx0, cy0) = region_geometry::fine_cell(low);
-    let (cx1, cy1) = region_geometry::fine_cell(high);
-    let (kx0, ky0) = region_geometry::coarse_cell(low);
-    let (kx1, ky1) = region_geometry::coarse_cell(high);
-    let grids: [(
-        &HashMap<(i32, i32), Vec<usize>>,
-        &HashMap<(i32, i32), Vec<usize>>,
-        &[usize],
-    ); 2] = [
-        (
-            &physics.drive_surface_grid.cells,
-            &physics.drive_surface_grid.coarse_cells,
-            &physics.drive_surface_grid.global_triangles,
-        ),
-        (
-            &physics.collision_grid.cells,
-            &physics.collision_grid.coarse_cells,
-            &physics.collision_grid.global_triangles,
-        ),
-    ];
-    for (fine, coarse, global) in grids {
-        for x in cx0..=cx1 {
-            for y in cy0..=cy1 {
-                if let Some(list) = fine.get(&(x, y)) {
-                    out.extend_from_slice(list);
-                }
-            }
-        }
-        for x in kx0..=kx1 {
-            for y in ky0..=ky1 {
-                if let Some(list) = coarse.get(&(x, y)) {
-                    out.extend_from_slice(list);
-                }
-            }
-        }
-        out.extend_from_slice(global);
-    }
+    physics.drive_surface_grid.extend_over(low, high, out);
+    physics.collision_grid.extend_walls(low, high, true, out);
     out.sort_unstable();
     out.dedup();
 }
@@ -70105,7 +75206,7 @@ unsafe fn draw_pool_programmed(
         let with_lights = lit_ready
             && batch.alpha_mode == world_semantics::WorldAlphaMode::Cutout as u8
             && batch_fits(&world.lights, batch, mem::size_of::<u32>());
-        let translucent = world_semantics::translucent_texture(texture.hash);
+        let translucent = texture.translucent;
         let lit_draw = with_lights.then_some(translucent).filter(|&translucent| {
             if translucent {
                 translucent_ready
@@ -70483,7 +75584,7 @@ unsafe fn draw_resident_cutouts(
             .get(index)
             .and_then(|batch| batch.texture)
             .and_then(|texture| visual.textures.get(texture))
-            .is_some_and(|texture| world_semantics::translucent_texture(texture.hash));
+            .is_some_and(|texture| texture.translucent);
         if translucent == writing {
             writing = !translucent;
             let mode = if writing {
@@ -70588,6 +75689,10 @@ unsafe fn draw_retained_world_in(
     dev_view: DevView,
     beam: Option<&[usize]>,
 ) -> (usize, usize) {
+    // Most records have none of a pass's.
+    if visible_batches.is_empty() {
+        return (0, 0);
+    }
     let mut runs = 0usize;
     let mut skipped = 0usize;
     // The world lit per vertex as the original lights every world draw
@@ -70630,20 +75735,16 @@ unsafe fn draw_retained_world_in(
         batch
             .texture
             .and_then(|slot| gpu_textures.get(slot))
-            .is_some_and(|texture| world_semantics::translucent_texture(texture.hash))
+            .is_some_and(|texture| texture.translucent)
             && batch.alpha_mode == world_semantics::WorldAlphaMode::Cutout as u8
     };
-    let program_of = |batch: &region_cook::RetainedBatch| {
-        let hash = gpu_textures.get(batch.texture?)?.hash;
-        world_lit::draw_for(
-            batch,
-            world_semantics::translucent_texture(hash),
-            lit,
-            programs,
-        )
-        .filter(|_| {
+    let program_as = |batch: &region_cook::RetainedBatch, translucent: bool| {
+        world_lit::draw_for(batch, translucent, lit, programs).filter(|_| {
             !world.lights.ptr.is_null() && batch_fits(&world.lights, batch, mem::size_of::<u32>())
         })
+    };
+    let program_of = |batch: &region_cook::RetainedBatch| {
+        program_as(batch, gpu_textures.get(batch.texture?)?.translucent)
     };
     let one_pass_level = 1.0f32;
     let beam_draw = BEAM_DRAW.get();
@@ -70669,15 +75770,7 @@ unsafe fn draw_retained_world_in(
             skipped += 1;
             continue;
         };
-        let batch_pass = if batch.backdrop {
-            RetainedPass::Backdrop
-        } else if batch.alpha_mode == world_semantics::WorldAlphaMode::Blend as u8 {
-            RetainedPass::Blend
-        } else if batch.alpha_mode == world_semantics::WorldAlphaMode::Cutout as u8 {
-            RetainedPass::Cutout
-        } else {
-            RetainedPass::Opaque
-        };
+        let batch_pass = RetainedPass::of(batch.backdrop, batch.alpha_mode);
         if batch_pass != pass {
             continue;
         }
@@ -70690,7 +75783,11 @@ unsafe fn draw_retained_world_in(
         if backdrop_sweep != 0 && translucent_of(batch) != (backdrop_sweep == 2) {
             continue;
         }
-        let batch_color = if !dev_view.tints_world() {
+        // The one colour of a draw no light per vertex is given to.
+        let batch_color = || {
+            if dev_view.tints_world() {
+                return dev_view_tint(batch.debug_class, dev_view);
+            }
             let lit = lighting
                 .map(|lighting| {
                     // Lit afterwards per vertex (item 60): drawn plain here
@@ -70714,8 +75811,6 @@ unsafe fn draw_retained_world_in(
             } else {
                 lit
             }
-        } else {
-            dev_view_tint(batch.debug_class, dev_view)
         };
         runs += 1;
         if let Some(texture_slot) = batch.texture {
@@ -70785,7 +75880,7 @@ unsafe fn draw_retained_world_in(
             // world's, and a panorama's while the backdrop writes depth. The
             // cutout pass's callers leave depth written, and the backdrop's
             // while it sweeps (`BACKDROP_SWEEP`).
-            let translucent = world_semantics::translucent_texture(texture.hash);
+            let translucent = texture.translucent;
             let depth_off = (pass == RetainedPass::Cutout || backdrop_sweep != 0)
                 && !CAR_PART_DRAW.load(Ordering::Relaxed)
                 && world_lit::program_for(batch, translucent)
@@ -70796,7 +75891,7 @@ unsafe fn draw_retained_world_in(
                 sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
             }
             // Its program (`world_lit`): the pack's state.
-            let program = program_of(batch);
+            let program = program_as(batch, translucent);
             if let Some(program) = program {
                 let lights = (world.lights.ptr as *const u32).add(batch.vertex_offset);
                 // The alpha written: a road's or a floor's t0.a v0.a, the
@@ -70892,6 +75987,7 @@ unsafe fn draw_retained_world_in(
                 let lights = (world.lights.ptr as *const u32).add(batch.vertex_offset);
                 let speculars = (world.speculars.ptr as *const u32).add(batch.vertex_offset);
                 let envmap = (world.envmap.ptr as *const u32).add(2 * batch.vertex_offset);
+                let batch_color = batch_color();
                 let channel = |shift: u32| ((batch_color >> shift) & 0xFF) as f32 / 255.0;
                 let tint = [channel(0), channel(8), channel(16), channel(24)];
                 let draw = refusals.attempt();
@@ -70930,7 +76026,7 @@ unsafe fn draw_retained_world_in(
                 TRIANGLES,
                 vertices,
                 batch.vertex_count,
-                batch_color,
+                batch_color(),
                 &mut failed_call,
             );
             if opaque {
@@ -71058,6 +76154,52 @@ unsafe fn draw_retained_car_part(
     (runs, skipped)
 }
 
+/// [`draw_retained_car_part`] for a racer's part no pass has lit
+/// (`racer_colour`): its batches in the car's skin in the first of `tints`,
+/// its glass in the last and the others in the second.
+unsafe fn draw_unlit_racer_part(
+    refusals: &mut draw_refusals::DrawRefusals,
+    part: &RetainedWorld,
+    car: &OpponentCar,
+    tints: [u32; 3],
+    passes: &[RetainedPass],
+) -> (usize, usize) {
+    let group = |batch: &region_cook::RetainedBatch| {
+        let glass = batch.alpha_mode == world_semantics::WorldAlphaMode::Blend as u8;
+        match batch.texture {
+            Some(slot) if car.spots.skin == Some(slot) => 0,
+            None if glass => 2,
+            _ => 1,
+        }
+    };
+    let mut batches = Vec::with_capacity(part.batches.len());
+    let (mut runs, mut skipped) = (0usize, 0usize);
+    CAR_PART_DRAW.store(true, Ordering::Relaxed);
+    for (index, tint) in tints.into_iter().enumerate() {
+        batches.clear();
+        batches.extend((0..part.batches.len()).filter(|&at| group(&part.batches[at]) == index));
+        if batches.is_empty() {
+            continue;
+        }
+        for &pass in passes {
+            let (pass_runs, pass_skipped) = draw_retained_world(
+                refusals,
+                part,
+                &batches,
+                &car.gpu_textures,
+                tint,
+                pass,
+                None,
+                DevView::Off,
+            );
+            runs += pass_runs;
+            skipped += pass_skipped;
+        }
+    }
+    CAR_PART_DRAW.store(false, Ordering::Relaxed);
+    (runs, skipped)
+}
+
 /// A car's decals (`car_decals`) over its body and its glass, after its
 /// blend pass, writing no depth (their textures' blend byte 1,
 /// `0x5BCC30`): the player's car's and a racer's.
@@ -71095,29 +76237,15 @@ unsafe fn pool_slice_free_space(slice_end: u32) -> u32 {
 /// The ground a lamp mirrors under (item 57): the highest drive surface at
 /// or below it in the resident physics.
 fn flare_ground(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     position: [f32; 3],
 ) -> Option<f32> {
     let point = [position[0], position[1]];
-    let local = grid
-        .cells
-        .get(&region_geometry::fine_cell(point))
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let coarse = grid
-        .coarse_cells
-        .get(&region_geometry::coarse_cell(point))
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
     world_flares::ground_below(
-        local
-            .iter()
-            .chain(coarse.iter())
-            .chain(grid.global_triangles.iter())
-            .filter_map(|&index| {
-                surface_height::triangle_height_at_xy(&triangles.get(index)?.p, point)
-            }),
+        grid.at(point).filter_map(|index| {
+            surface_height::triangle_height_at_xy(&triangles.get(index)?.p, point)
+        }),
         position[2],
     )
 }
@@ -71228,17 +76356,80 @@ unsafe fn draw_depth_pass(
 /// its faces: 384 quads.
 const ENVMAP_FLARE_VERTICES: usize = 384 * 6;
 
-/// The lamps' glows into a face of the car's cube (item 14): as
-/// [`draw_flares`], facing the face's camera, their vertices written into
-/// `vertices`, this frame's slice of a persistent buffer, since the cube's
-/// scenes come before the display's and vita2d's pool is reset at its start.
-/// The draws, and the vertices used; what does not fit is not drawn.
-unsafe fn draw_cube_flares(
+/// The rearview mirror's lamps' vertices a frame (item 108).
+const MIRROR_LAMP_VERTICES: usize = rearview::MOST_LAMPS * 6;
+
+/// The rearview mirror's two textures over its target (`0x5CAF72`,
+/// `0x5CAFAA`, `rearview`), the depth test off: the tint blended over the
+/// picture, then the mask's alpha in place of the target's. `quad` is
+/// `rearview::TARGET_QUAD` in a vertex buffer. Whether the shape was laid;
+/// without both textures and the blend's program neither is.
+unsafe fn draw_mirror_shape(
+    refusals: &mut draw_refusals::DrawRefusals,
+    front_end: &FrontEnd,
+    quad: *const TextureVertex,
+) -> bool {
+    let texture = |name: &str| {
+        front_end
+            .textures
+            .get(&feng::feng_hash(name))
+            .map(|texture| texture.gpu.active_ptr())
+            .filter(|texture| !texture.is_null())
+    };
+    let (Some(tint), Some(mask), true) = (
+        texture(rearview::TINT),
+        texture(rearview::MASK),
+        nfsu2_fe_shape_ready() != 0,
+    ) else {
+        return false;
+    };
+    #[rustfmt::skip]
+    const IDENTITY: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let context = vita2d_get_context();
+    let matrix = _vita2d_ortho_matrix;
+    _vita2d_ortho_matrix = IDENTITY;
+    sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    let mut laid = true;
+    for (layer, blend) in [(tint, 0), (mask, 8)] {
+        nfsu2_set_fe_blend(blend);
+        let attempt = refusals.attempt();
+        let mut failed_call = 0u32;
+        let result = nfsu2_draw_array_textured(
+            layer,
+            TRIANGLES,
+            quad,
+            rearview::TARGET_QUAD.len(),
+            rgba8(255, 255, 255, 255),
+            &mut failed_call,
+        );
+        laid &= refusals.record(result, failed_call, "rearview_shape", attempt);
+    }
+    nfsu2_set_fe_blend(0);
+    sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
+    sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
+    _vita2d_ortho_matrix = matrix;
+    laid
+}
+
+/// The lamps' glows into a face of the car's cube (item 14) or the rearview
+/// mirror (item 108): as [`draw_flares`], facing the view whose right and up
+/// are `axes`, their vertices written into `vertices`, this frame's slice of
+/// a persistent buffer, since these scenes come before the display's and
+/// vita2d's pool is reset at its start. The draws, and the vertices used;
+/// what does not fit is not drawn.
+unsafe fn draw_view_flares(
     refusals: &mut draw_refusals::DrawRefusals,
     textures: &[Option<Rc<GpuTexture>>; 3],
     quads: &mut [world_flares::FlareQuad],
-    camera: &car_envmap::FaceCamera,
+    [right, up]: [[f32; 3]; 2],
     vertices: &mut [TextureVertex],
+    pass: &'static str,
 ) -> (usize, usize) {
     let key = |quad: &world_flares::FlareQuad| (quad.texture, quad.color, quad.alpha / 8);
     quads.sort_unstable_by_key(key);
@@ -71260,9 +76451,9 @@ unsafe fn draw_cube_flares(
             let corner = |across: f32, upward: f32, u: f32, v: f32| {
                 let s = quad.half_size;
                 TextureVertex {
-                    x: quad.center[0] + (camera.right[0] * across + camera.up[0] * upward) * s,
-                    y: quad.center[1] + (camera.right[1] * across + camera.up[1] * upward) * s,
-                    z: quad.center[2] + (camera.right[2] * across + camera.up[2] * upward) * s,
+                    x: quad.center[0] + (right[0] * across + up[0] * upward) * s,
+                    y: quad.center[1] + (right[1] * across + up[1] * upward) * s,
+                    z: quad.center[2] + (right[2] * across + up[2] * upward) * s,
                     u,
                     v,
                 }
@@ -71287,7 +76478,7 @@ unsafe fn draw_cube_flares(
             &mut failed_call,
         );
         used += count;
-        if refusals.record(result, failed_call, "cube_flares", attempt) {
+        if refusals.record(result, failed_call, pass, attempt) {
             runs += 1;
         }
     }
@@ -71377,6 +76568,89 @@ unsafe fn draw_flares(
         }
     }
     (runs, skipped)
+}
+
+/// The coronas for the light trails' target (item 215, `light_trails`):
+/// their corners in the frame's pool, the frame's alpha cleared and their
+/// depths' codes written there, and the coronas staged for the target's
+/// scene at the world's doubling times the frame's `gain`. Whether they are;
+/// a frame with none has nothing to stage. The caller has the depth test at
+/// less or equal, the writes off and the world's matrix set.
+unsafe fn stage_trails(
+    refusals: &mut draw_refusals::DrawRefusals,
+    textures: &[Option<Rc<GpuTexture>>; 3],
+    quads: &mut [world_flares::FlareQuad],
+    camera: ChaseCamera,
+    gain: [f32; 3],
+    pool_slice_end: u32,
+) -> bool {
+    if quads.is_empty() || quads.len() > light_trails::MOST {
+        return false;
+    }
+    let count = quads.len();
+    let positions_bytes = count * 4 * mem::size_of::<[f32; 5]>();
+    let lights_bytes = count * 4 * mem::size_of::<u32>();
+    let indices_bytes = count * 12 * mem::size_of::<u16>();
+    let bytes = (positions_bytes + lights_bytes + indices_bytes) as u32;
+    // The alpha's clear takes a few vertices after it.
+    if bytes
+        .saturating_add(1024)
+        .saturating_add(OVERLAY_POOL_RESERVE)
+        .saturating_add(POOL_BOUNDARY_GUARD)
+        > pool_slice_free_space(pool_slice_end)
+    {
+        return false;
+    }
+    let ptr = vita2d_pool_memalign(bytes, 16) as *mut u8;
+    if ptr.is_null() {
+        return false;
+    }
+    let positions = std::slice::from_raw_parts_mut(ptr as *mut [f32; 5], count * 4);
+    let lights = std::slice::from_raw_parts_mut(ptr.add(positions_bytes) as *mut u32, count * 4);
+    let indices = std::slice::from_raw_parts_mut(
+        ptr.add(positions_bytes + lights_bytes) as *mut u16,
+        count * 12,
+    );
+    let view = light_trails::View {
+        eye: camera.eye,
+        right: camera.right,
+        up: camera.up,
+        forward: camera.forward,
+    };
+    let counts =
+        light_trails::fill(quads, &view, positions, lights, indices).map(|count| count as u32);
+    let textures: [*const c_void; light_trails::TEXTURES] = std::array::from_fn(|slot| {
+        textures[slot]
+            .as_deref()
+            .map_or(std::ptr::null(), |texture| {
+                texture.active_ptr() as *const c_void
+            })
+    });
+    let scale = [
+        WORLD_SHADER_SCALE * gain[0],
+        WORLD_SHADER_SCALE * gain[1],
+        WORLD_SHADER_SCALE * gain[2],
+        0.0,
+    ];
+    let context = vita2d_get_context();
+    sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    clear_world_alpha(refusals, pool_slice_end);
+    sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
+    sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
+    let attempt = refusals.attempt();
+    let mut failed_call = 0u32;
+    let result = nfsu2_trails_mask(
+        positions.as_ptr(),
+        lights.as_ptr(),
+        indices.as_ptr(),
+        count,
+        textures.as_ptr(),
+        counts.as_ptr(),
+        scale.as_ptr(),
+        &mut failed_call,
+    );
+    refusals.record(result, failed_call, "light_trails", attempt)
 }
 
 /// Draws the world's effects (item 55): their particles' quads, world space,
@@ -71680,6 +76954,38 @@ unsafe fn draw_rain(
     (runs, skipped)
 }
 
+/// Draws the frame's Horizon Fog (item 215): one draw of the grid's cells
+/// that have any glow, their vertices in the frame's pool. The caller has
+/// the depth test at less or equal and the writes off.
+unsafe fn draw_horizon_fog(
+    refusals: &mut draw_refusals::DrawRefusals,
+    fog: &horizon_fog::HorizonFog,
+    pool_slice_end: u32,
+) -> bool {
+    let bytes = (horizon_fog::MOST_VERTICES * mem::size_of::<horizon_fog::Vertex>()) as u32;
+    if bytes
+        .saturating_add(OVERLAY_POOL_RESERVE)
+        .saturating_add(POOL_BOUNDARY_GUARD)
+        > pool_slice_free_space(pool_slice_end)
+    {
+        return false;
+    }
+    let ptr = vita2d_pool_memalign(bytes, mem::align_of::<horizon_fog::Vertex>() as u32)
+        as *mut horizon_fog::Vertex;
+    if ptr.is_null() {
+        return false;
+    }
+    let vertices = std::slice::from_raw_parts_mut(ptr, horizon_fog::MOST_VERTICES);
+    let count = fog.vertices(CAMERA_NEAR, view_distance(), vertices);
+    if count == 0 {
+        return true;
+    }
+    let attempt = refusals.attempt();
+    let mut failed_call = 0u32;
+    let result = nfsu2_draw_horizon_fog(vertices.as_ptr(), count, &mut failed_call);
+    refusals.record(result, failed_call, "horizon_fog", attempt)
+}
+
 /// Draws the rain's tint (N7, `rain_tint`, `0x5C7140`): the frame's colour
 /// times twice `tint`'s (`DESTCOLOR / SRCCOLOR`, the front end's blend 9),
 /// over the original's `WHITE16X16_NOALPHA` through `FE`'s doubling; the
@@ -71834,11 +77140,14 @@ unsafe fn draw_screen_triangles(
 }
 
 /// The rearview mirror's quad (item 108): its target's colour on the screen
-/// at `corners`, (x, y, u, v) from top left round clockwise, opaque.
+/// at `corners`, (x, y, u, v) from top left round clockwise. With its
+/// `shape` laid (`draw_mirror_shape`), blended by the target's alpha at the
+/// front end's doubled colour (`0x5CC1B3`); without, opaque as it is.
 unsafe fn draw_mirror_quad(
     refusals: &mut draw_refusals::DrawRefusals,
     texture: *mut c_void,
     corners: &[[f32; 4]; 4],
+    shape: bool,
     pool_slice_end: u32,
 ) {
     if texture.is_null() {
@@ -71865,7 +77174,8 @@ unsafe fn draw_mirror_quad(
     }
     let attempt = refusals.attempt();
     let mut failed_call = 0u32;
-    nfsu2_set_opaque(1);
+    nfsu2_set_opaque(i32::from(!shape));
+    nfsu2_set_tint_scale(if shape { rearview::QUAD_SCALE } else { 1.0 });
     let result = nfsu2_draw_array_textured(
         texture,
         TRIANGLES,
@@ -71874,6 +77184,7 @@ unsafe fn draw_mirror_quad(
         rgba8(255, 255, 255, 255),
         &mut failed_call,
     );
+    nfsu2_set_tint_scale(1.0);
     nfsu2_set_opaque(0);
     refusals.record(result, failed_call, "rearview", attempt);
 }
@@ -72184,6 +77495,122 @@ unsafe fn pool_vertices(
     Some(ptr)
 }
 
+/// A view that draws the traffic: its camera, and which of the lights a car
+/// keeps is its own.
+struct TrafficEye {
+    eye: [f32; 3],
+    frame: car_light::Frame,
+    view: traffic_look::View,
+}
+
+/// The tint scale the traffic draws at: its light runs to 2, as the car
+/// shader's diffuse does, and [`traffic_tint`] is at half.
+const TRAFFIC_LIGHT_SCALE: f32 = 2.0;
+
+/// A traffic car's light in one colour, at half (item 84): `0x48ED60`'s
+/// harmonic round it, the key lights fixed to the view's camera and the
+/// lamps that reach it, through its paint (`traffic_look::tint`), taken when
+/// it is its turn (`traffic_look::Look::light`).
+fn traffic_tint(
+    look: &mut traffic_look::Look,
+    eye: &TrafficEye,
+    (index, car, model): (usize, &traffic::Car, &TrafficModelGpu),
+    lamps: &[car_light::Lamp],
+    scales: &car_light::Scales,
+) -> u32 {
+    let mut micros = 0;
+    let light = look.light(eye.view, index, &mut || {
+        let started = Instant::now();
+        let [forward, left, up] = car.axes;
+        let frame = car_light::Frame { forward, left, up };
+        let harmonic =
+            car_light::car_harmonic_scaled(&eye.frame, &frame, car.position, lamps, scales);
+        let toward = std::array::from_fn(|axis| eye.eye[axis] - car.position[axis]);
+        // The skin the draw picks: its own, else the first.
+        let skin = model.skins.iter().position(|(skin, _)| *skin == car.skin);
+        let skin_light = model.skin_light.get(skin.unwrap_or(0)).copied();
+        let light = traffic_look::tint(
+            &harmonic,
+            frame.to_local(toward),
+            model.half,
+            &model.paint,
+            skin_light.unwrap_or(0.0),
+        );
+        micros = started.elapsed().as_micros() as u64;
+        light
+    });
+    look.tally.light_us += micros;
+    let byte = |v: f32| (v / TRAFFIC_LIGHT_SCALE * 255.0).round().clamp(0.0, 255.0) as u8;
+    rgba8(byte(light[0]), byte(light[1]), byte(light[2]), 255)
+}
+
+/// The traffic's shadows of this frame (`traffic_look::Look::lay`), a draw a
+/// run of them, on the ground under everything and writing no depth.
+unsafe fn draw_traffic_shadows(
+    refusals: &mut draw_refusals::DrawRefusals,
+    look: &mut traffic_look::Look,
+    models: &[Option<TrafficModelGpu>],
+    pool_slice_end: u32,
+) -> (usize, usize) {
+    look.order_shadows();
+    let (mut runs, mut skipped, mut at) = (0, 0, 0);
+    let context = vita2d_get_context();
+    sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
+    while let Some(run) = look.run(at) {
+        at = run.end;
+        let texture = models
+            .get(run.model)
+            .and_then(Option::as_ref)
+            .and_then(|model| model.shadow.as_deref())
+            .filter(|texture| !texture.active_ptr().is_null());
+        let bytes = (run.vertices * mem::size_of::<TextureVertex>()) as u32;
+        let room = bytes
+            .saturating_add(OVERLAY_POOL_RESERVE)
+            .saturating_add(POOL_BOUNDARY_GUARD)
+            <= pool_slice_free_space(pool_slice_end);
+        let (Some(texture), true) = (texture, room) else {
+            skipped += 1;
+            continue;
+        };
+        let ptr = vita2d_pool_memalign(bytes, mem::align_of::<TextureVertex>() as u32)
+            as *mut TextureVertex;
+        if ptr.is_null() {
+            skipped += 1;
+            continue;
+        }
+        let vertices = std::slice::from_raw_parts_mut(ptr, run.vertices);
+        for (vertex, (position, uv)) in vertices.iter_mut().zip(look.vertices(run)) {
+            *vertex = TextureVertex {
+                x: position[0],
+                y: position[1],
+                z: position[2],
+                u: uv[0],
+                v: uv[1],
+            };
+        }
+        let attempt = refusals.attempt();
+        let mut failed_call = 0u32;
+        // The colour as `draw_car_shadow`'s: the texture is black.
+        let result = nfsu2_draw_array_textured(
+            texture.active_ptr(),
+            TRIANGLES,
+            vertices.as_ptr(),
+            run.vertices,
+            rgba8(255, 255, 255, run.alpha),
+            &mut failed_call,
+        );
+        runs += 1;
+        if !refusals.record(result, failed_call, "traffic shadows", attempt) {
+            skipped += 1;
+        }
+    }
+    sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
+    sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
+    look.tally.draws += runs as u32;
+    (runs, skipped)
+}
+
 unsafe fn draw_car_shadow(
     refusals: &mut draw_refusals::DrawRefusals,
     texture: Option<&GpuTexture>,
@@ -72449,73 +77876,6 @@ const MUSIC_FILL_FRAMES: usize = 8 * 1152;
 /// defaults without them.
 fn music_options(settings: &pause_menu::Settings) -> music_playlist::TraxOptions {
     trax_screen::options_of(settings)
-}
-
-/// The original's pause mode for what the port has up over the world
-/// (`music_runtime::Overlay`): a pause page by its page, the race prompt
-/// being the engage dialog's (`UI_EngageRaceDialog`, 0x11), then the
-/// status screen and the SMS. The shop's and a shoot's engage dialogs are
-/// not pause pages here and play on as theirs.
-fn music_overlay(
-    pause_open: bool,
-    page: pause_menu::Page,
-    status: bool,
-    sms: bool,
-) -> Option<music_runtime::Overlay> {
-    use music_runtime::Overlay;
-    if pause_open {
-        Some(match page {
-            pause_menu::Page::RacePrompt => Overlay::Engage,
-            pause_menu::Page::WorldMap => Overlay::WorldMap,
-            _ => Overlay::PauseMenu,
-        })
-    } else if status {
-        Some(Overlay::Status)
-    } else if sms {
-        Some(Overlay::Sms)
-    } else {
-        None
-    }
-}
-
-/// The front end scene a menu page stands in, for the music's context
-/// (the original's shops and crib are front end scenes with the menu
-/// songs and their own ambience beds); `None` for the pause menu proper.
-fn music_scene(page: pause_menu::Page) -> Option<music_runtime::FeScene> {
-    use music_runtime::FeScene;
-    use pause_menu::Page;
-    Some(match page {
-        Page::CarSelect => FeScene::CarLot,
-        Page::Garage => FeScene::Crib,
-        Page::GraphicsShop
-        | Page::PaintAreas
-        | Page::Paint
-        | Page::VinylLayers
-        | Page::VinylCategories
-        | Page::Vinyls
-        | Page::VinylColours
-        | Page::DecalZones
-        | Page::Decals => FeScene::PaintShop,
-        Page::BodyShop
-        | Page::BodyParts
-        | Page::Specialties
-        | Page::SpecialtyParts
-        | Page::Neon
-        | Page::TrunkAudio
-        | Page::TrunkSlots
-        | Page::RimBrands
-        | Page::Rims
-        | Page::Spinners => FeScene::PartsShop,
-        Page::Performance
-        | Page::PerfPackage
-        | Page::PerfParts
-        | Page::TuneModes
-        | Page::TuneMain
-        | Page::TuneCategories
-        | Page::TuneSliders
-        | Page::Dyno => FeScene::PerformanceShop,
-        _ => return None,
-    })
 }
 
 /// What the game asks of the music thread.
@@ -73626,6 +78986,10 @@ fn install_control(answer: &ShopAnswer) -> Option<fe_sounds::Control> {
             _ => Control::Generic,
         },
         ShopAnswer::AddPaint { .. } => Control::Paint,
+        ShopAnswer::BodyPart {
+            slot: car_body::BodySlot::ExhaustTip,
+            ..
+        } => fe_screen_sounds::install_by_slot(car_parts_db::slot::EXHAUST).0,
         _ => Control::Generic,
     })
 }

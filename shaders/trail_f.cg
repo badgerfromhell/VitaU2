@@ -1,0 +1,32 @@
+// A corona into the light trails' target (item 215, src/light_trails.rs),
+// which has no depth of its own. The frame's alpha holds, at each of its
+// pixels, the code of the farthest corona the world leaves in view there,
+// so a corona is in view where that code is not less than its own. `frame`
+// is read point sampled at the four pixels a half-size one covers, and the
+// corona weighed by how many of them have it in view. uScale is the world
+// shaders' doubling times the frame's gain, channel by channel; added
+// ONE/ONE, alpha not written.
+float4 main(
+    float2 vTexcoord : TEXCOORD0,
+    float4 vLight : TEXCOORD1,
+    float4 vPlace : TEXCOORD2,
+    uniform sampler2D tex : TEXUNIT0,
+    uniform sampler2D frame : TEXUNIT1,
+    uniform float4 uScale) : COLOR
+{
+    float depth = max(vPlace.w, 0.001f);
+    float2 at = float2(
+        vPlace.x / depth * 0.5f + 0.5f,
+        0.5f - vPlace.y / depth * 0.5f);
+    float2 texel = float2(0.5f / 960.0f, 0.5f / 544.0f);
+    float4 codes = float4(
+        tex2D(frame, at + float2(-texel.x, -texel.y)).a,
+        tex2D(frame, at + float2(texel.x, -texel.y)).a,
+        tex2D(frame, at + float2(-texel.x, texel.y)).a,
+        tex2D(frame, at + texel).a);
+    float least = vLight.a - 0.5f / 255.0f;
+    float4 seen = step(float4(least, least, least, least), codes);
+    float share = dot(seen, float4(0.25f, 0.25f, 0.25f, 0.25f));
+    float3 glow = tex2D(tex, vTexcoord).rgb * vLight.rgb * uScale.rgb;
+    return float4(glow * share, 0.0f);
+}

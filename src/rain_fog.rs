@@ -39,7 +39,7 @@
 //! `f32` store at each of the instructions' stores.
 
 use crate::native_math::f;
-use crate::regional_grid::{regional, Grid, Query, Smoother};
+use crate::regional_grid::{regional, Grid, Smoother};
 
 /// The four resources, in the order the research and the native code read
 /// them.
@@ -190,7 +190,8 @@ pub fn blend(input: &BlendInput, prior: Destination, prior_colour: [u32; 3]) -> 
 pub struct FogQueries {
     /// The rain's radius (`Fog Blend Distance`'s row 0 field 0, else 50).
     pub rain_radius: f64,
-    pub distance_query: Option<Query>,
+    /// `Fog Blend Distance`'s row there, where it was asked.
+    pub distance_row: Option<usize>,
 }
 
 /// `0x614300`'s whole: the regional queries at `xy` (the camera's x and y)
@@ -214,7 +215,7 @@ pub fn fog_at(
 ) -> (Blended, FogQueries) {
     let none = FogQueries {
         rain_radius: DEFAULT_RADIUS,
-        distance_query: None,
+        distance_row: None,
     };
     let (Some(normal), Some(night)) = (grids[0], grids[1]) else {
         return (
@@ -252,7 +253,7 @@ pub fn fog_at(
             none,
         );
     }
-    let normal_row = regional(
+    regional(
         normal,
         &mut states[0],
         xy[0],
@@ -260,9 +261,8 @@ pub fn fog_at(
         DEFAULT_RADIUS,
         true,
         buffers[0],
-    )
-    .getter_values;
-    let night_row = regional(
+    );
+    regional(
         night,
         &mut states[1],
         xy[0],
@@ -270,39 +270,36 @@ pub fn fog_at(
         DEFAULT_RADIUS,
         true,
         buffers[1],
-    )
-    .getter_values;
-    let mut rain_row = None;
+    );
+    let mut raining_row = false;
     let mut queries = none;
     if f(intensity) > 0.0 {
         if let (Some(distance), true) = (grids[3], available[3]) {
-            let found = distance.query(f(xy[0]), f(xy[1]));
-            queries.rain_radius = f(distance.row(found.row)[0]);
-            queries.distance_query = Some(found);
+            let found = distance.row_at(f(xy[0]), f(xy[1]));
+            queries.rain_radius = f(distance.row(found)[0]);
+            queries.distance_row = Some(found);
         }
         if let (Some(raining), true) = (grids[2], available[2]) {
-            rain_row = Some(
-                regional(
-                    raining,
-                    &mut states[2],
-                    xy[0],
-                    xy[1],
-                    queries.rain_radius,
-                    true,
-                    buffers[2],
-                )
-                .getter_values,
+            regional(
+                raining,
+                &mut states[2],
+                xy[0],
+                xy[1],
+                queries.rain_radius,
+                true,
+                buffers[2],
             );
+            raining_row = true;
         }
     }
     let blended = blend(
         &BlendInput {
-            normal: Some(&normal_row),
-            night: Some(&night_row),
+            normal: Some(states[0].getter_values(true)),
+            night: Some(states[1].getter_values(true)),
             phase,
             night_flag,
             intensity,
-            rain: rain_row.as_deref(),
+            rain: raining_row.then(|| states[2].getter_values(true)),
             debug: false,
         },
         prior,

@@ -36,8 +36,9 @@
 //!   timer asks.
 //!
 //! What it does not (the report weighs a finding against these):
-//! - the cars are stock: no fitted parts (`opponent_fit`), the full model
-//!   the canon body on each car's own mass, driveline, chassis and tyres;
+//! - the cars are stock: no fitted parts (`opponent_fit`), else as the
+//!   runtime builds them (`racer_car`; the sweep before 2026-12-26 raced
+//!   them on a stand-in body, which corners at half the grip);
 //! - no player car on the road;
 //! - the human: with `SWEEP_HUMAN` unset, beside each racer (each racer's
 //!   own place as its nearest human, so the far belt `0x402180` and the
@@ -48,6 +49,10 @@
 //!   the rule's reach is early only past one planning gap, `0x42ABD0`'s
 //!   0.2 s and its slot of eight frames: the rule is read at the full
 //!   planning alone);
+//! - a drag's knock-outs as the runtime's: a racer totaled (a hit of 30 or
+//!   more, `0x59FB70`) or with a blown engine is out and parked, "OUT" and
+//!   no "DNF" (since 2026-12-26: before, one that met a barrier's end at
+//!   170 km/h drove on against it to the cap and read as hung);
 //! - a Lap KO is a Quick Race's circuit with the option on, never a career
 //!   race, and an outrun has no route: neither is swept.
 //!
@@ -72,17 +77,27 @@
 //! world's props (ours, encyclopedia 36.7), which the original's hull
 //! never meets: the runtime's default since 2026-12-11 (Drawn walls: No
 //! one), the sweep without it Drawn walls' Everyone and Racers only;
+//! `SWEEP_FACES=off` leaves out the original's unflagged upright faces (the
+//! pillars and dividers the contact takes since 2026-12-26);
+//! `SWEEP_SEED=1,2` races each of those seeds; `SWEEP_HUMAN=60` keeps the
+//! player 60 m from each racer and `SWEEP_HUMAN=leader` where the race's
+//! leader is; `SWEEP_ROAM=seconds` lets each race's
+//! field loose in free roam from its grid for that long instead, on the free
+//! roads and with no barriers (`Entrant::roam`), its measure the TOTAL's
+//! walls and kilometres;
 //! `SWEEP_NO_GROUND=off` leaves `0x604740`'s resets out (off every polygon
 //! and the lost route), to weigh them). The
-//! cook is
-//! `../vita-build/cooked-v24` (Region D's `cooked-v24-regiond`) and the
-//! game `../nfsu2/`, beside the checkout; a race whose region has no cook
-//! there is left out.
+//! cook is the build's, `../vita-build/cooked-vN` (Region D's
+//! `cooked-vN-regiond`, [`cooked_files`]), with `SWEEP_COOK=memory` this
+//! tree's own cooked in memory, before any is made, or with
+//! `SWEEP_COOK=v24` an older build's; the game is
+//! `../nfsu2/`, beside the checkout. A race whose region has no cook there
+//! is left out.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ai_mellow::Ground;
 use crate::ai_test_race::{Body, Opponent, Standings};
@@ -90,6 +105,7 @@ use crate::career::{bstring_hash, Catalogue};
 use crate::career_field::{Car, Entrant, Frame, MOST};
 use crate::career_race::Race;
 use crate::chassis_contact::{self, CarState, ContactWorld, Polygon, PortBody};
+use crate::cook_driver::CookedFiles;
 use crate::drivable_sections::DrivableSections;
 use crate::race_route::{Checkpoints, RaceRoute};
 use crate::region_geometry::{self, CollisionGrid, DriveSurfaceGrid, PhysicsTri, SurfaceGrid};
@@ -135,14 +151,96 @@ pub(crate) struct RegionData {
     pub(crate) markers: Vec<u8>,
 }
 
-/// The shipped cook (`cooked/vN` on the card is `vita-build/cooked-vN`):
-/// the fingerprint whose records are `region`'s payload records, by the
-/// most alike set (Jaccard over the record numbers).
+/// The cook the sweeps and the real-ground tests read `region`'s records
+/// from, and what to call it: the build's own (`cooked/vN` on the card is
+/// `vita-build/cooked-vN`), the fingerprint whose records are `payload`, by
+/// the most alike set (Jaccard over the record numbers), in the folder of
+/// builds `builds`; or with
+/// `SWEEP_COOK=memory` this tree's, cooked in memory once a run, or with
+/// `SWEEP_COOK=v24` that build's, for a before.
+pub(crate) fn cooked_files(
+    region: &'static Region,
+    payload: &std::collections::BTreeSet<usize>,
+    builds: &str,
+) -> Option<(Arc<CookedFiles>, String)> {
+    let asked = std::env::var("SWEEP_COOK").ok();
+    if asked.as_deref() == Some(CookedFiles::MEMORY) {
+        type Cooks = std::sync::Mutex<HashMap<&'static str, Arc<CookedFiles>>>;
+        static COOKS: std::sync::LazyLock<Cooks> = std::sync::LazyLock::new(Default::default);
+        let mut cooks = COOKS.lock().unwrap();
+        let bundle_name = region.bundle.rsplit('/').next()?;
+        let files = match cooks.entry(region.name) {
+            std::collections::hash_map::Entry::Occupied(files) => files.get().clone(),
+            std::collections::hash_map::Entry::Vacant(place) => {
+                let bundle = format!("{ROOT}/nfsu2/TRACKS/{bundle_name}");
+                let files = CookedFiles::open(CookedFiles::MEMORY, "", &bundle)
+                    .unwrap_or_else(|error| panic!("{}: {error}", region.name));
+                place.insert(Arc::new(files)).clone()
+            }
+        };
+        return Some((files, "memory".to_string()));
+    }
+    let version = asked.as_deref().unwrap_or_else(|| {
+        crate::record_cook::COOKED_RECORD_DIRECTORY
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+    });
+    // Region D's organic drags are cooked apart (`cooked-vN-regiond`,
+    // item 213): its records' numbers run over Bayview's, so its own
+    // directory is the one read.
+    let apart = if region.name == crate::track_region::ORGANIC_DRAGS.name {
+        "-regiond"
+    } else {
+        ""
+    };
+    let directory = format!("{builds}/cooked-{version}{apart}");
+    let mut sets = HashMap::<u64, std::collections::BTreeSet<usize>>::new();
+    for entry in std::fs::read_dir(&directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name
+            .strip_suffix(".vrec")
+            .and_then(|stem| stem.strip_prefix("rec-"))
+        else {
+            continue;
+        };
+        let Some((record, hex)) = stem.split_once('-') else {
+            continue;
+        };
+        if let (Ok(record), Ok(fingerprint)) =
+            (record.parse::<usize>(), u64::from_str_radix(hex, 16))
+        {
+            sets.entry(fingerprint).or_default().insert(record);
+        }
+    }
+    let mut best: Option<(f32, u64)> = None;
+    for (fingerprint, set) in sets {
+        let common = set.intersection(payload).count() as f32;
+        let all = set.union(payload).count().max(1) as f32;
+        let alike = common / all;
+        if best.is_none_or(|(b, _)| alike > b) {
+            best = Some((alike, fingerprint));
+        }
+    }
+    let (alike, fingerprint) = best?;
+    if alike < 0.5 {
+        println!("{}: no cook ({alike:.2})", region.name);
+        return None;
+    }
+    let what = format!("{directory} ({fingerprint:016X}, {alike:.2} alike)");
+    let files = CookedFiles::Folder {
+        directory,
+        fingerprint,
+    };
+    Some((Arc::new(files), what))
+}
+
+/// A region's world from its cook ([`cooked_files`]).
 pub(crate) fn load_region(region: &'static Region) -> Option<RegionData> {
-    let version = crate::record_cook::COOKED_RECORD_DIRECTORY
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
     let bundle_name = region.bundle.rsplit('/').next()?;
     let bundle = game_file(&format!("nfsu2/TRACKS/{bundle_name}"))?;
     let directory = crate::track_streamer::parse_track_streamer(&bundle).ok()?;
@@ -150,52 +248,11 @@ pub(crate) fn load_region(region: &'static Region) -> Option<RegionData> {
         .payload_records()
         .map(|record| record.index)
         .collect();
-    let mut best: Option<(f32, String, u64)> = None;
-    // Region D's organic drags are cooked apart (`cooked-vN-regiond`,
-    // item 213): its records' numbers run over Bayview's, so its own
-    // directory is the one read.
-    let directories = if region.name == crate::track_region::ORGANIC_DRAGS.name {
-        vec![format!("{ROOT}/vita-build/cooked-{version}-regiond")]
-    } else {
-        vec![format!("{ROOT}/vita-build/cooked-{version}")]
-    };
-    for cooked in directories {
-        let mut sets = HashMap::<u64, std::collections::BTreeSet<usize>>::new();
-        for entry in std::fs::read_dir(&cooked).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name
-                .strip_suffix(".vrec")
-                .and_then(|stem| stem.strip_prefix("rec-"))
-            else {
-                continue;
-            };
-            let Some((record, hex)) = stem.split_once('-') else {
-                continue;
-            };
-            if let (Ok(record), Ok(fingerprint)) =
-                (record.parse::<usize>(), u64::from_str_radix(hex, 16))
-            {
-                sets.entry(fingerprint).or_default().insert(record);
-            }
-        }
-        for (fingerprint, set) in sets {
-            let common = set.intersection(&payload).count() as f32;
-            let all = set.union(&payload).count().max(1) as f32;
-            let alike = common / all;
-            if best.as_ref().is_none_or(|(b, _, _)| alike > *b) {
-                best = Some((alike, cooked.clone(), fingerprint));
-            }
-        }
-    }
-    let (alike, cooked, fingerprint) = best?;
-    if alike < 0.5 {
-        println!("{}: no cook ({alike:.2})", region.name);
-        return None;
-    }
+    let (files, what) = cooked_files(region, &payload, &format!("{ROOT}/vita-build"))?;
+    let fingerprint = files.fingerprint();
     let mut records = Vec::new();
     for record in payload {
-        let path = crate::record_cook::record_path(&cooked, record, fingerprint);
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(bytes) = files.record(record) else {
             continue;
         };
         if let Ok(cooked) = crate::record_cook::decode_record_wants(
@@ -215,7 +272,7 @@ pub(crate) fn load_region(region: &'static Region) -> Option<RegionData> {
     let barriers = crate::race_barriers::RaceBarriers::build(&bundle, scenery.as_ref()).ok();
     let markers = game_file(&format!("nfsu2/{}/TrackPosMarkersAll.bin", region.routes))?;
     println!(
-        "{}: {} records from {cooked} ({fingerprint:016X}, {alike:.2} alike), {} triangles",
+        "{}: {} records from {what}, {} triangles",
         region.name,
         records.len(),
         records.iter().map(|(_, t)| t.len()).sum::<usize>()
@@ -243,7 +300,11 @@ pub(crate) struct RaceWorld<'a> {
     pub(crate) surface: SurfaceGrid,
     /// `SWEEP_ORIGINAL_ONLY`: the contact's and the wall checks' polygons
     /// the original's alone, the drawn walls left out.
-    original_only: bool,
+    pub(crate) original_only: bool,
+    /// Whether the contact takes the original's unflagged upright faces
+    /// (`region_geometry::is_original_face`), as the game's does since
+    /// 2026-12-26; `SWEEP_FACES=off` leaves them out, as before.
+    pub(crate) faces: bool,
 }
 
 impl<'a> RaceWorld<'a> {
@@ -292,7 +353,16 @@ impl<'a> RaceWorld<'a> {
             collision,
             surface,
             original_only: std::env::var_os("SWEEP_ORIGINAL_ONLY").is_some(),
+            faces: std::env::var("SWEEP_FACES").map_or(true, |value| value != "off"),
         }
+    }
+
+    /// The record whose physics holds triangle `index`.
+    pub(crate) fn record_of(&self, index: usize) -> Option<usize> {
+        self.spans
+            .iter()
+            .find(|(_, span)| span.contains(&index))
+            .map(|(&record, _)| record)
     }
 
     pub(crate) fn span(&self, section: u16) -> Option<Range<usize>> {
@@ -322,6 +392,9 @@ impl<'a> RaceWorld<'a> {
             drawn_walls && !self.original_only,
             out,
         );
+        if !self.faces {
+            out.retain(|&index| !region_geometry::is_original_face(&self.triangles[index]));
+        }
     }
 
     /// The first solid wall (a polygon of the contact's within 0.1 of
@@ -383,10 +456,20 @@ impl<'a> RaceWorld<'a> {
 }
 
 /// `main.rs`'s `WorldGround` for one racer: its own context.
-struct RacerGround<'a> {
+pub(crate) struct RacerGround<'a> {
     world: &'a RaceWorld<'a>,
     recent: RefCell<crate::original_ground::Recent>,
     voids: Cell<usize>,
+}
+
+impl<'a> RacerGround<'a> {
+    pub(crate) fn new(world: &'a RaceWorld<'a>) -> Self {
+        RacerGround {
+            world,
+            recent: Default::default(),
+            voids: Default::default(),
+        }
+    }
 }
 
 impl Ground for RacerGround<'_> {
@@ -541,24 +624,24 @@ fn set_pair_state(drive: &mut Opponent, rigid: &crate::car_hull::RigidBody, stat
     }
 }
 
-/// The car `name` on the canon body: its record's mass, driveline, chassis
-/// and tyres (as `vita_vehicle`'s launch tests build a car), on the grip
-/// base of the race (`0x5A4D80`: a drift's the record's whole).
-fn full_config(globalb: &[u8], record: &[u8], name: &str, drift: bool) -> Option<VehicleConfig> {
-    let spec = crate::car_driveline::spec_from_record(record, 0)?;
-    let mut config = crate::vita_vehicle::tests::canon_config();
-    config.mass = f32::from_le_bytes(record[0x220..0x224].try_into().ok()?) * 1000.0;
-    config.rear_drive = spec.rear_bias;
-    config.driveline = Some(spec);
-    if let Some(chassis) = crate::car_tyre::Chassis::find(globalb, name) {
-        config.chassis = Some(chassis);
-    }
-    if let Some(tyres) = crate::car_suspension::find_tyres(globalb, name) {
-        let grip = crate::vita_vehicle::grip_base(drift);
-        config.grip = [tyres[0].grip * grip, tyres[1].grip * grip];
-        config.sliding_grip = [tyres[0].sliding_grip * grip, tyres[1].sliding_grip * grip];
-    }
-    Some(config)
+/// A racer's car as the runtime builds it (`player_physics::car_vehicle_config`
+/// on its own record and model, `main.rs`'s `prepare_player_car`): its body,
+/// wheels, downforce and rigid body beside its driveline and tyres, its parts
+/// stock, with its model origin's height over the ground. Loaded once a run.
+fn racer_car(globalb: &[u8], name: &str, mode: Mode) -> Option<(VehicleConfig, f32)> {
+    use crate::player_sweep::{mode_key, PlayerCar};
+    static CARS: std::sync::Mutex<Vec<(String, Arc<PlayerCar>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut cars = CARS.lock().ok()?;
+    let car = match cars.iter().find(|(known, _)| known == name) {
+        Some((_, car)) => Arc::clone(car),
+        None => {
+            let car = Arc::new(PlayerCar::load(globalb, name)?);
+            cars.push((name.to_string(), Arc::clone(&car)));
+            car
+        }
+    };
+    Some((car.configs[&mode_key(mode)].clone(), car.ground_offset))
 }
 
 /// The car's hull and rigid body, as `main.rs`'s `car_contact_world` with
@@ -580,6 +663,10 @@ struct Flags {
     driver: String,
     car: String,
     finish: Option<f32>,
+    /// A drag's knock-out (`0x6076D0`, `drag_rules::out_code`): its code (8 a
+    /// blown engine, 9 totaled), when, the hardest hit by then, where, the
+    /// speed before it and the last polygon it met.
+    out: Option<(u8, f32, f32, String)>,
     laps: Vec<f32>,
     /// The fastest height change off the belt, m/s, and how many frames
     /// passed [`THROWN`], with the first's place and time.
@@ -604,6 +691,10 @@ struct Flags {
     /// original's own (`wall_crossed`).
     walls_behind: Vec<String>,
     wall_hits: u32,
+    /// Seconds of the race against a wall.
+    wall_time: f32,
+    /// How far it has driven, metres (free roam's measure, `SWEEP_ROAM`).
+    driven: f32,
     world_events: u32,
     /// Hits with the other racers.
     car_hits: u32,
@@ -632,6 +723,9 @@ struct Side {
     flags: Flags,
     /// This frame's world contact, for the trace.
     stats: chassis_contact::Stats,
+    /// The hardest hit so far, what a drag's Totaled reads (`0x59FB70`), as
+    /// `main.rs`'s `RacingOpponent::hit_size`: the world's and the cars'.
+    hit_size: f32,
 }
 
 /// What a sweep of one race found.
@@ -643,10 +737,132 @@ struct RaceSweep {
     seconds: f32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where the racers' rules read the player to be (`0x5F1160`): beside each
+/// racer, so no rule that waits for the player to be away ever acts; on the
+/// pole all race; that many metres from each racer; or where the race's
+/// leader is, as a player racing at the front.
+#[derive(Clone, Copy, PartialEq)]
 enum Human {
     Beside,
     Parked,
+    Away(f32),
+    Leader,
+}
+
+impl Human {
+    /// `SWEEP_HUMAN`: `parked`, `leader`, the metres from each racer, or
+    /// nothing.
+    fn from_env() -> Self {
+        let text = std::env::var("SWEEP_HUMAN").unwrap_or_default();
+        match text.parse() {
+            Ok(metres) => Human::Away(metres),
+            Err(_) if text == "parked" => Human::Parked,
+            Err(_) if text == "leader" => Human::Leader,
+            Err(_) => Human::Beside,
+        }
+    }
+}
+
+/// Seeds from a comma-separated variable, the sweeps' own without one.
+pub(crate) fn seeds(variable: &str) -> Vec<u32> {
+    let list: Vec<u32> = std::env::var(variable)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
+    if list.is_empty() {
+        vec![0x1234_5678]
+    } else {
+        list
+    }
+}
+
+/// Races swept, summed, to set one build's against another's.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Totals {
+    races: usize,
+    racers: usize,
+    finished: usize,
+    /// Drag racers totaled or with a blown engine.
+    out: usize,
+    finish: f64,
+    laps: usize,
+    lap: f64,
+    stuck: usize,
+    resets: usize,
+    unstuck: usize,
+    wall_hits: u64,
+    wall_time: f64,
+    driven: f64,
+    through: usize,
+}
+
+impl Totals {
+    fn of(sweep: &RaceSweep) -> Self {
+        let mut out = Self {
+            races: 1,
+            racers: sweep.racers.len(),
+            ..Self::default()
+        };
+        for racer in &sweep.racers {
+            if let Some(finish) = racer.finish {
+                out.finished += 1;
+                out.finish += f64::from(finish);
+            }
+            out.out += usize::from(racer.out.is_some());
+            out.laps += racer.laps.len();
+            out.lap += racer.laps.iter().map(|&lap| f64::from(lap)).sum::<f64>();
+            out.stuck += racer.stuck.len();
+            out.resets += racer.reset_count;
+            out.unstuck += racer
+                .actions
+                .get(&crate::ai_controller::UNSTUCK)
+                .copied()
+                .unwrap_or(0);
+            out.wall_hits += u64::from(racer.wall_hits);
+            out.wall_time += f64::from(racer.wall_time);
+            out.driven += f64::from(racer.driven);
+            out.through += racer.walls_through.len();
+        }
+        out
+    }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.races += other.races;
+        self.racers += other.racers;
+        self.finished += other.finished;
+        self.out += other.out;
+        self.finish += other.finish;
+        self.laps += other.laps;
+        self.lap += other.lap;
+        self.stuck += other.stuck;
+        self.resets += other.resets;
+        self.unstuck += other.unstuck;
+        self.wall_hits += other.wall_hits;
+        self.wall_time += other.wall_time;
+        self.driven += other.driven;
+        self.through += other.through;
+    }
+
+    pub(crate) fn line(&self) -> String {
+        format!(
+            "TOTAL {} races: finished {}/{}, out {}, mean finish {:.2} s, {} laps of {:.2} s, stuck {}, resets {}, Get Unstuck {}, wall hits {}, against walls {:.1} s, through {}, driven {:.1} km",
+            self.races,
+            self.finished,
+            self.racers,
+            self.out,
+            self.finish / self.finished.max(1) as f64,
+            self.laps,
+            self.lap / self.laps.max(1) as f64,
+            self.stuck,
+            self.resets,
+            self.unstuck,
+            self.wall_hits,
+            self.wall_time,
+            self.through,
+            self.driven / 1000.0,
+        )
+    }
 }
 
 fn kind_name(race: &Race) -> &'static str {
@@ -680,9 +896,20 @@ fn sweep_race(
         race.sprint(),
         backward,
     );
+    // `SWEEP_ROAM`: the race's field in free roam from the race's grid.
+    let roam: Option<f32> = std::env::var("SWEEP_ROAM")
+        .ok()
+        .and_then(|text| text.parse().ok());
+    if roam.is_some() && data.region.name != crate::track_region::BAYVIEW.name {
+        return None;
+    }
     let dir = format!("nfsu2/{}", data.region.routes);
     let way = if backward { "B" } else { "F" };
-    let routes = game_file(&format!("{dir}/Routes{number}{way}.bin"))?;
+    let routes = game_file(&if roam.is_some() {
+        format!("{dir}/RoutesFreeRoam.bin")
+    } else {
+        format!("{dir}/Routes{number}{way}.bin")
+    })?;
     let paths = game_file(&format!("{dir}/Paths{number}.bin"))?;
     let track = Track::raced(
         &crate::test_track::parse_markers(&data.markers),
@@ -710,6 +937,7 @@ fn sweep_race(
     let on = data
         .barriers
         .as_ref()
+        .filter(|_| roam.is_none())
         .map_or(crate::race_barriers::On::none(), |barriers| {
             barriers.on_names(&crate::race_barriers::group_names(number as u16), backward)
         });
@@ -768,15 +996,19 @@ fn sweep_race(
             classes.push(crate::car_ratings::readouts(record, 0x2C0, 0, &normalisers)?.class);
             suv |= record.get(0x88A).is_some_and(|&byte| byte != 0);
         }
-        let flags = info.as_ref().map_or(0, |info| info.flags);
+        // Free roam's are its own track's, for the player's class (here the
+        // field's, no player) and no racer's.
+        let speeds_track = roam.map_or(number as i16, |_| crate::career_nis::TRACK as i16);
+        let flags =
+            crate::career_race::track_info(globalb, speeds_track).map_or(0, |info| info.flags);
         let setup = crate::route_speeds::Setup {
             level: crate::route_speeds::level(&classes, &[]),
-            track_type: crate::route_speeds::track_type(flags, number as i32),
-            suv,
+            track_type: crate::route_speeds::track_type(flags, i32::from(speeds_track)),
+            suv: suv && roam.is_none(),
         };
         crate::route_speeds::build(&mut parsed, &setup, &curves);
     }
-    let file = Rc::new(parsed);
+    let file = Arc::new(parsed);
     let cars = picks.len() + 1;
     let pace = crate::career_field::pace(race.driver_table);
     let grounds: Vec<RacerGround> = picks
@@ -794,9 +1026,16 @@ fn sweep_race(
         let record = &globalb[at..at + crate::car_suspension::RECORD_STRIDE];
         let mut entrant = Entrant::new(index + 1, pick);
         let grid = *track.grid.get(entrant.grid)?;
-        let mut config = full_config(globalb, record, &pick.car, setup.mode == Mode::Drift)?;
+        let mode = if roam.is_some() {
+            Mode::Circuit
+        } else {
+            setup.mode
+        };
+        let (mut config, ground_offset) = racer_car(globalb, &pick.car, mode)?;
         config.drift = config.drift.map(|drift| drift.entrant(2, race.difficulty));
-        let role = entrant.role(index + 1, cars, pace, true);
+        // The Weight Transfer row's default (`Settings::weight_transfer`).
+        config.weight_transfer = mode != Mode::StreetX;
+        let role = entrant.role(index + 1, cars, pace, roam.is_none());
         let made = entrant.make(
             globalb,
             &normalisers,
@@ -804,11 +1043,11 @@ fn sweep_race(
                 model: pick.model,
                 name: &pick.car,
                 record,
-                half: [0.9, 2.2],
-                full: Some((config, 0.0)),
+                half: [config.body[1] * 0.5, config.body[0] * 0.5],
+                full: Some((config, ground_offset)),
             },
             setup.mode,
-            Rc::clone(&file),
+            Arc::clone(&file),
             grid,
             pick.seed,
             role,
@@ -843,6 +1082,7 @@ fn sweep_race(
             laps_seen: 0,
             lap_start: 0.0,
             stats: Default::default(),
+            hit_size: 0.0,
             flags: Flags {
                 driver: pick.driver.clone(),
                 car: pick.car.clone(),
@@ -860,7 +1100,8 @@ fn sweep_race(
     // Ours, the harness's: 10 m/s over the race and a minute, at most 1500
     // s (900 until 2026-12-11: 4088's five laps of 7.3 km, about 920 s on
     // the built route speeds, ran out of it).
-    let capped = COUNTDOWN + (length * laps / 10.0 + 60.0).clamp(60.0, 1500.0);
+    let capped =
+        COUNTDOWN + roam.unwrap_or_else(|| (length * laps / 10.0 + 60.0).clamp(60.0, 1500.0));
     let pole = track.pole().0;
     let mut standings = Standings::new(1 + entrants.len());
     let mut game = 0.0f32;
@@ -885,7 +1126,7 @@ fn sweep_race(
     let mut world_frame = 0i64;
     while game < capped {
         world_frame += 1;
-        let holding = game < COUNTDOWN;
+        let holding = roam.is_none() && game < COUNTDOWN;
         let frame = Frame {
             dt: DT,
             holding,
@@ -910,6 +1151,11 @@ fn sweep_race(
             })
             .collect();
         budget_turns.clear();
+        let leader = entrants
+            .iter()
+            .max_by(|a, b| a.standing.total_cmp(&b.standing))
+            .and_then(|entrant| entrant.drive.as_ref())
+            .map_or(pole, |drive| drive.position());
         for (index, entrant) in entrants.iter_mut().enumerate() {
             let side = &mut sides[index];
             let racer_tick = ((entrant.clock + DT) * 4000.0) as u32;
@@ -961,6 +1207,11 @@ fn sweep_race(
                 drive.humans.push(match human {
                     Human::Beside => drive.position(),
                     Human::Parked => pole,
+                    Human::Leader => leader,
+                    Human::Away(metres) => {
+                        let p = drive.position();
+                        [p[0] + metres, p[1], p[2]]
+                    }
                 });
             }
             // `racer_world_begin`.
@@ -980,7 +1231,11 @@ fn sweep_race(
                     );
                 }
             }
-            let step = entrant.step(&frame, index + 1, &mut standings, &grounds[index]);
+            let step = if roam.is_some() {
+                entrant.roam(DT, 0, 0, Some(4), false, false, &grounds[index])
+            } else {
+                entrant.step(&frame, index + 1, &mut standings, &grounds[index])
+            };
             if let Some((kind, _)) = step.action {
                 *side.flags.actions.entry(kind).or_default() += 1;
             }
@@ -1036,6 +1291,7 @@ fn sweep_race(
             let entrant = &mut entrants[index];
             let side = &mut sides[index];
             side.stats = out.stats;
+            side.hit_size = side.hit_size.max(out.stats.max_strength);
             let racer_tick = (entrant.clock * 4000.0) as u32;
             let Some(cog) = budget_turns[index].2 else {
                 continue;
@@ -1061,6 +1317,7 @@ fn sweep_race(
                 side.flags.wall_hits += out.stats.wall_hits;
                 let point = out.stats.last_point.unwrap_or(now.position);
                 if out.stats.wall_events > 0 {
+                    side.flags.wall_time += DT;
                     let at = out.stats.wall_point.unwrap_or(point);
                     match side.wall_touch.as_mut() {
                         Some(record) if record.retained(racer_tick) => {
@@ -1162,6 +1419,7 @@ fn sweep_race(
                     if heavy.heavy {
                         state38[k] = 1;
                     }
+                    sides[k].hit_size = sides[k].hit_size.max(heavy.strength);
                     sides[k].flags.car_hits += 1;
                 }
             }
@@ -1202,7 +1460,9 @@ fn sweep_race(
             // polygon, then the lost route.
             if rule_a {
                 drive.no_ground(world_frame, &grounds[index]);
-                entrant.route_check(world_frame);
+                if roam.is_none() {
+                    entrant.route_check(world_frame);
+                }
             }
             let Some(drive) = entrant.drive.as_mut() else {
                 continue;
@@ -1264,11 +1524,13 @@ fn sweep_race(
                     side.flags.belt_frames += 1;
                     let near = match human {
                         Human::Beside => true,
-                        Human::Parked => {
-                            let d: [f32; 3] = std::array::from_fn(|k| pole[k] - p[k]);
+                        Human::Parked | Human::Leader => {
+                            let human = if human == Human::Parked { pole } else { leader };
+                            let d: [f32; 3] = std::array::from_fn(|k| human[k] - p[k]);
                             (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
                                 < crate::ai_belt::FAR_BELT_REACH
                         }
+                        Human::Away(metres) => metres < crate::ai_belt::FAR_BELT_REACH,
                     };
                     let early = (entrant.clock < crate::ai_belt::FAR_BELT_CLOCK || near)
                         && grounds[index].loaded(p);
@@ -1318,6 +1580,7 @@ fn sweep_race(
                 // Stuck.
                 let v = drive.velocity();
                 let flat = v[0].hypot(v[1]);
+                side.flags.driven += flat * DT;
                 if since_go > STUCK_GRACE && !done && flat < STUCK_SPEED {
                     let from = *side.slow_since.get_or_insert(since_go);
                     if since_go - from >= STUCK_SECONDS && !side.stuck_logged {
@@ -1478,6 +1741,35 @@ fn sweep_race(
         let mut values = vec![0.0];
         values.extend(entrants.iter().map(|entrant| entrant.standing));
         standings.sort(&values);
+        // A drag's knock-outs, as `main.rs` takes them each frame: a racer
+        // totaled (`0x59FB70`), else its engine blown (`0x607A7E`), with no
+        // result yet gets its code at the last unranked place, which parks it.
+        if setup.mode == Mode::Drag && roam.is_none() {
+            for (index, side) in sides.iter_mut().enumerate() {
+                let Some(drive) = entrants[index].drive.as_ref() else {
+                    continue;
+                };
+                let Some(code) = crate::drag_rules::out_code(
+                    crate::drag_rules::totaled(side.hit_size, 0.0),
+                    drive.engine_blown(),
+                ) else {
+                    continue;
+                };
+                let place = standings.last_unranked();
+                if standings.assign(index + 1, place, code) {
+                    let p = drive.position();
+                    let met = side
+                        .stats
+                        .last_polygon
+                        .map_or("a car".to_string(), |polygon| {
+                            format!("polygon {polygon:?}")
+                        });
+                    let place = format!("{:.0} {:.0} {:.0}, {met}", p[0], p[1], p[2]);
+                    side.flags.out = Some((code, game - COUNTDOWN, side.hit_size, place));
+                    finished += 1;
+                }
+            }
+        }
         game += DT;
         if finished == entrants.len() {
             break;
@@ -1588,6 +1880,7 @@ fn print_race(sweep: &RaceSweep) -> Vec<String> {
     for racer in &sweep.racers {
         let slow = match (racer.finish, median) {
             (Some(finish), Some(median)) if finish > median * SLOW_FINISH => " SLOW",
+            (None, _) if racer.out.is_some() => " OUT",
             (None, _) => " DNF",
             _ => "",
         };
@@ -1622,6 +1915,17 @@ fn print_race(sweep: &RaceSweep) -> Vec<String> {
                 actions
             }
         ));
+        if let Some((code, at, size, place)) = &racer.out {
+            lines.push(format!(
+                "      {} out: {} at {at:.1} s, the hardest hit {size:.1}, at {place}",
+                racer.driver,
+                if *code == 9 {
+                    "totaled"
+                } else {
+                    "a blown engine"
+                }
+            ));
+        }
         for (what, list) in [
             ("thrown", &racer.thrown),
             ("stuck", &racer.stuck),
@@ -1685,21 +1989,22 @@ fn racer_sweep() {
             .filter_map(|n| n.trim().parse().ok())
             .collect()
     });
-    let human = match std::env::var("SWEEP_HUMAN").as_deref() {
-        Ok("parked") => Human::Parked,
-        _ => Human::Beside,
-    };
+    let human = Human::from_env();
+    let seeds = seeds("SWEEP_SEED");
     let threads: usize = std::env::var("SWEEP_THREADS")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(4);
     let list = races(&globalb, &catalogue, &only);
     println!(
-        "{} races; the human {}",
+        "{} races, {} seeds; the human {}",
         list.len(),
+        seeds.len(),
         match human {
-            Human::Beside => "beside each racer",
-            Human::Parked => "parked on the pole",
+            Human::Beside => "beside each racer".to_string(),
+            Human::Parked => "parked on the pole".to_string(),
+            Human::Leader => "where the leader is".to_string(),
+            Human::Away(metres) => format!("{metres} m from each racer"),
         }
     );
     let mut regions: Vec<&'static Region> = Vec::new();
@@ -1712,16 +2017,18 @@ fn racer_sweep() {
         .iter()
         .filter_map(|&region| load_region(region).map(|data| (region, data)))
         .collect();
-    let jobs: Vec<(usize, &RegionData, &Race)> = list
+    let jobs: Vec<(usize, &RegionData, &Race, u32)> = seeds
         .iter()
+        .flat_map(|&seed| list.iter().map(move |entry| (entry, seed)))
         .enumerate()
-        .filter_map(|(k, (region, race))| {
+        .filter_map(|(k, ((region, race), seed))| {
             worlds
                 .iter()
                 .find(|(r, _)| r == region)
-                .map(|(_, data)| (k, data, race))
+                .map(|(_, data)| (k, data, race, seed))
         })
         .collect();
+    let totals = std::sync::Mutex::new(Totals::default());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: std::sync::Mutex<Vec<(usize, Option<Vec<String>>, String)>> =
         std::sync::Mutex::new(Vec::new());
@@ -1729,10 +2036,13 @@ fn racer_sweep() {
         for _ in 0..threads.max(1) {
             scope.spawn(|| loop {
                 let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&(k, data, race)) = jobs.get(at) else {
+                let Some(&(k, data, race, seed)) = jobs.get(at) else {
                     break;
                 };
-                let swept = sweep_race(&globalb, data, race, human, 0x1234_5678);
+                let swept = sweep_race(&globalb, data, race, human, seed);
+                if let Some(swept) = swept.as_ref() {
+                    totals.lock().unwrap().add(&Totals::of(swept));
+                }
                 let summary = swept.as_ref().map_or_else(
                     || format!("{} {}: not raced", race.track.track, race.name),
                     summary_line,
@@ -1752,6 +2062,25 @@ fn racer_sweep() {
     for (_, _, summary) in &results {
         println!("{summary}");
     }
+    println!("{}", totals.into_inner().unwrap().line());
+}
+
+/// One race's racers driven, the human where `SWEEP_HUMAN` says, and its
+/// summary line (`race_sweep`'s races no career event runs), each racer's own
+/// lines and the race's totals.
+pub(crate) fn driven(
+    globalb: &[u8],
+    data: &RegionData,
+    race: &Race,
+    seed: u32,
+) -> Option<(String, String, Totals)> {
+    sweep_race(globalb, data, race, Human::from_env(), seed).map(|sweep| {
+        (
+            summary_line(&sweep),
+            print_race(&sweep).join("\n"),
+            Totals::of(&sweep),
+        )
+    })
 }
 
 /// One line for a race: the counts over its racers.

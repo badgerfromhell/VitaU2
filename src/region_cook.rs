@@ -40,6 +40,7 @@ use crate::world_semantics;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::mem;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// A draw call holds at most this many triangles.
@@ -77,7 +78,10 @@ pub struct BatchPolicy {
     /// that grows brings back the holes in trees that v37's order removed.
     pub cutout_chunk_xy: f32,
     pub cutout_chunk_z: f32,
-    /// At most this many brightness bands in a cell.
+    /// At most this many brightness bands in a cell. Only a car's faces and
+    /// the untextured are still banded: the world's opaque faces and its
+    /// cutouts read their vertices' light, one batch a texture in a cell
+    /// (items 60 and 62).
     pub light_bands: u32,
     /// And one band per this many faces, so a scrap of geometry is not
     /// split as eagerly as a stretch of road.
@@ -241,7 +245,16 @@ impl BatchPolicy {
 /// (`+0xE` `0x40`, `0x488EC0`) is batched apart and its batches flagged,
 /// for the car's reflection cube to leave out (item 14). Neither had been
 /// cooked, so both are 22.
-pub const COOKED_SCHEMA_VERSION: u32 = 22;
+///
+/// 23 is the build after v91.4: a supplement's object past every record's
+/// rectangle is drawn by the nearest record (`record_cook::stray_owner`:
+/// forty of Bayview's, the test tracks' far ground) and the far shore by
+/// its own (`RegionSection::distant_aggregates`); the original's posts
+/// stand as its walls (`supplies_free_roam_chassis_wall`); and a cell's
+/// cutouts are one batch a texture, no longer up to six by light
+/// (`is_world_cutout`). A 22 file would leave out the scenery and let a car
+/// through the lamp posts.
+pub const COOKED_SCHEMA_VERSION: u32 = 23;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -461,6 +474,15 @@ pub fn debug_class_of(triangle: &SourceTri) -> u8 {
     drive | u8::from(triangle.body_collision) << 2 | u8::from(triangle.original_collision) << 3
 }
 
+/// Whether a face is one of the world's cutouts, drawn with its vertices'
+/// own light (`world_lit`). A car's are not: a car part's cutout batch takes
+/// its vertices' mean.
+pub fn is_world_cutout(triangle: &SourceTri) -> bool {
+    triangle.texture.is_some()
+        && triangle.alpha_mode == world_semantics::WorldAlphaMode::Cutout as u8
+        && triangle.car_surface.is_none()
+}
+
 /// A `0x00RRGGBB` colour in the packing the draw calls take.
 /// Whether a face is lit per vertex by the world's light pass (item 60):
 /// a textured face of the opaque pass in the static world. Props and animated
@@ -560,6 +582,25 @@ pub fn cooked_fingerprint(
     auxiliary_tpk_bytes: &[&[u8]],
     global_tpk_bytes: &[&[u8]],
 ) -> u64 {
+    let marks = auxiliary_tpk_bytes
+        .iter()
+        .map(|bytes| (bytes.len(), *bytes))
+        .collect::<Vec<_>>();
+    cooked_fingerprint_marked(directory, y0_bytes, &marks, global_tpk_bytes)
+}
+
+/// How much of a pack's start [`cooked_fingerprint`] reads.
+const FINGERPRINT_HEAD: usize = 1024;
+
+/// [`cooked_fingerprint`] with each auxiliary bank as its length and its
+/// bytes, or no more of them than its first [`FINGERPRINT_HEAD`]
+/// ([`AuxiliaryBanks::marks`]).
+pub fn cooked_fingerprint_marked(
+    directory: &track_streamer::TrackStreamer,
+    y0_bytes: &[u8],
+    auxiliary: &[(usize, &[u8])],
+    global_tpk_bytes: &[&[u8]],
+) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut feed = |bytes: &[u8]| {
         for &byte in bytes {
@@ -572,9 +613,10 @@ pub fn cooked_fingerprint(
     if let Some(sample) = y0_bytes.get(..y0_bytes.len().min(4096)) {
         feed(sample);
     }
-    for bytes in global_tpk_bytes.iter().chain(auxiliary_tpk_bytes.iter()) {
-        feed(&(bytes.len() as u64).to_le_bytes());
-        if let Some(sample) = bytes.get(..bytes.len().min(1024)) {
+    let global = global_tpk_bytes.iter().map(|bytes| (bytes.len(), *bytes));
+    for (length, bytes) in global.chain(auxiliary.iter().copied()) {
+        feed(&(length as u64).to_le_bytes());
+        if let Some(sample) = bytes.get(..bytes.len().min(FINGERPRINT_HEAD)) {
             feed(sample);
         }
     }
@@ -623,6 +665,45 @@ pub const GLOBAL_TEXTURE_PACK_NAMES: [&str; 3] = [
     "GLOBAL/GlobalTexturesNA.bin",
 ];
 
+/// A texture pack's bytes: a part of a file the run keeps whole, or its own.
+#[derive(Clone)]
+pub struct Pack {
+    file: Arc<Vec<u8>>,
+    part: std::ops::Range<usize>,
+}
+
+impl From<Vec<u8>> for Pack {
+    fn from(bytes: Vec<u8>) -> Self {
+        Pack {
+            part: 0..bytes.len(),
+            file: Arc::new(bytes),
+        }
+    }
+}
+
+impl std::ops::Deref for Pack {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.file[self.part.clone()]
+    }
+}
+
+impl AsRef<[u8]> for Pack {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+/// A global pack the caller has read already ([`global_texture_packs`]).
+pub enum Held<'a> {
+    /// Kept for the run: its containers stay where they are in it.
+    /// GLOBALB's are 7 of its 8 MB, and stood in the heap twice.
+    Kept(&'a Arc<Vec<u8>>),
+    /// Let go after: its containers are copied out.
+    Read(&'a [u8]),
+}
+
 /// Reads the global texture packs under `game_root` and keeps only their TPK
 /// containers, with one note per pack for the log. A missing or unreadable
 /// pack degrades to magenta materials rather than a failure, since none of
@@ -630,48 +711,64 @@ pub const GLOBAL_TEXTURE_PACK_NAMES: [&str; 3] = [
 /// this with equivalent roots, because the blocks feed the cooked
 /// fingerprint.
 pub fn load_global_texture_packs(game_root: &str) -> (Vec<Vec<u8>>, Vec<String>) {
-    load_global_texture_packs_from(game_root, &[])
+    let (packs, notes) = global_texture_packs(game_root, &[]);
+    (packs.iter().map(|pack| pack.to_vec()).collect(), notes)
 }
 
 /// [`load_global_texture_packs`], taking the bytes of any pack already read
 /// (`held`, by its name in [`GLOBAL_TEXTURE_PACK_NAMES`]) rather than
 /// reading it again: the Vita's boot read GLOBALB's 8 MB twice
 /// (REPORT-cpu 2.14).
-pub fn load_global_texture_packs_from(
+pub fn global_texture_packs(
     game_root: &str,
-    held: &[(&str, Option<&[u8]>)],
-) -> (Vec<Vec<u8>>, Vec<String>) {
-    let mut blocks = Vec::<Vec<u8>>::new();
+    held: &[(&str, Option<Held<'_>>)],
+) -> (Vec<Pack>, Vec<String>) {
+    let mut blocks = Vec::<Pack>::new();
     let mut notes = Vec::<String>::new();
     for name in GLOBAL_TEXTURE_PACK_NAMES {
         let path = format!("{game_root}/{name}");
         let given = held
             .iter()
             .find(|(each, _)| *each == name)
-            .and_then(|(_, bytes)| *bytes);
-        let read;
-        let bytes = match given {
-            Some(bytes) => bytes,
+            .and_then(|(_, bytes)| bytes.as_ref());
+        let before = blocks.len();
+        let copied = |bytes: &[u8]| {
+            tpk_containers(bytes)
+                .map(|container| Pack::from(container.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        let length = match given {
+            Some(Held::Kept(file)) => {
+                blocks.extend(tpk_containers(file).map(|container| {
+                    let at = container.as_ptr() as usize - file.as_ptr() as usize;
+                    Pack {
+                        file: Arc::clone(file),
+                        part: at..at + container.len(),
+                    }
+                }));
+                file.len()
+            }
+            Some(Held::Read(bytes)) => {
+                blocks.append(&mut copied(bytes));
+                bytes.len()
+            }
             None => {
                 let Ok(bytes) = fs::read(&path) else {
                     notes.push(format!("{} missing", path));
                     continue;
                 };
-                read = bytes;
-                &read[..]
+                blocks.append(&mut copied(&bytes));
+                bytes.len()
             }
         };
-        let mut sliced = slice_tpk_containers(bytes);
-        let kept = sliced.len();
-        blocks.append(&mut sliced);
         notes.push(format!(
             "{} bytes={} tpk_blocks={}",
             path,
-            bytes.len(),
-            kept
+            length,
+            blocks.len() - before
         ));
     }
-    let total: usize = blocks.iter().map(Vec::len).sum();
+    let total: usize = blocks.iter().map(|pack| pack.len()).sum();
     notes.push(format!(
         "loaded {} blocks totalling {} KiB",
         blocks.len(),
@@ -702,14 +799,98 @@ pub fn read_auxiliary_banks(
     directory: &track_streamer::TrackStreamer,
     stream_path: &str,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let mut banks = Vec::new();
-    for record in directory.records.iter().take(26).filter(|record| {
+    auxiliary_records(directory)
+        .map(|record| vita_stream::read_stream_record(stream_path, record))
+        .collect()
+}
+
+/// The auxiliary banks' directory records, in the order they are consulted.
+fn auxiliary_records(
+    directory: &track_streamer::TrackStreamer,
+) -> impl Iterator<Item = &track_streamer::TrackStreamerRecord> {
+    directory.records.iter().take(26).filter(|record| {
         record.name != Y0_RECORD_NAME
             && (record.name.starts_with('X') || record.name.starts_with('Y'))
-    }) {
-        banks.push(vita_stream::read_stream_record(stream_path, record)?);
+    })
+}
+
+/// The auxiliary banks as a start reads them: the texture banks (`Y1`,
+/// `Y2`, ...) whole and of the solids' (`X0`, ...) only the head the
+/// fingerprint takes. The solids are for a cook alone, and with every
+/// record cooked Bayview's 13.5 MB of them were read at each start and held
+/// for the run for nothing.
+pub struct AuxiliaryBanks {
+    banks: Vec<(usize, Vec<u8>)>,
+}
+
+impl AuxiliaryBanks {
+    pub fn read(
+        directory: &track_streamer::TrackStreamer,
+        stream_path: &str,
+    ) -> Result<Self, String> {
+        let banks = auxiliary_records(directory)
+            .map(|record| {
+                let length = record.stream_span as usize;
+                let bytes = if record.name.starts_with('X') {
+                    vita_stream::read_stream_head(stream_path, record, FINGERPRINT_HEAD)
+                } else {
+                    vita_stream::read_stream_record(stream_path, record)
+                };
+                bytes.map(|bytes| (length, bytes))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { banks })
     }
-    Ok(banks)
+
+    /// Each bank's length and what is held of it, for
+    /// [`cooked_fingerprint_marked`].
+    pub fn marks(&self) -> Vec<(usize, &[u8])> {
+        self.banks
+            .iter()
+            .map(|(length, bytes)| (*length, bytes.as_slice()))
+            .collect()
+    }
+
+    /// The texture banks, for a run whose records are all cooked.
+    pub fn textures(self) -> Vec<Vec<u8>> {
+        self.banks
+            .into_iter()
+            .filter(|(length, bytes)| bytes.len() == *length)
+            .map(|(_, bytes)| bytes)
+            .collect()
+    }
+}
+
+/// The records a region's runs load: its world sections and the held
+/// records, panoramas and far rows, some visible list names. A cook makes
+/// these (`cook_driver`), and with a file for each no load cooks.
+pub fn records_loaded(
+    primary: std::ops::RangeInclusive<usize>,
+    residency_index: &vita_residency::VitaResidencyIndex,
+    supplemental_index: &vita_supplements::VitaSupplementIndex,
+    visible: Option<&crate::drivable_sections::DrivableSections>,
+) -> Vec<usize> {
+    let listed = visible.map(|visible| {
+        visible
+            .visible
+            .iter()
+            .flat_map(|(_, seen)| seen.iter().copied())
+            .collect::<BTreeSet<u16>>()
+    });
+    primary
+        .filter(|&record| residency_index.section(record).is_some())
+        .chain(
+            supplemental_index
+                .held(visible)
+                .into_iter()
+                .filter(|held| {
+                    listed
+                        .as_ref()
+                        .is_none_or(|listed| held.scenes.iter().any(|scene| listed.contains(scene)))
+                })
+                .map(|held| held.record_index),
+        )
+        .collect()
 }
 
 /// TPK container id, the one chunk a global pack holds that the world reads.
@@ -720,23 +901,23 @@ pub const CHUNK_TPK_CONTAINER: u32 = 0xB330_0000;
 /// `GLOBALB.BUN` is 8 MB of which 7 MB is TPK, and only its first container
 /// holds anything the world binds.
 pub fn slice_tpk_containers(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut blocks = Vec::<Vec<u8>>::new();
+    tpk_containers(bytes).map(<[u8]>::to_vec).collect()
+}
+
+/// [`slice_tpk_containers`] where the pack stands, nothing copied.
+pub fn tpk_containers(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut at = 0usize;
-    while at + 8 <= bytes.len() {
-        let id = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
-        let Some(end) = (at + 8).checked_add(size) else {
-            break;
-        };
-        if end > bytes.len() {
-            break;
-        }
-        if id == CHUNK_TPK_CONTAINER {
-            blocks.push(bytes[at..end].to_vec());
-        }
+    std::iter::from_fn(move || loop {
+        let header = bytes.get(at..at.checked_add(8)?)?;
+        let id = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        let end = (at + 8).checked_add(size)?;
+        let block = bytes.get(at..end)?;
         at = end;
-    }
-    blocks
+        if id == CHUNK_TPK_CONTAINER {
+            return Some(block);
+        }
+    })
 }
 
 pub fn bounds_for_triangle_indices(triangles: &[SourceTri], indices: &[usize]) -> ([f32; 3], f32) {
@@ -946,14 +1127,16 @@ fn prepare_retained_world_recording(
         // neither with per-batch lighting, so banding them would buy draw
         // calls and nothing else. A prop is a few dozen faces drawn with its
         // own matrix, and one band keeps it one call per texture.
-        // Nor are the faces the light pass lights per vertex (item 60):
-        // their draw takes no colour of its own, so a cell's opaque faces are
-        // one batch a texture.
+        // Nor are the faces the light pass lights per vertex (item 60), or
+        // the world's cutouts since theirs read their vertices too
+        // (`world_lit`): their draw takes no colour of its own, so a cell's
+        // faces are one batch a texture.
         let bands = if triangle.backdrop
             || triangle.prop.is_some()
             || triangle.anim_part.is_some()
             || triangle.alpha_mode == world_semantics::WorldAlphaMode::Blend as u8
             || takes_light_pass(triangle)
+            || is_world_cutout(triangle)
         {
             1
         } else {
@@ -1158,6 +1341,9 @@ pub fn object_is_placed(
         .meshes
         .get(object.mesh_index)
         .ok_or_else(|| "bad WorldRegion mesh index".to_string())?;
+    if section.distant_aggregates {
+        return Ok(Some("placed"));
+    }
     let material_texture_names = mesh
         .materials
         .iter()
@@ -1647,6 +1833,7 @@ pub fn extract_source_triangles_tagged(
 /// The shared inputs a prepare needs beyond the target: the directory, the
 /// two spatial indices, the stream path and the texture sources every
 /// region resolves against.
+#[derive(Clone, Copy)]
 pub struct PrepareInputs<'a> {
     pub directory: &'a track_streamer::TrackStreamer,
     pub residency_index: &'a vita_residency::VitaResidencyIndex,
@@ -2268,6 +2455,32 @@ fn build_neighbourhood_with_progress(
 mod tests {
     use super::*;
 
+    /// The global packs out of a GLOBALB the run keeps are the ones read
+    /// from the file, and take no room of their own.
+    #[test]
+    fn a_kept_files_packs_are_parts_of_it() {
+        let root = "../nfsu2";
+        let Ok(globalb) = fs::read(format!("{root}/{}", GLOBAL_TEXTURE_PACK_NAMES[0])) else {
+            return;
+        };
+        let globalb = Arc::new(globalb);
+        let (read, read_notes) = load_global_texture_packs(root);
+        let held = [(GLOBAL_TEXTURE_PACK_NAMES[0], Some(Held::Kept(&globalb)))];
+        let (packs, notes) = global_texture_packs(root, &held);
+        assert_eq!(notes, read_notes);
+        assert_eq!(packs.len(), read.len());
+        for (pack, read) in packs.iter().zip(&read) {
+            assert!(pack[..] == read[..]);
+        }
+        let within = globalb.as_ptr_range();
+        let parts = packs
+            .iter()
+            .filter(|pack| within.contains(&pack.as_ptr()))
+            .count();
+        assert_eq!(parts, tpk_containers(&globalb).count());
+        assert!(parts >= 2);
+    }
+
     /// Item 57: the light buffer keeps the mesh colour's alpha, the road's
     /// `v0.a`, where it was opened to 255.
     #[test]
@@ -2815,5 +3028,32 @@ mod tests {
             xs.sort();
             assert_eq!(xs, expected, "batch {:?}", batch.prop);
         }
+    }
+
+    /// A cell's cutouts are one batch a texture whatever their light, since
+    /// the world's read their vertices' own (item 62); a car's keep a batch a
+    /// band and material, theirs taking the vertices' mean.
+    #[test]
+    fn a_cells_cutouts_are_one_batch_a_texture_and_a_cars_a_band() {
+        let cutouts = |car_surface| {
+            let triangles = (0..400)
+                .map(|index| {
+                    let mut face = spread_tri(index as f32 * 0.05, Some(0), false);
+                    face.alpha_mode = world_semantics::WorldAlphaMode::Cutout as u8;
+                    face.car_surface = car_surface;
+                    face.light = if index % 2 == 0 {
+                        0x0008_0808
+                    } else {
+                        0x00F0_F0F0
+                    };
+                    face
+                })
+                .collect::<Vec<_>>();
+            let prepared = prepare_retained_world(&triangles).expect("prepares");
+            assert_eq!(prepared.textured_vertices.len(), 1200);
+            prepared.batches.len()
+        };
+        assert_eq!(cutouts(None), 1);
+        assert_eq!(cutouts(Some(car_materials::SurfaceClass::Paint)), 2);
     }
 }

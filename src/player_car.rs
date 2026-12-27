@@ -2,8 +2,13 @@ use crate::car_materials;
 use crate::car_materials::SurfaceClass;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::sync::Arc;
 
 use gizmo_nfs::{CarTypeInfo, Grp, NfsMeshPart, NfsTexture};
+
+/// A worker's load let go part way, a file of its own.
+#[path = "load_hold.rs"]
+pub mod load_hold;
 
 #[derive(Clone)]
 pub struct CarTriangle {
@@ -31,6 +36,9 @@ pub struct CarTriangle {
 
 pub struct PlayerCarAsset {
     pub name: String,
+    /// The whole car, its wheels placed: for the PC's viewer and probes,
+    /// which ask for it ([`CarSource::set_whole`]); empty otherwise. The
+    /// runtime draws the models below, and this is as large as all of them.
     pub triangles: Vec<CarTriangle>,
     /// Body geometry retained separately for runtimes that can instance wheels.
     pub body_model: Vec<CarTriangle>,
@@ -98,6 +106,8 @@ pub struct PlayerCarAsset {
     pub wheel_lateral_stretch: [f32; 4],
     /// The fitted rim's part hash; `None` for the car's own wheel.
     pub rim: Option<u32>,
+    /// What of the fitted rim's files did not read, for the run log.
+    pub rim_error: Option<String>,
     /// Decoded stock body bounds in the same +X forward, +Y left, +Z up
     /// coordinate frame used by handling and wheel placement.
     pub body_bounds_min: [f32; 3],
@@ -106,11 +116,17 @@ pub struct PlayerCarAsset {
     /// frame, for the shops' camera to centre on (`garage_camera`); `None`
     /// where nothing of the slot is drawn.
     pub slot_boxes: [Option<([f32; 3], [f32; 3])>; crate::car_body::SLOT_COUNT],
-    pub textures: Vec<NfsTexture>,
+    /// The windshield's middle in the same frame (`decal_view`).
+    pub windshield: Option<[f32; 3]>,
+    /// Shared with the source that decoded them ([`CarSource`]).
+    pub textures: Vec<Arc<NfsTexture>>,
     /// Each of `textures`' pack blend byte (`+0x56`, `0x5BCC30`) by its
     /// hash, where its pack was read: a lamp's glass sheet is added
     /// (`car_materials::texture_alpha_in_pack`).
     pub blends: HashMap<u32, u8>,
+    /// The `GLOBALB.BUN` textures the models asked for before
+    /// [`Self::bind_global_textures`] answered.
+    pub global_textures: BTreeSet<u32>,
     /// Which of `textures` is the car's in-game shadow, `<CAR>_SHADOWIG`,
     /// the name the original builds in `0x638190`. See `car_shadow`.
     pub shadow_slot: Option<usize>,
@@ -216,6 +232,7 @@ impl PlayerCarAsset {
     /// Hands the drawn models' untextured faces what `found` holds for
     /// their texture hash.
     pub fn bind_global_textures(&mut self, found: &BTreeMap<u32, GlobalTexture>) {
+        self.global_textures = self.wanted_global_textures();
         let levels = self
             .levels
             .iter_mut()
@@ -250,6 +267,41 @@ impl PlayerCarAsset {
                     None => {}
                 }
             }
+        }
+    }
+
+    /// Lets go of what nobody reads once the car is on the GPU: its models
+    /// and its textures' texels, 2 to 5 MB. The lamps' lenses stay, which
+    /// the additive pass draws from here each frame, and each texture's
+    /// name, hash and size.
+    pub fn let_go_uploaded(&mut self) {
+        self.triangles = Vec::new();
+        for model in [
+            &mut self.body_model,
+            &mut self.wheel_model,
+            &mut self.brake_model,
+            &mut self.rear_brake_model,
+            &mut self.spinner_model,
+            &mut self.decal_model,
+            &mut self.hood_model,
+            &mut self.hood_half_model,
+            &mut self.engine_model,
+        ]
+        .into_iter()
+        .chain(&mut self.opening_decal_models)
+        .chain(&mut self.opening_models)
+        .chain(&mut self.audio_models)
+        {
+            *model = Vec::new();
+        }
+        self.levels = Vec::new();
+        for texture in &mut self.textures {
+            let mut bare = NfsTexture::default();
+            bare.name = texture.name.clone();
+            bare.hash = texture.hash;
+            bare.width = texture.width;
+            bare.height = texture.height;
+            *texture = Arc::new(bare);
         }
     }
 }
@@ -319,33 +371,32 @@ pub fn doorline_suffix(
     }
 }
 
-/// The seat for a car's own spoiler or roof scoop that its matrix leaves at
-/// the origin: the base's `SPOILER` or `ROOF_SCOOP` marker, by its whole
-/// frame, as the shared ones are seated (`BODYSHOP_NOS.md` A.3). Of the 31
-/// player cars' stock spoilers only the Mustang GT's is modelled so
-/// (`MUSTANGGT_KIT00_SPOILER_A`, 1.44 m wide, 0 to 8 cm off the ground at the
-/// car's centre, its matrix moving it nowhere), and it was drawn under the
-/// car (run 0057, mark 5); the other fourteen that ship one sit over their
-/// rear decks as modelled. That the original seats it at the marker is
-/// inferred: nothing else would put it on the car.
-fn origin_seat<'a>(
-    part: &NfsMeshPart,
-    centroid: &[f32; 3],
-    apply: bool,
+/// The seat of a car's own spoiler or roof scoop: the base's `SPOILER` or
+/// `ROOF_SCOOP` marker, by its whole frame, as the shared ones are seated
+/// (`BODYSHOP_NOS.md` A.3). All fifteen of the player cars' stock spoilers
+/// are modelled about it, fourteen carrying the marker's frame as their own
+/// matrix and the Mustang GT's none (run 0057, mark 5).
+///
+/// Every other solid of the car stands as its file has it. The original's
+/// draw takes a solid with the matrix it is given (`0x5C5930`), the car's for
+/// each slot (`0x617440`), and reads no matrix out of the solid: what a
+/// header carries (`0x134011`, `+0x70`) is the modeller's pose. Read as a
+/// placement where the part's middle was near the car's (`should_place`,
+/// until 2026-12-26), it turned twelve skirts and the IS300's MANTIS onto
+/// their sides, seven skirts and the Supra's ARMAGEDDON and APOCALYPSE too,
+/// shrunk, and drew the 240SX's `KIT17` skirt 7 cm long (`partsweep`).
+fn own_seat<'a>(
+    name: &str,
     markers: &'a [crate::car_markers::Marker],
 ) -> Option<&'a crate::car_markers::Marker> {
-    let seat = if part.name.contains("SPOILER") {
+    let seat = if name.contains("SPOILER") {
         crate::car_markers::name::SPOILER
-    } else if part.name.contains("ROOF_SCOOP") {
+    } else if name.contains("ROOF_SCOOP") {
         crate::car_markers::name::ROOF_SCOOP
     } else {
         return None;
     };
-    let placed = gizmo_nfs::placement::place_point(&part.transform, *centroid, apply);
-    let from_origin = placed.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
-    (from_origin < 0.35)
-        .then(|| crate::car_markers::on_base(markers, seat))
-        .flatten()
+    crate::car_markers::on_base(markers, seat)
 }
 
 /// Where to seat the stock exhaust when the geometry does not say, which no
@@ -452,6 +503,7 @@ impl PlayerCarAsset {
         choose: &dyn Fn(&crate::car_body::Catalogue) -> crate::car_body::Fitted,
     ) -> Result<Self, String> {
         let mut source = CarSource::read(geometry_path, textures_path, globalb, car_name)?;
+        source.set_whole();
         let body = choose(&source.catalogue);
         source.build(&body)
     }
@@ -463,17 +515,18 @@ impl PlayerCarAsset {
 /// in runs 0047 to 0051; a preview is a build.
 pub struct CarSource {
     pub name: String,
+    /// Whether its builds carry [`PlayerCarAsset::triangles`].
+    whole: bool,
     parts: Vec<NfsMeshPart>,
     /// Each part's full-name hash, out of its solid's header (`car_body`).
     hashes: Vec<u32>,
     /// `select_stock_car`'s picks, by index into `parts`.
     stock: Vec<usize>,
-    part_triangles: Vec<usize>,
     markers: Vec<crate::car_markers::Marker>,
     texture_bytes: Vec<u8>,
     directory: Vec<gizmo_nfs::TpkEntry>,
     /// The textures decoded so far.
-    decoded: BTreeMap<gizmo_nfs::AssetHash, NfsTexture>,
+    decoded: BTreeMap<gizmo_nfs::AssetHash, Arc<NfsTexture>>,
     /// Their packs' blend bytes ([`pack_blend`]), read with them.
     blends: HashMap<u32, u8>,
     materials: MaterialLookup,
@@ -506,7 +559,7 @@ pub struct CarSource {
     rim: Option<crate::car_rims::Rim>,
     /// The last rim brand's bundle, whole: a brand's styles are browsed one
     /// after another.
-    rim_bundle: Option<(&'static str, Vec<u8>)>,
+    rim_bundle: Option<crate::car_rims::Bundle>,
     /// How the hood opens (`car_hood`), when the car ships its part
     /// animations.
     hood_open: Option<crate::car_hood::HoodOpen>,
@@ -523,7 +576,7 @@ pub struct CarSource {
     /// The trunk audio fitted (car slots 34 to 46, [`CarSource::set_trunk_audio`]).
     trunk_audio: Option<TrunkAudioFit>,
     /// `CARS/WHEELS/TEXTURES.BIN` and its directory, read with the first rim.
-    wheel_pack: Option<(Vec<u8>, Vec<gizmo_nfs::TpkEntry>)>,
+    wheel_pack: Option<crate::car_rims::WheelPack>,
     /// The vinyls (`car_vinyls`): the catalogue, the car's base model's
     /// name its textures are named by, its folder, its pack (opened with the
     /// first vinyl), the textures decoded for the layers now fitted, the
@@ -536,7 +589,7 @@ pub struct CarSource {
     vinyl_textures: std::collections::HashMap<u32, crate::car_vinyls::Texture>,
     vinyl_layers: Vec<(u32, [Option<u32>; 3])>,
     base_paint: [u8; 4],
-    skin: Option<NfsTexture>,
+    skin: Option<Arc<NfsTexture>>,
     skin_serial: u32,
     skin_dirty: bool,
     /// The skin's doorline layer (`0x612B70`), the suffix the fitted body
@@ -559,7 +612,8 @@ pub struct CarSource {
     decals: [Option<u32>; crate::car_decals::ZONES * crate::car_decals::POSITIONS],
     decal_pack: Option<(Vec<u8>, Vec<gizmo_nfs::TpkEntry>)>,
     /// The decal textures decoded into `decoded`, dropped when no longer
-    /// fitted: a shop's list previews a hundred of them.
+    /// fitted: a shop's list previews a hundred of them. The rims' and
+    /// their masks' the same.
     decal_decoded: BTreeSet<u32>,
     /// A racer's rows by level (`car_lod::Families`, `0x634800`), which
     /// [`CarSource::set_levels`] builds and [`CarSource::build`] then makes
@@ -580,8 +634,8 @@ pub struct CarSource {
 ///   and `0x623080`'s gate (`car_lod::Families::level_pairs`), the
 ///   specialty pass's roof, spoiler and mirrors to C (`0x625A76`), the
 ///   shared pieces' rows the same way, and the hood shut on it (a racer's
-///   never opens); each of the car's own solids in the place of the A
-///   solid it stands for, by that A's matrix and seat. The exhaust pass's
+///   never opens); each of the car's own solids where the file has it, a
+///   spoiler at its marker ([`own_seat`]). The exhaust pass's
 ///   tips at B, the chosen A exhaust at every seat (`0x6244D5`,
 ///   `car_lod::exhaust_drawn`), none at C or D.
 /// - The wheel and its spinner: the wheel pass's (`0x627515`) at the
@@ -590,8 +644,7 @@ pub struct CarSource {
 /// - The brakes: at B alone, their rows at the race's brake level
 ///   (`car_lod::RACE_BRAKE_LEVEL`, `0x62E03C`), which a racer's A takes
 ///   too.
-/// - The decals: each fitted zone's layout row at the level, in the A
-///   layout's place.
+/// - The decals: each fitted zone's layout row at the level.
 #[derive(Clone, Default)]
 pub struct LevelModels {
     pub body_model: Vec<CarTriangle>,
@@ -605,6 +658,37 @@ pub struct LevelModels {
     pub solids: Vec<(usize, usize)>,
     /// The exhaust tips' triangles in `body_model`.
     pub exhaust_triangles: usize,
+}
+
+/// The middle of a car's windshield in its own frame: the glass that looks
+/// ahead and up, each face as it is large.
+fn windshield_middle(faces: &[CarTriangle]) -> Option<[f32; 3]> {
+    let mut sum = [0.0f32; 3];
+    let mut whole = 0.0f32;
+    for face in faces {
+        if face.surface != SurfaceClass::Glass || !face.n.iter().all(|n| n[0] > 0.25 && n[2] > 0.25)
+        {
+            continue;
+        }
+        let edge = |k: usize| -> [f32; 3] {
+            std::array::from_fn(|axis| face.p[k][axis] - face.p[0][axis])
+        };
+        let (a, b) = (edge(1), edge(2));
+        let area = [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+        .iter()
+        .map(|v| v * v)
+        .sum::<f32>()
+        .sqrt();
+        for (axis, sum) in sum.iter_mut().enumerate() {
+            *sum += area * face.p.iter().map(|p| p[axis]).sum::<f32>() / 3.0;
+        }
+        whole += area;
+    }
+    (whole > 0.0).then(|| sum.map(|v| v / whole))
 }
 
 impl LevelModels {
@@ -692,6 +776,11 @@ fn put_on_track(
     }
 }
 
+/// The blend byte of `DUMMY_WHEEL1..6` and `DUMMY_SPINNER1..6` in
+/// `CARS/TEXTURES.BIN`, the templates a rim and its spinner are painted into
+/// and drawn as (`0x612EE0`).
+const RIM_TEMPLATE_BLEND: u8 = 0;
+
 /// A fitted rim's solids, parsed.
 struct RimParts {
     wheel: NfsMeshPart,
@@ -699,75 +788,146 @@ struct RimParts {
     spinner: Option<NfsMeshPart>,
 }
 
-/// A rim's solids out of `CARS/WHEELS/GEOMETRY_<BRAND>.BIN` (kept in
-/// `bundle` for the next rim of the brand), and the wheels' texture pack
-/// read the first time. `None` when either does not read.
+/// A rim's solids out of `CARS/WHEELS/GEOMETRY_<BRAND>.BIN` (its table kept
+/// in `bundle` for the next rim of the brand), and the wheels' texture
+/// pack's directory read the first time. What did not read, otherwise.
 fn load_rim(
     cars_dir: Option<&std::path::Path>,
     rim: &crate::car_rims::Rim,
-    bundle: &mut Option<(&'static str, Vec<u8>)>,
-    pack: &mut Option<(Vec<u8>, Vec<gizmo_nfs::TpkEntry>)>,
+    bundle: &mut Option<crate::car_rims::Bundle>,
+    pack: &mut Option<crate::car_rims::WheelPack>,
     materials: &MaterialLookup,
-) -> Option<RimParts> {
-    let wheels = cars_dir?.join("WHEELS");
-    if bundle.as_ref().map(|(brand, _)| *brand) != Some(rim.brand) {
+) -> Result<RimParts, String> {
+    let wheels = cars_dir.ok_or("no CARS folder")?.join("WHEELS");
+    if bundle.as_ref().map(|bundle| bundle.brand) != Some(rim.brand) {
         *bundle = None;
-        let bytes = fs::read(wheels.join(format!("GEOMETRY_{}.BIN", rim.brand))).ok()?;
-        *bundle = Some((rim.brand, bytes));
+        *bundle = Some(
+            crate::car_rims::Bundle::open(&wheels, rim.brand)
+                .map_err(|error| format!("{}'s bundle: {error}", rim.brand))?,
+        );
     }
-    let bytes = &bundle.as_ref()?.1;
-    let alone = crate::car_rims::best_lod(bytes, &rim.model)?;
-    let wheel = gizmo_nfs::parse_geometry(&alone).ok()?.into_iter().next()?;
-    materials.add_run_flags(&alone);
+    let bundle = bundle.as_ref().ok_or("no bundle")?;
+    let wheel = bundle
+        .best_lod(&rim.model)
+        .ok_or_else(|| "its model is not in the bundle".to_string())?;
+    let (wheel, alone) = rim_solid(bundle, wheel, materials)?;
     let markers = crate::car_markers::parse_markers(&alone);
-    let spinner = crate::car_rims::best_lod(bytes, &rim.spinner)
-        .and_then(|alone| {
-            materials.add_run_flags(&alone);
-            gizmo_nfs::parse_geometry(&alone).ok()
-        })
-        .and_then(|parts| parts.into_iter().next());
+    drop(alone);
+    let spinner = match bundle.best_lod(&rim.spinner) {
+        Some(hash) => Some(rim_solid(bundle, hash, materials)?.0),
+        None => None,
+    };
     if pack.is_none() {
-        let bytes = fs::read(wheels.join("TEXTURES.BIN")).ok()?;
-        let directory = gizmo_nfs::Tpk::directory(&bytes).ok()?;
-        *pack = Some((bytes, directory));
+        *pack = Some(
+            crate::car_rims::WheelPack::open(&wheels)
+                .map_err(|error| format!("the wheels' textures: {error}"))?,
+        );
     }
-    Some(RimParts {
+    Ok(RimParts {
         wheel,
         markers,
         spinner,
     })
 }
 
-/// The block a car's `GEOMETRY.BIN` is read into, kept for the session.
+/// One of a brand's solids parsed, its runs' flags noted, and its bytes.
+fn rim_solid(
+    bundle: &crate::car_rims::Bundle,
+    hash: u32,
+    materials: &MaterialLookup,
+) -> Result<(NfsMeshPart, Vec<u8>), String> {
+    let failed = |error: String| format!("solid {hash:08X}: {error}");
+    let alone = bundle
+        .solid(hash)
+        .map_err(|error| failed(error.to_string()))?;
+    materials.add_run_flags(&alone);
+    let part = gizmo_nfs::parse_geometry(&alone)
+        .map_err(|error| failed(error.to_string()))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| failed("empty".to_string()))?;
+    Ok((part, alone))
+}
+
+/// A file a car can do without: `None` where it does not read. One the heap
+/// refuses is an error, since it says nothing of the file: the build ends,
+/// and the next, with the room, reads it (item 193). Taken for a file that
+/// is not there, its folder was kept as an empty one, and the car went
+/// without its spoiler until the shop was left.
+fn read_if_there(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+            Err(format!("{} read failed: {error}", path.display()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// The shared parts of `CARS/<folder>`, parsed, with their names' hashes:
+/// read the first time one is asked for and kept in `folders`, empty where
+/// the folder does not read.
+fn shared_folder<'a>(
+    folders: &'a mut HashMap<String, (Vec<NfsMeshPart>, Vec<u32>)>,
+    folder: &str,
+    cars_dir: Option<&std::path::Path>,
+    materials: &MaterialLookup,
+) -> Result<&'a (Vec<NfsMeshPart>, Vec<u32>), String> {
+    if !folders.contains_key(folder) {
+        let (mut parts, mut headers) = (Vec::new(), Vec::new());
+        let read = cars_dir.map(|dir| {
+            read_geometry(&dir.join(folder).join("GEOMETRY.BIN"), |piece| {
+                parts.extend(gizmo_nfs::parse_geometry(piece).map_err(std::io::Error::other)?);
+                materials.add_run_flags(piece);
+                headers.extend(crate::car_markers::solid_headers(piece));
+                Ok(())
+            })
+        });
+        let read = match read {
+            Some(Ok(())) => {
+                let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
+                let hashes = crate::car_body::part_hashes(&names, &headers);
+                (parts, hashes)
+            }
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+                return Err(format!("{folder} read failed: {error}"));
+            }
+            // A racer's let go is no word on the folder either.
+            Some(Err(_)) => {
+                load_hold::check()?;
+                Default::default()
+            }
+            None => Default::default(),
+        };
+        folders.insert(folder.to_string(), read);
+    }
+    Ok(&folders[folder])
+}
+
+/// The block the cars' geometry is read through, a piece of the file at a
+/// time (`geometry_pieces`), kept for the session.
 ///
-/// The file is parsed and let go, so each car read wanted a fresh block of
-/// up to 8.5 MB (the Civic's) from the heap, and run 0058 refused eleven car
-/// switches in a row on that read ("geometry read failed: out of memory")
-/// with 23 MB free in five thousand pieces. One block, reserved at the first
-/// read while the heap is whole, serves every car after it.
+/// Each car read wanted a fresh block of up to 8.5 MB (the Civic's) from
+/// the heap for its whole file, and run 0058 refused eleven car switches in
+/// a row on that read ("geometry read failed: out of memory") with 23 MB
+/// free in five thousand pieces. A block of 9 MiB was kept for them from
+/// then until the pieces: a megabyte serves every car, and the shared
+/// parts' folders besides.
 static GEOMETRY_BLOCK: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
-/// The block's size: over the largest player car's geometry, so no car
-/// grows it.
-const GEOMETRY_BLOCK_BYTES: usize = 9 << 20;
-
-/// `path` into [`GEOMETRY_BLOCK`], which is held while the guard lives.
-fn read_geometry(path: &str) -> std::io::Result<std::sync::MutexGuard<'static, Vec<u8>>> {
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
-    let length = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+/// `path`'s pieces through [`GEOMETRY_BLOCK`], each given to `take`; a
+/// racer's let go between two of them.
+fn read_geometry(
+    path: &std::path::Path,
+    mut take: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut block = GEOMETRY_BLOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    block.clear();
-    let wanted = length.max(GEOMETRY_BLOCK_BYTES);
-    if block.capacity() < wanted {
-        block
-            .try_reserve_exact(wanted)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "out of memory"))?;
-    }
-    file.read_to_end(&mut block)?;
-    Ok(block)
+    crate::geometry_pieces::for_each(path, &mut block, |piece| {
+        load_hold::check().map_err(std::io::Error::other)?;
+        take(piece)
+    })
 }
 
 /// The trunk audio a car has fitted: the layout's part and each position's
@@ -917,20 +1077,20 @@ impl CarSource {
         globalb: &[u8],
         car_name: &str,
     ) -> Result<Self, String> {
-        let geometry_bytes = read_geometry(geometry_path)
-            .map_err(|e| format!("{} geometry read failed: {}", car_name, e))?;
-
         let texture_bytes = fs::read(textures_path)
             .map_err(|e| format!("{} texture read failed: {}", car_name, e))?;
+        load_hold::check()?;
 
         // The material table lives in the same bundle as the car record, so
         // the car is painted from the file the runtime already reads.
         let car_index = crate::car_suspension::car_index(globalb, car_name).unwrap_or_default();
         let mut materials = MaterialLookup::new(Some(globalb), car_index);
-        materials.add_run_flags(&geometry_bytes);
         // The paint the record names, in place of the preset table's name and
         // its authored swatch (SHOPS2.md 6.1).
-        let stock_paint = crate::car_paint::stock(globalb, car_name);
+        let parts_db = crate::car_parts_db::PartsDatabase::parse(globalb);
+        let stock_paint = parts_db
+            .as_ref()
+            .and_then(|db| crate::car_paint::stock(db, globalb, car_name));
         if let Some(paint) = &stock_paint {
             materials.set_paint(paint);
         }
@@ -938,19 +1098,41 @@ impl CarSource {
         let handling = gizmo_nfs::globalb::find_car(globalb, car_name)
             .ok_or_else(|| format!("{} missing from GlobalB", car_name))?;
 
-        let parts = gizmo_nfs::parse_geometry(&geometry_bytes)
-            .map_err(|e| format!("{} geometry parse failed: {}", car_name, e))?;
+        // Its geometry's parts, headers, markers and hulls, and its runs'
+        // flags, each piece's after the last's, as the file has them.
+        let mut parts = Vec::new();
+        let mut headers = Vec::new();
+        let mut markers = Vec::new();
+        let mut hulls = Vec::new();
+        read_geometry(std::path::Path::new(geometry_path), |piece| {
+            parts.extend(gizmo_nfs::parse_geometry(piece).map_err(std::io::Error::other)?);
+            materials.add_run_flags(piece);
+            headers.extend(crate::car_markers::solid_headers(piece));
+            markers.extend(crate::car_markers::parse_markers(piece));
+            hulls.extend(crate::car_hull::read_hulls(piece));
+            Ok(())
+        })
+        .map_err(|e| format!("{} geometry read failed: {}", car_name, e))?;
+        load_hold::check()?;
 
         // The Body shop's options out of the parts database: every body
         // slot is rebuilt by full-name hash, which the clipped names cannot
         // do (`car_body`).
-        let headers = crate::car_markers::solid_headers(&geometry_bytes);
         let names: Vec<&str> = parts.iter().map(|part| part.name.as_str()).collect();
         let hashes = crate::car_body::part_hashes(&names, &headers);
+        // And each solid under its whole name: what the build tells by name
+        // was lost on the four cars of nine letters and more, whose split
+        // hoods stayed whole, undersides and one door's card were not there,
+        // styled lamps had no glow and trunk held its speakers' box shut.
+        for (part, &hash) in parts.iter_mut().zip(&hashes) {
+            part.hash = gizmo_nfs::AssetHash(hash);
+            if let Some(name) = crate::car_markers::full_name(&part.name, hash) {
+                part.name = name;
+            }
+        }
         let solids: std::collections::HashSet<u32> =
             headers.iter().map(|header| header.hash).collect();
         let owners = crate::car_parts_db::OwnerTable::parse(globalb);
-        let parts_db = crate::car_parts_db::PartsDatabase::parse(globalb);
         let catalogue = parts_db
             .as_ref()
             .map(|db| crate::car_body::Catalogue::build(db, owners.as_ref(), car_name, &solids))
@@ -991,8 +1173,13 @@ impl CarSource {
             .filter(|part| !is_decal_layout(&part.name))
             .filter_map(|part| parts.iter().position(|p| std::ptr::eq(p, *part)))
             .collect();
-        let part_triangles = parts.iter().map(|part| part.triangle_count()).collect();
-        let markers = crate::car_markers::parse_markers(&geometry_bytes);
+        // The markers' solids by their whole names too.
+        for marker in &mut markers {
+            let hash = marker.solid_hash;
+            if let Some(name) = crate::car_markers::full_name(&marker.solid, hash) {
+                marker.solid = name;
+            }
+        }
         let directory = gizmo_nfs::Tpk::directory(&texture_bytes)
             .map_err(|e| format!("{} TPK directory failed: {}", car_name, e))?;
         let cars_dir = std::path::Path::new(geometry_path)
@@ -1006,14 +1193,13 @@ impl CarSource {
         let hood_open = animations
             .as_deref()
             .and_then(|bytes| crate::car_hood::HoodOpen::parse(bytes, car_name));
-        let hulls = crate::car_hull::read_hulls(&geometry_bytes);
         Ok(Self {
             name: car_name.to_string(),
+            whole: false,
             parts,
             hashes,
             stock,
             hulls,
-            part_triangles,
             markers,
             texture_bytes,
             directory,
@@ -1063,6 +1249,12 @@ impl CarSource {
             carbon_kit: false,
             carbon_trunk: false,
         })
+    }
+
+    /// Has the builds carry the whole car in one model besides
+    /// ([`PlayerCarAsset::triangles`]).
+    pub fn set_whole(&mut self) {
+        self.whole = true;
     }
 
     /// Makes the car a racer's, whose builds carry its B, C and D
@@ -1219,7 +1411,6 @@ impl CarSource {
     /// `VINYLS.md` 3.1 was found wrong that no pack ships it.
     fn compose_skin(&mut self) {
         use crate::car_vinyls::{Layer, Texture};
-        self.skin_dirty = false;
         self.load_doorline();
         let mut seen = Vec::<u32>::new();
         let mut picked = Vec::new();
@@ -1239,7 +1430,8 @@ impl CarSource {
             picked.push((vinyl, colours));
         }
         // The component swatches (`0x61D790`): each area's paint, the base
-        // where it has none (and the audio's always, its row not built).
+        // where it has none (the audio's always: no screen of the original
+        // has a row for its slot 72, `0x53BD50`).
         let mut components = [None; 7];
         for area in crate::car_paint::Area::ALL {
             if let (Some(which), Some((colour, _))) = (area.swatch(), self.component_paint(area)) {
@@ -1271,6 +1463,10 @@ impl CarSource {
         // Only the fitted layers' textures are kept, a megabyte each.
         self.vinyl_textures.retain(|hash, _| wanted.contains(hash));
         for &hash in &wanted {
+            // Let go: `build` ends once this returns.
+            if load_hold::check().is_err() {
+                return;
+            }
             if !self.vinyl_textures.contains_key(&hash) {
                 if let Some(texture) = self.vinyl_pack.as_mut().and_then(|pack| pack.texture(hash))
                 {
@@ -1310,7 +1506,7 @@ impl CarSource {
         texture.width = crate::car_vinyls::SKIN_SIZE as u32;
         texture.height = crate::car_vinyls::SKIN_SIZE as u32;
         texture.rgba = crate::car_vinyls::rgba_bytes(&skin);
-        self.skin = Some(texture);
+        self.skin = Some(Arc::new(texture));
     }
 
     /// The doorline's texture and mask for the suffix the body picked, read
@@ -1350,7 +1546,7 @@ impl CarSource {
 
     /// The composed skin: every car's, with its doorline, and a vinyl's.
     pub fn skin(&self) -> Option<&NfsTexture> {
-        self.skin.as_ref()
+        self.skin.as_deref()
     }
 
     /// Fits a rim by its part hash, or with `None` the car's own wheel; the
@@ -1407,23 +1603,35 @@ impl CarSource {
     }
 
     /// Lets go of the files the shop pages' previews read and keep: the
-    /// rims' brand bundle, the wheels' and the decals' packs, the vinyl pack
-    /// and the shared parts' folders, parsed. Each is read again the next
-    /// time a build wants it. Between visits they held 10 MB and more of the
-    /// heap that nothing read (run 0058). Returns the files' bytes let go and
-    /// the folders.
+    /// rims' brand table, the wheels' directory, the decals' pack, the vinyl
+    /// pack and the shared parts' folders, parsed; and of the layers the skin
+    /// is composed from, two megabytes for the doorline and two a vinyl. Each
+    /// is read again the next time a build wants it. Between visits they held
+    /// 10 MB and more of the heap that nothing read (run 0058). Returns the
+    /// files' and the layers' bytes let go and the folders.
     pub fn release_caches(&mut self) -> (usize, usize) {
         let mut bytes = 0;
-        if let Some((_, bundle)) = self.rim_bundle.take() {
-            bytes += bundle.len();
+        if let Some(bundle) = self.rim_bundle.take() {
+            bytes += bundle.kept_bytes();
         }
-        if let Some((pack, _)) = self.wheel_pack.take() {
-            bytes += pack.len();
+        if let Some(pack) = self.wheel_pack.take() {
+            bytes += pack.kept_bytes();
         }
         if let Some((pack, _)) = self.decal_pack.take() {
             bytes += pack.len();
         }
         self.vinyl_pack = None;
+        let layers = std::mem::take(&mut self.vinyl_textures);
+        let doorline = self.doorline_textures.take();
+        bytes += layers
+            .values()
+            .chain(
+                doorline
+                    .iter()
+                    .flat_map(|(_, texture, mask)| [texture, mask]),
+            )
+            .map(|texture| std::mem::size_of_val(texture.texels.as_slice()))
+            .sum::<usize>();
         let folders = self.shared.len();
         self.shared.clear();
         self.shared.shrink_to_fit();
@@ -1442,8 +1650,19 @@ impl CarSource {
             self.doorline = Some(doorline);
             self.skin_dirty = true;
         }
+        // Owed until it is whole: an allocation refused in it (item 193)
+        // ends the build here, and the next one composes it again.
         if self.skin_dirty {
             self.compose_skin();
+            load_hold::check()?;
+            self.skin_dirty = false;
+            // A racer is built once: the layers its skin is made of, two
+            // megabytes for the doorline and two a vinyl, go before its
+            // parts and textures come, and not after them.
+            if self.families.is_some() {
+                self.vinyl_textures = Default::default();
+                self.doorline_textures = None;
+            }
         }
         // The painted components' materials on their parts (`0x6162E0`,
         // `0x620AE0`): each area's keys at its paint's material; the mirrors'
@@ -1533,14 +1752,14 @@ impl CarSource {
         // The trunk audio's `AUDIO_SKIN` is in the same pack.
         let audio_wanted = self.trunk_audio.is_some() && self.openings.is_some();
         if (!decal_plan.is_empty() || audio_wanted) && self.decal_pack.is_none() {
-            self.decal_pack = self
-                .cars_dir
-                .as_deref()
-                .and_then(|dir| fs::read(dir.join("TEXTURES.BIN")).ok())
-                .and_then(|bytes| {
-                    let directory = gizmo_nfs::Tpk::directory(&bytes).ok()?;
-                    Some((bytes, directory))
-                });
+            let bytes = match self.cars_dir.as_deref() {
+                Some(dir) => read_if_there(&dir.join("TEXTURES.BIN"))?,
+                None => None,
+            };
+            self.decal_pack = bytes.and_then(|bytes| {
+                let directory = gizmo_nfs::Tpk::directory(&bytes).ok()?;
+                Some((bytes, directory))
+            });
         }
         // The fitted lamps' `TEXTURE_NAME`s, which every lamp placeholder on
         // the car continues (`0x4951F0`; item 134).
@@ -1572,30 +1791,28 @@ impl CarSource {
         let handling = &worn;
         let markers = &self.markers;
         let skip = |index: usize| gizmo_nfs::group_of(&all_parts[index].name) == Grp::Skip;
-        let chosen = crate::car_body::select(
-            &self.stock,
-            &self.hashes,
-            &self.part_triangles,
-            &skip,
-            &self.catalogue,
-            body,
-        );
+        let chosen =
+            crate::car_body::select(&self.stock, &self.hashes, &skip, &self.catalogue, body);
         let selected: Vec<&NfsMeshPart> = chosen.iter().map(|&index| &all_parts[index]).collect();
         // What an open hood shows (`car_hood`), which `group_of` hides: the
         // engine's slot 13 part at the performance parts' level (`0x639xxx`:
         // level 2's first model row is the car's `STYLE01_ENGINE`, level 3's
-        // `STYLE02_ENGINE`, below them `KIT00_ENGINE`), and the stock hood's
-        // underside under a hood that is not split.
+        // `STYLE02_ENGINE`, below them `KIT00_ENGINE`), its second row, the
+        // bay about it (`_ENGINE_UNLIT`), drawn with it (`0x630640`: both
+        // rows), and the stock hood's underside under a hood that is not
+        // split. The Tiburon's stock engine is its bay alone.
         let find_part = |name: String| {
             all_parts
                 .iter()
                 .find(|part| part.name.eq_ignore_ascii_case(&name))
         };
-        let engine_part = self.hood_open.as_ref().and_then(|_| {
-            find_part(match self.looks.0 {
-                2 => format!("{car_name}_STYLE01_ENGINE_A"),
-                3 => format!("{car_name}_STYLE02_ENGINE_A"),
-                _ => format!("{car_name}_KIT00_ENGINE_A"),
+        let engine_parts = ["ENGINE_A", "ENGINE_UNLIT_A"].map(|solid| {
+            self.hood_open.as_ref().and_then(|_| {
+                find_part(match self.looks.0 {
+                    2 => format!("{car_name}_STYLE01_{solid}"),
+                    3 => format!("{car_name}_STYLE02_{solid}"),
+                    _ => format!("{car_name}_KIT00_{solid}"),
+                })
             })
         });
         let hood_option = self
@@ -1631,17 +1848,25 @@ impl CarSource {
                 })
             });
         // The underside: the stock one under a whole hood, a split hood's
-        // own (`HOODUNDER`, `0x61BCD0`) under it.
-        let hood_under_part = self.hood_open.as_ref().and_then(|_| {
-            if split_hood {
-                hood_option
+        // own (`HOODUNDER`, `0x61BCD0`) under it, a row a half: the slot
+        // draws both rows (`0x6233C9`), each at its half's bank.
+        let hood_under_parts: [Option<&NfsMeshPart>; 2] =
+            match self.hood_open.as_ref() {
+                Some(_) if split_hood => hood_option
                     .and_then(|option| option.split.as_ref())
-                    .and_then(|split| split.under_solid.clone())
-                    .and_then(find_part)
-            } else {
-                find_part(format!("{car_name}_KIT00_HOOD_UNDER_A"))
-            }
-        });
+                    .map_or([None, None], |split| {
+                        split
+                            .under_solids
+                            .clone()
+                            .map(|name| name.and_then(find_part))
+                    }),
+                Some(_) => [find_part(format!("{car_name}_KIT00_HOOD_UNDER_A")), None],
+                None => [None, None],
+            };
+        let trunk_under_part = self
+            .openings
+            .as_ref()
+            .and_then(|_| find_part(format!("{car_name}_KIT00_TRUNK_UNDER_A")));
         let selected_hashes: Vec<u32> = chosen
             .iter()
             .map(|&index| self.hashes.get(index).copied().unwrap_or(0))
@@ -1746,21 +1971,7 @@ impl CarSource {
             let Some(folder) = option.folder.as_deref() else {
                 continue;
             };
-            let (parts, hashes) = shared_folders.entry(folder.to_string()).or_insert_with(|| {
-                cars_dir
-                    .map(|dir| dir.join(folder).join("GEOMETRY.BIN"))
-                    .and_then(|path| fs::read(path).ok())
-                    .and_then(|bytes| {
-                        let parts = gizmo_nfs::parse_geometry(&bytes).ok()?;
-                        shared_flags.add_run_flags(&bytes);
-                        let headers = crate::car_markers::solid_headers(&bytes);
-                        let names: Vec<&str> =
-                            parts.iter().map(|part| part.name.as_str()).collect();
-                        let hashes = crate::car_body::part_hashes(&names, &headers);
-                        Some((parts, hashes))
-                    })
-                    .unwrap_or_default()
-            });
+            let (parts, hashes) = shared_folder(shared_folders, folder, cars_dir, shared_flags)?;
             for (piece, lods) in option.pieces.iter().enumerate() {
                 let found = lods
                     .iter()
@@ -1802,23 +2013,7 @@ impl CarSource {
             match self.looks.1 {
                 level @ 1..=3 => {
                     let (parts, _) =
-                        shared_folders
-                            .entry("BRAKES".to_string())
-                            .or_insert_with(|| {
-                                cars_dir
-                                    .map(|dir| dir.join("BRAKES").join("GEOMETRY.BIN"))
-                                    .and_then(|path| fs::read(path).ok())
-                                    .and_then(|bytes| {
-                                        let parts = gizmo_nfs::parse_geometry(&bytes).ok()?;
-                                        shared_flags.add_run_flags(&bytes);
-                                        let headers = crate::car_markers::solid_headers(&bytes);
-                                        let names: Vec<&str> =
-                                            parts.iter().map(|part| part.name.as_str()).collect();
-                                        let hashes = crate::car_body::part_hashes(&names, &headers);
-                                        Some((parts, hashes))
-                                    })
-                                    .unwrap_or_default()
-                            });
+                        shared_folder(shared_folders, "BRAKES", cars_dir, shared_flags)?;
                     let find = |letter: u8| {
                         let name = format!("BRAKE_STYLE{level:02}_{}", char::from(letter));
                         parts
@@ -1839,17 +2034,19 @@ impl CarSource {
             };
 
         // The fitted rim's wheel and spinner (`car_rims`); one that does not
-        // read leaves the car's own wheel.
-        let rim_parts = match self.rim.as_ref() {
-            Some(rim) => load_rim(
+        // read leaves the car's own wheel, and `rim_error` says why.
+        let mut rim_error = None::<String>;
+        let rim_parts = self.rim.as_ref().and_then(|rim| {
+            load_rim(
                 self.cars_dir.as_deref(),
                 rim,
                 &mut self.rim_bundle,
                 &mut self.wheel_pack,
                 &self.materials,
-            ),
-            None => None,
-        };
+            )
+            .map_err(|error| rim_error = Some(error))
+            .ok()
+        });
         // A racer's rims at the wheel's levels, B and C (`0x627640`): each of
         // slot 29's rows by the table (`car_lod::table_entries`) out of the
         // brand's bundle, the wheel and its spinner.
@@ -1858,17 +2055,14 @@ impl CarSource {
             rim_parts.as_ref(),
             self.rim_bundle.as_ref(),
         ) {
-            (Some(rim), Some(_), Some((_, bytes))) if levels_wanted => {
+            (Some(rim), Some(_), Some(bundle)) if levels_wanted => {
                 let materials = &self.materials;
                 std::array::from_fn(|index| {
                     let level = index + 1;
                     let solid = |lods: &[u32; 4]| {
-                        let hash = crate::car_lod::table_entries(*lods, |hash| {
-                            crate::car_rims::solid_alone(bytes, hash).is_some()
-                        })[level]?;
-                        let alone = crate::car_rims::solid_alone(bytes, hash)?;
-                        materials.add_run_flags(&alone);
-                        gizmo_nfs::parse_geometry(&alone).ok()?.into_iter().next()
+                        let hash =
+                            crate::car_lod::table_entries(*lods, |hash| bundle.holds(hash))[level]?;
+                        Some(rim_solid(bundle, hash, materials).ok()?.0)
                     };
                     Some((solid(&rim.model)?, solid(&rim.spinner)))
                 })
@@ -1885,14 +2079,17 @@ impl CarSource {
         let exhaust_seats =
             crate::car_markers::exhaust_seats(markers, |solid| selected_hashes.contains(&solid));
 
-        // The lamps' markers on the fitted parts, the first of each name: a
-        // part's two levels of detail share a truncated name and both carry
-        // the same markers.
+        // The lamps' markers on the fitted parts, every one: the car keeps a
+        // list a name (`0x638190`, `0x639849`), and the Navigator's COLIX
+        // headlamps and the 106's MASKED tail lamps call both their sides the
+        // left, or the right.
         let lamp_hashes = LAMP_MARKERS.map(car_materials::bstring_hash);
         let mut lamp_markers = Vec::<LampMarker>::new();
         for marker in markers {
             if !lamp_hashes.contains(&marker.hash)
-                || lamp_markers.iter().any(|known| known.hash == marker.hash)
+                || lamp_markers
+                    .iter()
+                    .any(|known| known.hash == marker.hash && known.position == marker.position())
                 || !selected.iter().any(|part| part.name == marker.solid)
             {
                 continue;
@@ -1927,23 +2124,8 @@ impl CarSource {
                         audio_pieces.push((part.clone(), None, 0));
                     }
                 }
-                let (audio_parts, audio_hashes) = shared_folders
-                    .entry("AUDIO".to_string())
-                    .or_insert_with(|| {
-                        cars_dir
-                            .map(|dir| dir.join("AUDIO").join("GEOMETRY.BIN"))
-                            .and_then(|path| fs::read(path).ok())
-                            .and_then(|bytes| {
-                                let parts = gizmo_nfs::parse_geometry(&bytes).ok()?;
-                                shared_flags.add_run_flags(&bytes);
-                                let headers = crate::car_markers::solid_headers(&bytes);
-                                let names: Vec<&str> =
-                                    parts.iter().map(|part| part.name.as_str()).collect();
-                                let hashes = crate::car_body::part_hashes(&names, &headers);
-                                Some((parts, hashes))
-                            })
-                            .unwrap_or_default()
-                    });
+                let (audio_parts, audio_hashes) =
+                    shared_folder(shared_folders, "AUDIO", cars_dir, shared_flags)?;
                 let piece = |name: &str| {
                     let hash = crate::car_parts_db::bstring_hash(name);
                     audio_hashes
@@ -2007,8 +2189,9 @@ impl CarSource {
             .chain(shared_pieces.iter().map(|(_, _, part)| part))
             .chain(audio_pieces.iter().map(|(part, _, _)| part))
             .chain(fitted_brake.iter())
-            .chain(engine_part)
-            .chain(hood_under_part)
+            .chain(engine_parts.into_iter().flatten())
+            .chain(hood_under_parts.into_iter().flatten())
+            .chain(trunk_under_part)
             .chain(rim_parts.iter().map(|parts| &parts.wheel))
             .chain(rim_parts.iter().filter_map(|parts| parts.spinner.as_ref()))
             .flat_map(|part| part.materials.iter().map(|material| material.hash))
@@ -2117,11 +2300,14 @@ impl CarSource {
         // for a part's again and again.
         for entry in &self.directory {
             if referenced.contains(&entry.hash) && !self.decoded.contains_key(&entry.hash) {
+                load_hold::check()?;
                 if let Ok(texture) = gizmo_nfs::Tpk::decode_one(&self.texture_bytes, entry) {
-                    self.decoded.insert(entry.hash, texture);
+                    // The blend first: decoded, a texture is not looked at
+                    // again, and either place may be refused (item 193).
                     if let Some(blend) = pack_blend(&self.texture_bytes, entry) {
                         self.blends.insert(entry.hash.0, blend);
                     }
+                    self.decoded.insert(entry.hash, Arc::new(texture));
                 }
             }
         }
@@ -2145,15 +2331,30 @@ impl CarSource {
             }
             _ => Vec::new(),
         };
-        if let Some((bytes, directory)) = self.wheel_pack.as_ref().filter(|_| rim_parts.is_some()) {
-            for entry in directory {
+        if let Some(pack) = self.wheel_pack.as_ref().filter(|_| rim_parts.is_some()) {
+            for entry in &pack.directory {
                 let wanted = referenced.contains(&entry.hash)
                     || paint_masks.iter().any(|(_, mask, _)| *mask == entry.hash.0);
                 if wanted && !self.decoded.contains_key(&entry.hash) {
-                    if let Ok(texture) = gizmo_nfs::Tpk::decode_one(bytes, entry) {
-                        self.decoded.insert(entry.hash, texture);
-                        if let Some(blend) = pack_blend(bytes, entry) {
-                            self.blends.insert(entry.hash.0, blend);
+                    load_hold::check()?;
+                    let decoded = pack
+                        .read(entry)
+                        .map_err(|error| error.to_string())
+                        .and_then(|(bytes, alone)| {
+                            let texture = gizmo_nfs::Tpk::decode_one(&bytes, &alone)
+                                .map_err(|error| error.to_string())?;
+                            Ok((texture, pack_blend(&bytes, &alone)))
+                        });
+                    match decoded {
+                        Ok((texture, blend)) => {
+                            if let Some(blend) = blend {
+                                self.blends.insert(entry.hash.0, blend);
+                            }
+                            self.decal_decoded.insert(entry.hash.0);
+                            self.decoded.insert(entry.hash, Arc::new(texture));
+                        }
+                        Err(error) => {
+                            rim_error = Some(format!("texture {:08X}: {error}", entry.hash.0));
                         }
                     }
                 }
@@ -2168,12 +2369,13 @@ impl CarSource {
         {
             for entry in directory {
                 if referenced.contains(&entry.hash) && !self.decoded.contains_key(&entry.hash) {
+                    load_hold::check()?;
                     if let Ok(texture) = gizmo_nfs::Tpk::decode_one(bytes, entry) {
-                        self.decoded.insert(entry.hash, texture);
-                        self.decal_decoded.insert(entry.hash.0);
                         if let Some(blend) = pack_blend(bytes, entry) {
                             self.blends.insert(entry.hash.0, blend);
                         }
+                        self.decal_decoded.insert(entry.hash.0);
+                        self.decoded.insert(entry.hash, Arc::new(texture));
                     }
                 }
             }
@@ -2182,7 +2384,10 @@ impl CarSource {
             .decal_decoded
             .iter()
             .copied()
-            .filter(|hash| !referenced.contains(&gizmo_nfs::AssetHash(*hash)))
+            .filter(|hash| {
+                !referenced.contains(&gizmo_nfs::AssetHash(*hash))
+                    && !paint_masks.iter().any(|(_, mask, _)| mask == hash)
+            })
             .collect();
         for hash in stale {
             self.decoded.remove(&gizmo_nfs::AssetHash(hash));
@@ -2191,14 +2396,19 @@ impl CarSource {
         let mut textures = referenced
             .iter()
             .filter_map(|hash| self.decoded.get(hash).cloned())
-            .collect::<Vec<NfsTexture>>();
+            .collect::<Vec<Arc<NfsTexture>>>();
 
         textures.sort_by_key(|texture| texture.hash);
 
         // The rim and its spinner painted through their masks (`0x612EE0`),
         // white when unpainted, as the car's `DUMMY_WHEEL` and
         // `DUMMY_SPINNER` always are; left as they are when the sizes differ.
-        // The name carries the colour, for the texture cache.
+        // The name carries the colour, for the texture cache. What is drawn
+        // is then the template, whose pack bytes are the ones that count:
+        // alpha test on and blend 0, so a rim writes its depth. Seven rims'
+        // own `_WHEEL` is blend 1 (the ROTA SLIPSTREAM's, the ADVAN RG's):
+        // drawn by it, with no depth, the black face behind their spokes
+        // went over them, and the rim stood open (the 2026-12-25 picture).
         for (texture_hash, mask_hash, area) in &paint_masks {
             let Some(at) = textures
                 .iter()
@@ -2221,10 +2431,15 @@ impl CarSource {
                 &crate::car_vinyls::texels_of(&mask.rgba),
                 colour,
             ) {
-                let mut texture = source.clone();
+                let mut texture = NfsTexture::default();
                 texture.name = format!("{}#{colour:08X}", source.name);
+                texture.hash = source.hash;
+                texture.width = source.width;
+                texture.height = source.height;
+                texture.source_format = source.source_format;
                 texture.rgba = crate::car_vinyls::rgba_bytes(&painted);
-                textures[at] = texture;
+                textures[at] = Arc::new(texture);
+                self.blends.insert(*texture_hash, RIM_TEMPLATE_BLEND);
             }
         }
 
@@ -2253,7 +2468,28 @@ impl CarSource {
             .map(|(slot, _)| slot)
             .collect::<BTreeSet<_>>();
 
-        let mut triangles = Vec::<CarTriangle>::new();
+        // The body's faces, in one block of about their size: grown by
+        // doubling they asked the heap for 1.9 MB in a piece, and the parts
+        // that open go out of it below rather than the rest into another.
+        let faces = |part: &NfsMeshPart| match part.materials.as_slice() {
+            [] => part.indices.len() / 3,
+            runs => runs.iter().map(|run| run.index_count / 3).sum(),
+        };
+        let tips = exhaust_seats.len().max(1);
+        let expected = selected
+            .iter()
+            .map(|part| match gizmo_nfs::group_of(&part.name) {
+                Grp::Skip | Grp::Wheel => 0,
+                Grp::Exhaust => faces(part) * tips,
+                _ if is_wheel_attachment(&part.name) => 0,
+                _ => faces(part),
+            })
+            .chain(shared_pieces.iter().map(|(slot, _, part)| match slot {
+                crate::car_body::BodySlot::ExhaustTip => faces(part) * tips,
+                _ => faces(part),
+            }))
+            .sum();
+        let mut triangles = Vec::<CarTriangle>::with_capacity(expected);
         // The lamp lenses, kept as their own lists so they can be drawn a
         // second time through the additive pass. The original car geometry
         // already separates them — the 240SX carries HEADLIGHT_LEFT/RIGHT and
@@ -2276,24 +2512,13 @@ impl CarSource {
         // The trunk's and the doors' (`car_openings`), the player's car's.
         let mut opening_ranges: [Vec<std::ops::Range<usize>>; 3] = Default::default();
 
-        // One of the car's own solids into `triangles`, placed as `frame` is:
-        // an exhaust at every seat, a spoiler or roof scoop modelled at the
-        // origin at its marker, the rest by the frame's transform where
-        // `should_place` applies it. `frame` is the solid itself at A, and at
-        // a racer's B, C and D the chosen A solid it stands for: whichever
-        // entry a level takes, the original draws it where its A is drawn
-        // (inferred: the levels' own matrices and centroids do not agree
-        // with their A's). Over the 29 player cars' rows, of 9,643 pairs of
-        // an A and a lower solid 1,544 carry another matrix, and judged on
-        // their own 36 reach more than 10 cm out of their A's box (the
-        // Supra's stock skirt at B a sheet turned 90 degrees under the
-        // sills, the Eclipse's KITW02 an 11 m wide body) that their A's
-        // matrix and choice bring back, none going out by them that did not
-        // by its own. Ours: which matrices apply is `should_place`'s reading
-        // of the file, A's as the player's car's.
+        // One of the car's own solids into `triangles`, where the original
+        // draws it ([`own_seat`]): an exhaust at every seat, a spoiler at its
+        // marker, the rest as the file has them, whichever level it is: a
+        // racer's B, C and D stand in the car's frame as its A does. `hash`
+        // is the chosen A's.
         let append_body_part = |triangles: &mut Vec<CarTriangle>,
                                 part: &NfsMeshPart,
-                                frame: &NfsMeshPart,
                                 hash: u32|
          -> Result<(), String> {
             // Its slot's carbon table and materials (`car_carbon`), by the
@@ -2305,8 +2530,6 @@ impl CarSource {
                 ),
                 None => (&[][..], Vec::new()),
             };
-            let centroid = gizmo_nfs::placement::part_centroid(frame);
-            let apply = gizmo_nfs::placement::should_place(&frame.transform, &centroid);
             if gizmo_nfs::group_of(&part.name) == Grp::Exhaust {
                 append_exhaust_tips(
                     triangles,
@@ -2324,7 +2547,7 @@ impl CarSource {
                         )
                     },
                 )
-            } else if let Some(marker) = origin_seat(frame, &centroid, apply, markers) {
+            } else if let Some(marker) = own_seat(&part.name, markers) {
                 append_part_remapped(
                     triangles,
                     part,
@@ -2342,7 +2565,7 @@ impl CarSource {
                     materials,
                     &carbon_redirect,
                     remap,
-                    |point| gizmo_nfs::placement::place_point(&frame.transform, point, apply),
+                    |point| point,
                 )
             }
         };
@@ -2356,7 +2579,7 @@ impl CarSource {
 
             let before = triangles.len();
 
-            append_body_part(&mut triangles, part, part, hash)?;
+            append_body_part(&mut triangles, part, hash)?;
 
             body_triangles += triangles.len() - before;
             if let Some(bounds) = triangle_bounds(&triangles[before..]) {
@@ -2522,41 +2745,46 @@ impl CarSource {
         // The hood's faces go apart, to open on the paint screen's engine.
         let mut opening_models: [Vec<CarTriangle>; 3] = Default::default();
         let mut hood_half_model = Vec::<CarTriangle>::new();
-        let (mut body_model, mut hood_model) = {
-            let hood_splits = self.hood_open.is_some();
-            let mut body = Vec::with_capacity(triangles.len());
-            let mut hood = Vec::new();
-            for (index, triangle) in triangles.iter().enumerate() {
-                if hood_splits && hood_ranges.iter().any(|range| range.contains(&index)) {
-                    hood.push(triangle.clone());
-                } else if hood_splits && hood_half_ranges.iter().any(|range| range.contains(&index))
-                {
-                    if hood_split.is_some() {
-                        hood_half_model.push(triangle.clone());
-                    } else {
-                        hood.push(triangle.clone());
-                    }
-                } else if let Some(k) = opening_ranges
-                    .iter()
-                    .position(|ranges| ranges.iter().any(|range| range.contains(&index)))
-                {
-                    opening_models[k].push(triangle.clone());
-                } else {
-                    body.push(triangle.clone());
-                }
-            }
-            (body, hood)
+        let mut hood_model = Vec::<CarTriangle>::new();
+        let mut whole = if self.whole {
+            triangles.clone()
+        } else {
+            Vec::new()
         };
+        let mut textured_triangles = textured(&triangles);
+        let hood_splits = self.hood_open.is_some();
+        let mut index = 0;
+        triangles.retain(|triangle| {
+            let within = |ranges: &[std::ops::Range<usize>]| {
+                ranges.iter().any(|range| range.contains(&index))
+            };
+            let apart = if hood_splits && within(&hood_ranges) {
+                Some(&mut hood_model)
+            } else if hood_splits && within(&hood_half_ranges) {
+                Some(if hood_split.is_some() {
+                    &mut hood_half_model
+                } else {
+                    &mut hood_model
+                })
+            } else {
+                opening_ranges
+                    .iter()
+                    .position(|ranges| within(ranges))
+                    .map(|k| &mut opening_models[k])
+            };
+            index += 1;
+            match apart {
+                Some(model) => {
+                    model.push(triangle.clone());
+                    false
+                }
+                None => true,
+            }
+        });
+        let mut body_model = triangles;
         // The trunk's underside turns with it (slot 26, `0x6232EE`), as the
         // hood's does (ours: drawn shut too, under the lid).
-        if let Some(part) = self
-            .openings
-            .as_ref()
-            .filter(|_| !opening_models[0].is_empty())
-            .and_then(|_| find_part(format!("{car_name}_KIT00_TRUNK_UNDER_A")))
-        {
-            let centroid = gizmo_nfs::placement::part_centroid(part);
-            let apply = gizmo_nfs::placement::should_place(&part.transform, &centroid);
+        if let Some(part) = trunk_under_part.filter(|_| !opening_models[0].is_empty()) {
             append_part(
                 &mut opening_models[0],
                 part,
@@ -2564,57 +2792,61 @@ impl CarSource {
                 &flat_textures,
                 materials,
                 &[],
-                |point| gizmo_nfs::placement::place_point(&part.transform, point, apply),
+                |point| point,
             )?;
         }
         // The hood's underside turns with it; the engine stands, drawn only
         // while the hood is open (`car_hood`).
-        let applies = |part: &NfsMeshPart| {
-            let centroid = gizmo_nfs::placement::part_centroid(part);
-            gizmo_nfs::placement::should_place(&part.transform, &centroid)
-        };
-        if let Some(part) = hood_under_part {
-            let apply = applies(part);
+        for (row, part) in hood_under_parts.into_iter().enumerate() {
+            let Some(part) = part else { continue };
             append_part(
-                &mut hood_model,
+                if row == 1 && hood_split.is_some() {
+                    &mut hood_half_model
+                } else {
+                    &mut hood_model
+                },
                 part,
                 &texture_slots,
                 &flat_textures,
                 materials,
                 &[],
-                |point| gizmo_nfs::placement::place_point(&part.transform, point, apply),
+                |point| point,
             )?;
         }
         let mut audio_models: [Vec<CarTriangle>; 2] = Default::default();
+        // The nitrous bottles' gauge glass names `WINDOW_FRONT`, which the
+        // car's table, theirs too (`0x635719`), fills with `WINDOW`.
+        let gauge = [(
+            crate::car_damage::WINDOW_FACE_HASHES[0],
+            car_materials::bstring_hash(car_materials::WINDOW_TEXTURE),
+        )];
         for (part, marker, which) in &audio_pieces {
-            let apply = applies(part);
             for (k, model) in audio_models.iter_mut().enumerate() {
                 if *which != 0 && usize::from(*which) != k + 1 {
                     continue;
                 }
-                append_part(
+                append_part_remapped(
                     model,
                     part,
                     &texture_slots,
-                    &flat_textures,
                     materials,
                     &[],
+                    &gauge,
                     // A component's own vertices at its marker (`0x6309CD`:
                     // the marker's matrix times the car's), not where the
                     // audio file lays it; the layout where the car's does.
                     |point| match marker {
                         Some(marker) => crate::car_trunk_audio::place(marker, point),
-                        None => gizmo_nfs::placement::place_point(&part.transform, point, apply),
+                        None => point,
                     },
                 )?;
             }
         }
         for model in &mut audio_models {
-            model.sort_by_key(|triangle| triangle.texture);
+            sort_by_texture(model);
         }
         let mut engine_model = Vec::<CarTriangle>::new();
-        if let Some(part) = engine_part {
-            let apply = applies(part);
+        for part in engine_parts.into_iter().flatten() {
             append_part(
                 &mut engine_model,
                 part,
@@ -2622,23 +2854,19 @@ impl CarSource {
                 &flat_textures,
                 materials,
                 &[],
-                |point| gizmo_nfs::placement::place_point(&part.transform, point, apply),
+                |point| point,
             )?;
         }
         // The decals: each planned zone's runs whose position holds a decal,
         // in the layout solid's own place.
         let mut decal_model = Vec::<CarTriangle>::new();
-        // One zone's layout solid's decal runs into `model`, placed as
-        // `frame` is; a racer's levels take their layout's row at the level
-        // the same way, in the A layout's place (as `append_body_part`).
+        // One zone's layout solid's decal runs into `model`; a racer's levels
+        // take their layout's row at the level the same way.
         let append_decals = |model: &mut Vec<CarTriangle>,
                              part: &NfsMeshPart,
-                             frame: &NfsMeshPart,
                              decal_textures: &[Option<u32>; crate::car_decals::POSITIONS]|
          -> Result<(), String> {
             let group = gizmo_nfs::group_of(&part.name);
-            let centroid = gizmo_nfs::placement::part_centroid(frame);
-            let apply = gizmo_nfs::placement::should_place(&frame.transform, &centroid);
             for (run_index, material) in part.materials.iter().enumerate() {
                 let Some(position) = (0..crate::car_decals::POSITIONS)
                     .find(|&n| crate::car_decals::dummy(n) == material.hash.0)
@@ -2665,7 +2893,7 @@ impl CarSource {
                     materials.shader_index(material.shader.0),
                     material.hash.0,
                     materials.envmap(part, run_index),
-                    &|point| gizmo_nfs::placement::place_point(&frame.transform, point, apply),
+                    &|point| point,
                 )?;
             }
             Ok(())
@@ -2683,10 +2911,10 @@ impl CarSource {
                 Some(k) => &mut opening_decal_models[k],
                 None => &mut decal_model,
             };
-            append_decals(model, part, part, decal_textures)?;
+            append_decals(model, part, decal_textures)?;
         }
         for model in &mut opening_decal_models {
-            model.sort_by_key(|triangle| triangle.texture);
+            sort_by_texture(model);
         }
         let mut wheel_model = Vec::<CarTriangle>::new();
         let mut spinner_model = Vec::<CarTriangle>::new();
@@ -2869,7 +3097,11 @@ impl CarSource {
                 },
             )?;
 
-            for (wheel_index, wheel_spec) in handling.wheels.iter().enumerate() {
+            // The four wheels placed are that one's faces each.
+            wheel_triangles = wheel_model.len() * handling.wheels.len();
+            textured_triangles += textured(&wheel_model) * handling.wheels.len();
+            let placed = handling.wheels.iter().enumerate();
+            for (wheel_index, wheel_spec) in placed.filter(|_| self.whole) {
                 let scale = wheel_spec.radius / source_radius;
                 let lateral = wheel_contact_lateral(wheel_spec.lateral, tyre_width(wheel_index));
                 let side = wheel_mesh_lateral_scale(lateral)
@@ -2878,10 +3110,8 @@ impl CarSource {
                         .copied()
                         .unwrap_or(1.0);
 
-                let before = triangles.len();
-
                 append_part(
-                    &mut triangles,
+                    &mut whole,
                     wheel,
                     &texture_slots,
                     &flat_textures,
@@ -2899,16 +3129,13 @@ impl CarSource {
                         ]
                     },
                 )?;
-
-                wheel_triangles += triangles.len() - before;
             }
         }
 
         // A racer's B, C and D (item 160, [`LevelModels`]), in the A models'
-        // frames so the same placements draw them: each level's solids placed
-        // as the A solids they stand for are, the exhaust pass's tips at B
-        // from the chosen A exhaust, and the wheel, spinner and brakes about
-        // A's centres.
+        // frames so the same placements draw them: each level's solids where
+        // the file has them, the exhaust pass's tips at B from the chosen A
+        // exhaust, and the wheel, spinner and brakes about A's centres.
         let mut levels = Vec::with_capacity(level_plans.len());
         for plan in &level_plans {
             use crate::car_body::BodySlot;
@@ -2917,7 +3144,6 @@ impl CarSource {
                 append_body_part(
                     &mut level.body_model,
                     &all_parts[solid],
-                    &all_parts[a],
                     self.hashes.get(a).copied().unwrap_or(0),
                 )?;
                 level.solids.push((solid, a));
@@ -2932,7 +3158,7 @@ impl CarSource {
                     .iter()
                     .filter(|part| gizmo_nfs::group_of(&part.name) == Grp::Exhaust)
                 {
-                    append_body_part(&mut level.body_model, part, part, 0)?;
+                    append_body_part(&mut level.body_model, part, 0)?;
                 }
                 for (slot, piece, part) in pieces
                     .iter()
@@ -2950,7 +3176,7 @@ impl CarSource {
             }
             // Each fitted zone's layout row at the level (slots 52 to 62, drawn
             // at every level).
-            for (a, decal_textures, lods) in &decal_plan {
+            for (_, decal_textures, lods) in &decal_plan {
                 let entry =
                     crate::car_lod::table_entries(*lods, |hash| self.hashes.contains(&hash))
                         [plan.level];
@@ -2959,12 +3185,7 @@ impl CarSource {
                 else {
                     continue;
                 };
-                append_decals(
-                    &mut level.decal_model,
-                    &all_parts[part],
-                    &all_parts[*a],
-                    decal_textures,
-                )?;
+                append_decals(&mut level.decal_model, &all_parts[part], decal_textures)?;
             }
             // The wheel pass to C (`0x627515`): the rim's rows, or the car's
             // own wheel's, at the wheel's level, about A's wheel's centre. A
@@ -3041,35 +3262,30 @@ impl CarSource {
                 }
             }
             for model in level.models_mut() {
-                model.sort_by_key(|triangle| triangle.texture);
+                sort_by_texture(model);
             }
             levels.push(level);
         }
 
-        if triangles.is_empty() {
+        if body_triangles + wheel_triangles == 0 {
             return Err(format!("{} produced no render triangles", car_name));
         }
 
-        triangles.sort_by_key(|triangle| triangle.texture);
-        body_model.sort_by_key(|triangle| triangle.texture);
-        wheel_model.sort_by_key(|triangle| triangle.texture);
-        spinner_model.sort_by_key(|triangle| triangle.texture);
-        decal_model.sort_by_key(|triangle| triangle.texture);
-        hood_model.sort_by_key(|triangle| triangle.texture);
-        hood_half_model.sort_by_key(|triangle| triangle.texture);
+        sort_by_texture(&mut whole);
+        sort_by_texture(&mut body_model);
+        sort_by_texture(&mut wheel_model);
+        sort_by_texture(&mut spinner_model);
+        sort_by_texture(&mut decal_model);
+        sort_by_texture(&mut hood_model);
+        sort_by_texture(&mut hood_half_model);
         for model in &mut opening_models {
-            model.sort_by_key(|triangle| triangle.texture);
+            sort_by_texture(model);
         }
-        engine_model.sort_by_key(|triangle| triangle.texture);
-        brake_model.sort_by_key(|triangle| triangle.texture);
-        rear_brake_model.sort_by_key(|triangle| triangle.texture);
-        headlight_model.sort_by_key(|triangle| triangle.texture);
-        brakelight_model.sort_by_key(|triangle| triangle.texture);
-
-        let textured_triangles = triangles
-            .iter()
-            .filter(|triangle| triangle.texture.is_some())
-            .count();
+        sort_by_texture(&mut engine_model);
+        sort_by_texture(&mut brake_model);
+        sort_by_texture(&mut rear_brake_model);
+        sort_by_texture(&mut headlight_model);
+        sort_by_texture(&mut brakelight_model);
 
         // How many lens triangles took the fallback, measured the same way
         // `append_part` decides it. Counted separately rather than threaded
@@ -3108,14 +3324,12 @@ impl CarSource {
         }
         // The body's bounds with its hood, apart or not.
         let (body_bounds_min, body_bounds_max) = triangle_bounds(
-            &body_model
+            body_model
                 .iter()
                 .chain(&hood_model)
                 .chain(&hood_half_model)
                 .chain(audio_models.iter().flatten())
-                .chain(opening_models.iter().flatten())
-                .cloned()
-                .collect::<Vec<_>>(),
+                .chain(opening_models.iter().flatten()),
         )
         .ok_or_else(|| format!("{} body selection is empty", car_name))?;
 
@@ -3218,11 +3432,12 @@ impl CarSource {
             purge_wheel: [front_wheel(0), front_wheel(1)],
         };
 
+        let windshield = windshield_middle(&body_model);
         Ok(PlayerCarAsset {
             body_catalogue: self.catalogue.clone(),
             body: *body,
             name: car_name.to_string(),
-            triangles,
+            triangles: whole,
             body_model,
             headlight_model,
             brakelight_model,
@@ -3258,9 +3473,11 @@ impl CarSource {
                 .as_ref()
                 .and(self.rim.as_ref())
                 .map(|rim| rim.hash),
+            rim_error,
             body_bounds_min,
             body_bounds_max,
             slot_boxes,
+            windshield,
             shadow_slot: texture_slots.get(&shadow_hash).copied(),
             neon_slot: texture_slots.get(&neon_hash).copied(),
             blends: textures
@@ -3270,6 +3487,7 @@ impl CarSource {
                     Some((texture.hash.0, blend))
                 })
                 .collect(),
+            global_textures: BTreeSet::new(),
             textures,
             selected_parts: selected.len(),
             body_triangles,
@@ -3303,10 +3521,27 @@ fn is_hood(name: &str) -> bool {
     name.contains("_HOOD") && !name.contains("DECAL")
 }
 
-fn triangle_bounds(triangles: &[CarTriangle]) -> Option<([f32; 3], [f32; 3])> {
+/// `model` in its faces' textures' order, those of one texture as they
+/// were: a stable sort's answer without the second copy of the model a
+/// stable sort takes (0.9 MB for a body's, in one piece).
+fn sort_by_texture(model: &mut [CarTriangle]) {
+    model.sort_by_cached_key(|triangle| triangle.texture);
+}
+
+/// How many of `model`'s faces have a texture.
+fn textured(model: &[CarTriangle]) -> usize {
+    model
+        .iter()
+        .filter(|triangle| triangle.texture.is_some())
+        .count()
+}
+
+fn triangle_bounds<'a>(
+    triangles: impl IntoIterator<Item = &'a CarTriangle>,
+) -> Option<([f32; 3], [f32; 3])> {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
-    for point in triangles.iter().flat_map(|triangle| triangle.p) {
+    for point in triangles.into_iter().flat_map(|triangle| triangle.p) {
         for axis in 0..3 {
             min[axis] = min[axis].min(point[axis]);
             max[axis] = max[axis].max(point[axis]);
@@ -3770,7 +4005,8 @@ pub struct MaterialLookup {
     /// does not keep them, nor the solid's hash, so the name and the count
     /// of runs find the part again.
     /// Filled as each file is read, so it takes a shared borrow.
-    run_flags: std::cell::RefCell<std::collections::HashMap<(String, usize), Vec<u32>>>,
+    /// By the solid's hash, or its clipped name's for a solid read alone.
+    run_flags: std::cell::RefCell<std::collections::HashMap<(u32, usize), Vec<u32>>>,
     /// The fitted lamps' bases and the car's name, which the lamp
     /// placeholders' textures are built from (`car_materials::LampBases`),
     /// set for each build.
@@ -3851,17 +4087,25 @@ impl MaterialLookup {
     /// The run flags of every solid in `geometry` (item 14).
     pub fn add_run_flags(&self, geometry: &[u8]) {
         let mut known = self.run_flags.borrow_mut();
-        for (name, flags) in crate::car_markers::run_flags(geometry) {
-            known.insert((name, flags.len()), flags);
+        for (header, flags) in crate::car_markers::run_flags(geometry) {
+            let clipped = crate::car_parts_db::bstring_hash(&header.name);
+            if clipped != header.hash {
+                known.insert((clipped, flags.len()), flags.clone());
+            }
+            known.insert((header.hash, flags.len()), flags);
         }
     }
 
     /// Whether run `run` of `part` binds the environment map; not when its
     /// flags were not read.
     pub fn envmap(&self, part: &NfsMeshPart, run: usize) -> bool {
+        let hash = match part.hash.0 {
+            0 => crate::car_parts_db::bstring_hash(&part.name),
+            hash => hash,
+        };
         self.run_flags
             .borrow()
-            .get(&(part.name.clone(), part.materials.len()))
+            .get(&(hash, part.materials.len()))
             .and_then(|flags| flags.get(run))
             .is_some_and(|flags| flags & crate::car_markers::RUN_ENVMAP != 0)
     }
@@ -4179,22 +4423,81 @@ mod tests {
 
     /// Two cars' geometry read through the one block: the second read asks
     /// the heap for nothing, which is the request run 0058's car switches
-    /// failed on.
+    /// failed on, and the block is a piece's, not a file's.
     #[test]
     fn one_block_reads_every_car() {
         const FIRST: &str = "../nfsu2/CARS/CIVIC/GEOMETRY.BIN";
         const SECOND: &str = "../nfsu2/CARS/240SX/GEOMETRY.BIN";
-        let (Ok(first_file), Ok(second_file)) = (fs::metadata(FIRST), fs::metadata(SECOND)) else {
+        if !std::path::Path::new(FIRST).exists() || !std::path::Path::new(SECOND).exists() {
+            return;
+        }
+        let block = |path: &str| {
+            let mut blocks = BTreeSet::new();
+            read_geometry(std::path::Path::new(path), |piece| {
+                blocks.insert(piece.as_ptr() as usize);
+                Ok(())
+            })
+            .expect("the car reads");
+            assert_eq!(blocks.len(), 1, "one block, every piece of it");
+            blocks
+        };
+        assert_eq!(block(FIRST), block(SECOND));
+        let held = GEOMETRY_BLOCK.lock().unwrap().capacity();
+        assert!(held < 2 * crate::geometry_pieces::PIECE, "{held}");
+    }
+
+    /// The runtime's build, without the whole car in one model: its counts
+    /// are the faces that model has, and once on the GPU it lets go of all
+    /// but the lamps' lenses, its textures' names and the global textures it
+    /// asked for.
+    #[test]
+    fn a_lean_build_counts_the_whole_cars_faces() {
+        let (Ok(globalb), true) = (
+            fs::read("../nfsu2/GLOBAL/GLOBALB.BUN"),
+            std::path::Path::new("../nfsu2/CARS/240SX/GEOMETRY.BIN").exists(),
+        ) else {
             return;
         };
-        let first = read_geometry(FIRST).expect("the Civic reads");
-        assert_eq!(first.len() as u64, first_file.len());
-        let (block, capacity) = (first.as_ptr(), first.capacity());
-        assert!(capacity >= GEOMETRY_BLOCK_BYTES);
-        drop(first);
-        let second = read_geometry(SECOND).expect("the 240SX reads");
-        assert_eq!(second.len() as u64, second_file.len());
-        assert_eq!((second.as_ptr(), second.capacity()), (block, capacity));
+        let mut source = CarSource::read(
+            "../nfsu2/CARS/240SX/GEOMETRY.BIN",
+            "../nfsu2/CARS/240SX/TEXTURES.BIN",
+            &globalb,
+            "240SX",
+        )
+        .expect("the source");
+        source.set_openings(&globalb);
+        let body = crate::car_body::Fitted::default();
+        let mut lean = source.build(&body).expect("the runtime's");
+        source.set_whole();
+        let whole = source.build(&body).expect("the viewer's");
+        assert!(lean.triangles.is_empty());
+        assert_eq!(
+            whole.triangles.len(),
+            lean.body_triangles + lean.wheel_triangles
+        );
+        assert_eq!(textured(&whole.triangles), lean.textured_triangles);
+        assert_eq!(lean.body_model.len(), whole.body_model.len());
+        assert!(lean
+            .textures
+            .iter()
+            .zip(&whole.textures)
+            .all(|(lean, whole)| Arc::ptr_eq(lean, whole)));
+
+        lean.bind_global_textures(&BTreeMap::new());
+        assert_eq!(lean.global_textures, whole.wanted_global_textures());
+        let lamps = (lean.headlight_model.len(), lean.brakelight_model.len());
+        assert!(lamps.0 > 0 && lamps.1 > 0);
+        lean.let_go_uploaded();
+        assert_eq!(
+            (lean.headlight_model.len(), lean.brakelight_model.len()),
+            lamps
+        );
+        assert!(lean.body_model.is_empty() && lean.wheel_model.is_empty());
+        assert_eq!(lean.textures.len(), whole.textures.len());
+        for (bare, texture) in lean.textures.iter().zip(&whole.textures) {
+            assert_eq!((bare.hash, &bare.name), (texture.hash, &texture.name));
+            assert!(bare.rgba.is_empty() && !texture.rgba.is_empty());
+        }
     }
 
     /// The colour of a surface follows the material, not the part it is in.
@@ -4547,6 +4850,29 @@ mod tests {
             .filter(|triangle| triangle.texture.is_none() && triangle.texture_hash != 0)
             .count();
         assert_eq!(untextured, 0, "AUDIO_SKIN from CARS/TEXTURES.BIN");
+        // A bottle's gauge glass takes the car's window texture. (The
+        // STANDARD layout's: the others take a component's painted row.)
+        let standard = db
+            .in_slot(60)
+            .find(|part| db.owner_hash(part) == Some(car) && part.level() == 1)
+            .expect("STANDARD LAYOUT");
+        components[0] = Some(named(61, "NOS - 5 LB BOTTLE"));
+        assert!(source.set_trunk_audio(Some(TrunkAudioFit {
+            layout: standard.hash,
+            components,
+        })));
+        let bottle = source.build(&crate::car_body::Fitted::default()).unwrap();
+        let bound = |hash: u32| {
+            bottle.audio_models[1]
+                .iter()
+                .filter(|triangle| triangle.texture_hash == hash)
+                .count()
+        };
+        assert_eq!(
+            bound(car_materials::bstring_hash(car_materials::WINDOW_TEXTURE)),
+            2
+        );
+        assert_eq!(bound(crate::car_damage::WINDOW_FACE_HASHES[0]), 0);
     }
 
     /// Item 212 (`tools/research-carbon/REPORT.md` 4): the Miata's stock
@@ -4566,6 +4892,7 @@ mod tests {
             "MIATA",
         )
         .unwrap();
+        source.set_whole();
         assert!(source.set_openings(&globalb));
         let skin = car_materials::skin_texture_hash("MIATA");
         let census = |car: &PlayerCarAsset| {
@@ -4666,7 +4993,10 @@ mod tests {
         assert!(velocity.vertsplit && !velocity.copperhead);
         let copperhead = hoods[find("COPPERHEAD")].split.clone().unwrap();
         assert!(copperhead.copperhead && !copperhead.vertsplit);
-        assert!(copperhead.under_solid.is_some(), "its own underside");
+        assert!(
+            copperhead.under_solids.iter().all(Option::is_some),
+            "its own underside, a solid a half"
+        );
         let stock = source.build(&crate::car_body::Fitted::default()).unwrap();
         assert!(stock.hood_split.is_none() && stock.hood_half_model.is_empty());
         let (body, _) = crate::car_body::Fitted::default().fit(
@@ -5036,7 +5366,6 @@ mod shared_part_tests {
             let selected = crate::car_body::select(
                 &source.stock,
                 &source.hashes,
-                &source.part_triangles,
                 &skip,
                 &source.catalogue,
                 &Fitted::default(),
@@ -5054,6 +5383,48 @@ mod shared_part_tests {
                 "{car}: {names:?}"
             );
         }
+    }
+
+    /// Every stock car stands in its nearest level: no solid of it is a B, C
+    /// or D whose A its geometry holds. The 106 drew its roof's B.
+    #[test]
+    fn a_stock_car_draws_its_as() {
+        let Ok(globalb) = std::fs::read(GLOBALB) else {
+            return;
+        };
+        let mut drawn = 0;
+        for car in crate::car_body::UG1_CARS
+            .iter()
+            .chain(&crate::car_body::UG2_CARS)
+            .chain(&crate::car_body::SUV_CARS)
+        {
+            let geometry = format!("../nfsu2/CARS/{car}/GEOMETRY.BIN");
+            let textures = format!("../nfsu2/CARS/{car}/TEXTURES.BIN");
+            let Ok(source) = super::CarSource::read(&geometry, &textures, &globalb, car) else {
+                continue;
+            };
+            let selected = crate::car_body::select(
+                &source.stock,
+                &source.hashes,
+                &|_| false,
+                &source.catalogue,
+                &Fitted::default(),
+            );
+            let names: std::collections::HashSet<&str> =
+                source.parts.iter().map(|part| part.name.as_str()).collect();
+            for &index in &selected {
+                let name = source.parts[index].name.as_str();
+                let lower = ["_B", "_C", "_D"]
+                    .iter()
+                    .find_map(|level| name.strip_suffix(level));
+                assert!(
+                    !lower.is_some_and(|base| names.contains(format!("{base}_A").as_str())),
+                    "{name}"
+                );
+                drawn += 1;
+            }
+        }
+        assert!(drawn == 0 || drawn > 29 * 10, "{drawn}");
     }
 
     /// The Mustang GT's own spoiler, modelled at the origin, sits at its
@@ -5114,6 +5485,7 @@ mod shared_part_tests {
         };
         let mut source =
             super::CarSource::read(GEOMETRY, TEXTURES, &globalb, "240SX").expect("the source");
+        source.set_whole();
         let stock = source.build(&Fitted::default()).expect("stock");
         let mut body = Fitted::default();
         for slot in [
@@ -5265,6 +5637,8 @@ mod rim_tests {
             .iter()
             .all(|triangle| triangle.texture.is_some()));
 
+        assert_eq!(spun.rim_error, None);
+
         source.set_rim(None);
         let back = source.build(&Fitted::default()).expect("stock again");
         assert_eq!(back.rim, None);
@@ -5272,6 +5646,124 @@ mod rim_tests {
         // A part that is no rim fits nothing.
         source.set_rim(Some(bstring_hash("240SX_KIT01_FRONT_BUMPER")));
         assert!(source.rim().is_none());
+    }
+
+    /// A racer's source keeps no layer of its skin past composing it, and
+    /// its skins are the player's car's all the same, the second too, whose
+    /// layers are read again.
+    #[test]
+    fn a_racers_skin_keeps_no_layers() {
+        let Ok(globalb) = std::fs::read(GLOBALB) else {
+            return;
+        };
+        let read = || {
+            super::CarSource::read(
+                "../nfsu2/CARS/MIATA/GEOMETRY.BIN",
+                "../nfsu2/CARS/MIATA/TEXTURES.BIN",
+                &globalb,
+                "MIATA",
+            )
+            .expect("the source")
+        };
+        let (mut player, mut racer) = (read(), read());
+        assert!(racer.set_levels(&globalb));
+        let mut pack = crate::car_vinyls::PackFile::open(std::path::Path::new(
+            "../nfsu2/CARS/MIATA/VINYLS.BIN",
+        ))
+        .expect("the vinyls");
+        let layers: Vec<(u32, [Option<u32>; 3])> = player
+            .vinyl_catalogue
+            .vinyls
+            .iter()
+            .filter(|vinyl| {
+                pack.texture(vinyl.texture_hash(&player.base_model))
+                    .is_some()
+            })
+            .step_by(7)
+            .take(4)
+            .map(|vinyl| (vinyl.hash, [None; 3]))
+            .collect();
+        assert_eq!(layers.len(), 4);
+        let mut skins = Vec::new();
+        for worn in [&layers[..2], &layers[2..], &layers[..1]] {
+            let skin = |source: &mut super::CarSource| {
+                source.set_vinyls(worn);
+                source.build(&Fitted::default()).expect("build");
+                source.skin().expect("a skin").rgba.clone()
+            };
+            let own = skin(&mut player);
+            assert!(own == skin(&mut racer));
+            assert!(!player.vinyl_textures.is_empty());
+            assert!(racer.vinyl_textures.is_empty() && racer.doorline_textures.is_none());
+            skins.push(own);
+        }
+        assert!(skins[0] != skins[1] && skins[1] != skins[2] && skins[0] != skins[2]);
+    }
+
+    /// The templates a rim and its spinner are painted into have blend 0 in
+    /// their pack, and so every rim drawn on the Miata writes its depth: the
+    /// SLIPSTREAM, whose own texture is blend 1, had the black face behind
+    /// its spokes drawn over them (the 2026-12-25 picture).
+    #[test]
+    fn a_painted_rim_is_solid() {
+        use crate::car_materials::{texture_alpha_in_pack, TextureAlpha};
+        let (Ok(globalb), Ok(templates)) = (
+            std::fs::read(GLOBALB),
+            std::fs::read("../nfsu2/CARS/TEXTURES.BIN"),
+        ) else {
+            return;
+        };
+        let directory = gizmo_nfs::Tpk::directory(&templates).expect("directory");
+        for name in ["DUMMY_WHEEL", "DUMMY_SPINNER"] {
+            for index in 1..=6 {
+                let hash = bstring_hash(&format!("{name}{index}"));
+                let entry = directory.iter().find(|entry| entry.hash.0 == hash);
+                let entry = entry.unwrap_or_else(|| panic!("{name}{index}"));
+                assert_eq!(
+                    super::pack_blend(&templates, entry),
+                    Some(super::RIM_TEMPLATE_BLEND),
+                    "{name}{index}"
+                );
+            }
+        }
+        let mut source = super::CarSource::read(
+            "../nfsu2/CARS/MIATA/GEOMETRY.BIN",
+            "../nfsu2/CARS/MIATA/TEXTURES.BIN",
+            &globalb,
+            "MIATA",
+        )
+        .expect("the source");
+        let pack = crate::car_rims::WheelPack::open(std::path::Path::new("../nfsu2/CARS/WHEELS"))
+            .expect("the wheels' textures");
+        let (mut own_over, mut spinners) = (0, 0);
+        for brand in ["ROTA", "ADVAN", "KONIG", crate::car_rims::SPINNER_BRAND] {
+            for style in source.rim_styles(brand) {
+                let rim = style.rims.last().expect("a size");
+                source.set_rim(Some(rim.hash));
+                let car = source.build(&Fitted::default()).expect("build");
+                assert_eq!((car.rim, &car.rim_error), (Some(rim.hash), &None));
+                for triangle in car.wheel_model.iter().chain(&car.spinner_model) {
+                    let texture = &car.textures[triangle.texture.expect("its texture")];
+                    let blend = car.blends.get(&texture.hash.0).copied();
+                    let alpha = texture_alpha_in_pack(texture.hash.0, &texture.rgba, blend);
+                    assert!(
+                        matches!(alpha, TextureAlpha::Whole | TextureAlpha::Coverage),
+                        "{brand} {} {alpha:?}",
+                        rim.label()
+                    );
+                }
+                let entry = pack
+                    .directory
+                    .iter()
+                    .find(|entry| entry.hash.0 == rim.wheel_texture())
+                    .expect("in the pack");
+                let (bytes, alone) = pack.read(entry).expect("read");
+                own_over += usize::from(super::pack_blend(&bytes, &alone) == Some(1));
+                assert_eq!(!car.spinner_model.is_empty(), rim.is_spinner());
+                spinners += usize::from(rim.is_spinner());
+            }
+        }
+        assert!(own_over >= 5 && spinners == 15, "{own_over} {spinners}");
     }
 }
 
@@ -5921,7 +6413,6 @@ mod level_tests {
         crate::car_body::select(
             &source.stock,
             &source.hashes,
-            &source.part_triangles,
             &skip,
             &source.catalogue,
             body,
@@ -6243,5 +6734,223 @@ mod level_tests {
         }
         assert_eq!(cars, 29);
         assert!(builds > 1500, "{builds}");
+    }
+
+    /// Every skirt and wide body of the 29 cars stands about its car: 0.74
+    /// to 1.35 m to each side, 1.6 m long or more, from the ground up. Turned
+    /// by their files' matrices, 22 did not ([`own_seat`]), the 240SX's
+    /// `KIT17` skirt 7 cm long. And every stock spoiler that is the car's own
+    /// is on its rear deck.
+    #[test]
+    fn every_kit_stands_as_its_file_has_it() {
+        let Ok(globalb) = std::fs::read(GLOBALB) else {
+            return;
+        };
+        let (mut kits, mut spoilers) = (0, 0);
+        for car in crate::car_body::UG1_CARS
+            .iter()
+            .chain(&crate::car_body::UG2_CARS)
+            .chain(&crate::car_body::SUV_CARS)
+        {
+            let geometry = format!("../nfsu2/CARS/{car}/GEOMETRY.BIN");
+            let textures = format!("../nfsu2/CARS/{car}/TEXTURES.BIN");
+            let Ok(mut source) = CarSource::read(&geometry, &textures, &globalb, car) else {
+                continue;
+            };
+            for slot in [BodySlot::Skirt, BodySlot::Widebody] {
+                for index in 0..source.catalogue.options(slot).len() {
+                    let mut body = Fitted::default();
+                    body.choice[slot.index()] = index;
+                    let asset = source.build(&body).expect("the build");
+                    let Some((low, high)) = asset.slot_boxes[slot.index()] else {
+                        assert_eq!(index, 0, "{car} {slot:?} {index} draws nothing");
+                        continue;
+                    };
+                    let sides = [high[1], -low[1]];
+                    assert!(
+                        sides.iter().all(|side| (0.74..1.35).contains(side))
+                            && high[0] - low[0] > 1.6
+                            && low[2] > -0.25
+                            && high[2] < 2.0,
+                        "{car} {slot:?} {index}: {low:.2?} to {high:.2?}"
+                    );
+                    kits += 1;
+                }
+            }
+            let stock = source.build(&Fitted::default()).expect("the build");
+            if let Some((low, high)) = stock.slot_boxes[BodySlot::Spoiler.index()] {
+                assert!(
+                    high[0] < -1.2 && low[2] > 0.5,
+                    "{car}: {low:.2?} to {high:.2?}"
+                );
+                spoilers += 1;
+            }
+        }
+        assert!(kits > 700, "{kits}");
+        assert_eq!(spoilers, 15);
+    }
+
+    /// Every car the player can own, with its name (the lists name two the
+    /// disc does not hold).
+    fn cars(globalb: &[u8]) -> Vec<(&'static str, CarSource)> {
+        crate::car_body::UG1_CARS
+            .iter()
+            .chain(&crate::car_body::UG2_CARS)
+            .chain(&crate::car_body::SUV_CARS)
+            .filter(|car| std::path::Path::new(&format!("../nfsu2/CARS/{car}")).exists())
+            .map(|car| (*car, source(globalb, car)))
+            .collect()
+    }
+
+    /// Each piece of every option of every car is drawn at its row's A, not
+    /// at the level of most triangles: B of the Skyline's COBRA has 252
+    /// where A has 153.
+    #[test]
+    fn every_fitted_piece_is_its_rows_a() {
+        let Ok(globalb) = std::fs::read(GLOBALB) else {
+            return;
+        };
+        let mut pieces = 0;
+        for (car, source) in cars(&globalb) {
+            for slot in BodySlot::ALL {
+                for (index, option) in source.catalogue.options(slot).iter().enumerate() {
+                    if option.folder.is_some() || slot == BodySlot::Widebody && index == 0 {
+                        continue;
+                    }
+                    let mut body = Fitted::default();
+                    body.choice[slot.index()] = index;
+                    let drawn: Vec<u32> = chosen(&source, &body)
+                        .iter()
+                        .map(|&at| source.hashes[at])
+                        .collect();
+                    for piece in &option.pieces {
+                        if piece[0] == 0 || !source.hashes.contains(&piece[0]) {
+                            continue;
+                        }
+                        assert!(drawn.contains(&piece[0]), "{car} {slot:?} {}", option.label);
+                        assert!(
+                            piece[1..].iter().all(|below| *below == 0
+                                || *below == piece[0]
+                                || !drawn.contains(below)),
+                            "{car} {slot:?} {}",
+                            option.label
+                        );
+                        pieces += 1;
+                    }
+                }
+            }
+        }
+        assert!(pieces > 3000, "{pieces}");
+    }
+
+    /// What opens and what glows, on every car: the engine and its bay, the
+    /// hood's underside, both of a split hood's halves with theirs, and the
+    /// lamps' lenses. The geometry clips a name at 27 letters, so on the
+    /// Impreza, the Lancer, the Mustang GT and the Navigator the split hoods
+    /// stayed whole, the undersides were not there and the styled lamps had
+    /// no glow; and on every car the right half had no underside and the
+    /// engine no bay.
+    #[test]
+    fn what_opens_and_glows_has_every_solid() {
+        let Ok(globalb) = std::fs::read(GLOBALB) else {
+            return;
+        };
+        let (mut unders, mut splits, mut lamps, mut bare) = (0, 0, 0, 0);
+        for (car, mut source) in cars(&globalb) {
+            // The solids with a run of a lens's material. Eighty styles or
+            // so have none (every car's TOPAZ and HYDE), and no pack ships a
+            // lit lamp's texture: such a lamp lights by its flares alone.
+            let lenses: std::collections::HashSet<u32> = source
+                .hashes
+                .iter()
+                .zip(&source.parts)
+                .filter(|(_, part)| {
+                    part.materials.iter().any(|run| {
+                        source.materials.describe(run.shader.0, Grp::Headlight).0
+                            == crate::car_materials::SurfaceClass::Lamp
+                    })
+                })
+                .map(|(&hash, _)| hash)
+                .collect();
+            let faces: std::collections::HashMap<u32, usize> = source
+                .hashes
+                .iter()
+                .zip(&source.parts)
+                .map(|(&hash, part)| (hash, part.triangle_count()))
+                .collect();
+            let solid = |name: String| {
+                faces
+                    .get(&crate::car_parts_db::bstring_hash(&name))
+                    .copied()
+            };
+            let hoods = source.catalogue.options(BodySlot::Hood).to_vec();
+            let lamp_options = [BodySlot::Headlights, BodySlot::Taillights]
+                .map(|slot| (slot, source.catalogue.options(slot).to_vec()));
+            let mut fitted = |slot: BodySlot, index: usize| {
+                let mut body = Fitted::default();
+                body.choice[slot.index()] = index;
+                source.build(&body).expect("the build")
+            };
+            let stock = fitted(BodySlot::Hood, 0);
+            if let Some(under) = solid(format!("{car}_KIT00_HOOD_UNDER_A")) {
+                let hood = solid(format!("{car}_KIT00_HOOD_A")).expect("a hood");
+                assert_eq!(stock.hood_model.len(), hood + under, "{car}");
+                unders += 1;
+            }
+            let engine: usize = ["ENGINE_A", "ENGINE_UNLIT_A"]
+                .iter()
+                .filter_map(|name| solid(format!("{car}_KIT00_{name}")))
+                .sum();
+            assert!(engine > 0 && stock.engine_model.len() == engine, "{car}");
+            for (index, option) in hoods.iter().enumerate() {
+                if option.split.is_none() {
+                    continue;
+                }
+                let asset = fitted(BodySlot::Hood, index);
+                assert!(asset.hood_split.is_some(), "{car} {}", option.label);
+                let unders = &option.split.as_ref().expect("a split").under_solids;
+                for (row, (model, under)) in [&asset.hood_model, &asset.hood_half_model]
+                    .into_iter()
+                    .zip(unders)
+                    .enumerate()
+                {
+                    let half = faces.get(&option.pieces[row][0]).copied().unwrap_or(0);
+                    let under = solid(under.clone().expect("an underside")).expect("held");
+                    assert!(half > 0 && under > 0);
+                    assert_eq!(model.len(), half + under, "{car} {} {row}", option.label);
+                }
+                splits += 1;
+            }
+            for (slot, options) in lamp_options {
+                for (index, option) in options.iter().enumerate() {
+                    let asset = fitted(slot, index);
+                    let glow = match slot {
+                        BodySlot::Headlights => &asset.headlight_model,
+                        _ => &asset.brakelight_model,
+                    };
+                    let lens = option.pieces.iter().any(|lods| lenses.contains(&lods[0]));
+                    assert_eq!(!glow.is_empty(), lens, "{car} {slot:?} {}", option.label);
+                    bare += usize::from(!lens);
+                    // A flare on each side.
+                    let end = if slot == BodySlot::Headlights {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    for side in [1.0, -1.0] {
+                        assert!(
+                            asset.lamp_markers.iter().any(|marker| {
+                                marker.position[0] * end > 0.5 && marker.position[1] * side > 0.2
+                            }),
+                            "{car} {slot:?} {} {side}",
+                            option.label
+                        );
+                    }
+                    lamps += 1;
+                }
+            }
+        }
+        println!("{unders} {splits} {lamps} {bare}");
+        assert!(unders > 20 && splits > 100 && lamps > 700 && (60..120).contains(&bare));
     }
 }

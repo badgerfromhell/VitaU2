@@ -13,18 +13,24 @@
 //! calls `0x6009A0`, `car_reset`): the player's route node under the car,
 //! the button's own reset with no admission.
 //!
+//! The player's car standing upright and held has the same timer while no
+//! driven wheel is down (`0x5ED1B0`, a human's car alone: `descriptor+4 ==
+//! 1`): beached on a wall or a ledge with its drive in the air, it is reset
+//! after the same second. There the rest classifier's gates are read as the
+//! original's ([`Stand::upright`]), since one shut leaves the car free and
+//! its timer running: a hydraulic lift bouncing or moving, the gas past 0.3
+//! in gear with a wheel down, a tilt past 0.15 with a wheel down, a reset's
+//! own two seconds, nothing under the car.
+//!
 //! Ours, where the port has no counterpart:
 //! - the port's car has no settling state, whose 5% a substep (`0x7A1A5C`)
 //!   takes a car under 0.7 m/s and 0.7 rad/s to the held state's 0.25 in
 //!   about a tenth of a second; so the settling range stands for the held
 //!   state ([`AT_REST`]). Run 0365's car lay on its roof sliding at
 //!   0.58 m/s, which the original would have held;
-//! - the held state's other gates (a control lane pressed, a tilt past 0.15
-//!   with a wheel down, no support) are not read: on its roof the port's
-//!   wheels can still report ground, and the original's cannot;
-//! - the human's second condition, at rest with no driven wheel down
-//!   (`0x5ED1B0`), is not built: the port's wheel contacts flicker where
-//!   the original's do not;
+//! - the held state's other gates ([`Stand`]) are not read for a car on its
+//!   roof: there the port's wheels can still report ground, and the
+//!   original's cannot;
 //! - a backstop: overturned for [`BACKSTOP_SECONDS`] together, at rest or
 //!   not, asks the same reset. The v26 run ended on its roof with its
 //!   contacts flickering and never still; the original's car always comes
@@ -60,6 +66,71 @@ pub struct Timer {
     pub over: f32,
 }
 
+/// `0x78758C`: the gas past which a car in gear with a wheel down is free.
+pub const FREE_GAS: f32 = 0.3;
+/// `0x7A1A68`: the forward and left axes' heights past which a car with a
+/// wheel down is free.
+pub const FREE_TILT: f32 = 0.15;
+
+/// What the rest classifier (`0x5992B0`) and the driven wheels' test
+/// (`0x5ED1B0`) read of the player's car beside its speeds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stand {
+    /// The wheels in the original's contact (`+0x390`), front left first.
+    pub down: [bool; 4],
+    /// The wheels the drive turns (`0x592870`, `ai_nitrous::driven_wheels`).
+    pub driven: [bool; 4],
+    /// The body on the ground or a wall (`0x5ED220`'s contacts).
+    pub body_down: bool,
+    pub gas: f32,
+    /// In neutral (`+0x434 == 1`).
+    pub neutral: bool,
+    /// The heights of the body's forward and left axes (`rigid+0x38`,
+    /// `+0x48`).
+    pub tilt: [f32; 2],
+    /// A hydraulic bounce asked (`+0x1EC..0x1F8`) or a corner's lift rising
+    /// or falling (`0x5ED470`'s 2 and 3).
+    pub lifting: bool,
+    /// Inside a reset's own seconds (`0x5EBFA0`).
+    pub resetting: bool,
+}
+
+/// What an upright car at rest is to the timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Upright {
+    /// A gate leaves it free: the timer is kept.
+    Free,
+    /// Held on a driven wheel: the timer is cleared.
+    Standing,
+    /// Held with no driven wheel down: as one overturned.
+    Beached,
+}
+
+impl Stand {
+    /// `0x5992B0`'s gates, then `0x5ED1B0`; `held` whether the car was held
+    /// already, which stands for its support.
+    pub fn upright(&self, held: bool) -> Upright {
+        let down = self.down.contains(&true);
+        let driving = self.gas > FREE_GAS && !self.neutral && down;
+        let tilted = down && self.tilt.iter().any(|height| height.abs() > FREE_TILT);
+        let supported = down || self.body_down || held;
+        if self.lifting || driving || tilted || self.resetting || !supported {
+            return Upright::Free;
+        }
+        if (0..4).any(|wheel| self.down[wheel] && self.driven[wheel]) {
+            Upright::Standing
+        } else {
+            Upright::Beached
+        }
+    }
+}
+
+/// The heights of the forward and left axes of a body at `pitch` and
+/// `roll`.
+pub fn tilt(pitch: f32, roll: f32) -> [f32; 2] {
+    [pitch.sin(), pitch.cos() * roll.sin()]
+}
+
 /// The car this step: its up axis's height and how fast it moves and turns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
@@ -68,6 +139,9 @@ pub struct Body {
     pub speed: f32,
     /// rad/s.
     pub spin: f32,
+    /// Its wheels and gates, none where nothing reads them (a car standing
+    /// upright then clears the timer).
+    pub stand: Option<Stand>,
 }
 
 impl Body {
@@ -79,6 +153,7 @@ impl Body {
             up_z: pitch.cos() * roll.cos(),
             speed: length(speeds),
             spin: length(rates),
+            stand: None,
         }
     }
 
@@ -136,8 +211,14 @@ pub fn stamp(timer: &mut f32, seconds: f32, body: Body) -> Step {
         return Step::Idle;
     }
     if body.up_z >= UP_LIMIT {
-        *timer = 0.0;
-        return if running { Step::Dropped } else { Step::Idle };
+        match body.stand.map(|stand| stand.upright(running)) {
+            Some(Upright::Beached) => {}
+            Some(Upright::Free) => return Step::Idle,
+            Some(Upright::Standing) | None => {
+                *timer = 0.0;
+                return if running { Step::Dropped } else { Step::Idle };
+            }
+        }
     }
     if !running {
         // A stamp's age starts above zero, so zero stays "none".
@@ -274,5 +355,83 @@ mod tests {
         let upright = Body::of(0.0, 0.0, [0.0; 3], [0.0; 3]);
         assert_eq!(stamp(&mut timer, DT, upright), Step::Dropped);
         assert_eq!(timer, 0.0);
+    }
+
+    /// A front-driven car on the ground by its rear wheels alone, its nose
+    /// over a ledge, the pedals let go.
+    fn beached() -> Stand {
+        Stand {
+            down: [false, false, true, true],
+            driven: [true, true, false, false],
+            body_down: true,
+            gas: 0.0,
+            neutral: false,
+            tilt: tilt(-0.05, 0.02),
+            lifting: false,
+            resetting: false,
+        }
+    }
+
+    fn upright(stand: Stand) -> Body {
+        Body {
+            stand: Some(stand),
+            ..Body::of(-0.05, 0.02, [0.0; 3], [0.0; 3])
+        }
+    }
+
+    /// `0x5ED1B0`: at rest with its driven wheels in the air it is reset
+    /// after the same second; on one of them it is not.
+    #[test]
+    fn a_car_at_rest_with_no_driven_wheel_down_is_reset() {
+        let mut timer = 0.0;
+        let t = until_asked(&mut timer, upright(beached()), 5.0).expect("asked");
+        assert!((1.0..1.0 + 2.0 * DT).contains(&t), "{t}");
+        let mut one = beached();
+        one.down[0] = true;
+        assert_eq!(until_asked(&mut timer, upright(one), 5.0), None);
+        // The same wheels down on a rear-driven car.
+        let mut rear = beached();
+        rear.driven = [false, false, true, true];
+        assert_eq!(until_asked(&mut timer, upright(rear), 5.0), None);
+    }
+
+    /// `0x5992B0`'s gates each leave the car free: no reset while shut, the
+    /// timer kept, and asked as soon as the car is held again.
+    #[test]
+    fn a_free_car_keeps_its_timer() {
+        let gates: [fn(&mut Stand); 4] = [
+            |s| s.gas = 0.31,
+            |s| s.tilt = tilt(-0.2, 0.0),
+            |s| s.lifting = true,
+            |s| s.resetting = true,
+        ];
+        for shut in gates {
+            let mut timer = 0.0;
+            assert_eq!(stamp(&mut timer, DT, upright(beached())), Step::Started);
+            let mut free = beached();
+            shut(&mut free);
+            assert_eq!(until_asked(&mut timer, upright(free), 2.0), None);
+            assert_eq!(stamp(&mut timer, DT, upright(beached())), Step::Asked);
+        }
+    }
+
+    /// With no wheel down at all the gas and the tilt gate nothing (a car on
+    /// its floor across a wall), but something must be under it.
+    #[test]
+    fn no_wheel_down_reads_the_bodys_contact() {
+        let mut stand = beached();
+        stand.down = [false; 4];
+        stand.gas = 1.0;
+        stand.tilt = tilt(0.4, 0.0);
+        assert_eq!(stand.upright(false), Upright::Beached);
+        stand.body_down = false;
+        assert_eq!(stand.upright(false), Upright::Free);
+        assert_eq!(stand.upright(true), Upright::Beached);
+        // In neutral the gas gates nothing either.
+        let mut neutral = beached();
+        neutral.gas = 1.0;
+        assert_eq!(neutral.upright(false), Upright::Free);
+        neutral.neutral = true;
+        assert_eq!(neutral.upright(false), Upright::Beached);
     }
 }

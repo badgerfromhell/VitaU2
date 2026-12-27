@@ -14,7 +14,7 @@
 //! the point inside is the polygon's edges' crosses all below zero,
 //! counter-clockwise from above being up (`0x5D3330`).
 
-use crate::region_geometry::{is_original_ground, PhysicsTri};
+use crate::region_geometry::{is_original_ground, PhysicsTri, Triangles};
 
 /// `0x784250`: the ceiling over the point's own height, metres.
 pub const CEILING: f32 = 1.0;
@@ -114,7 +114,11 @@ fn height(p: &[[f32; 3]; 3], point: [f32; 2]) -> Option<f32> {
 /// (`v0, v2, v3`, the one after `v0, v1, v2` of the same polygon) takes its
 /// first's plane; where a quad is not flat the two differ across its
 /// diagonal, a step a wheel at rest on a kerb could rock over (item 145).
-fn test(triangles: &[PhysicsTri], index: usize, point: [f32; 2]) -> Option<(bool, f32, u16)> {
+fn test(
+    triangles: &(impl Triangles + ?Sized),
+    index: usize,
+    point: [f32; 2],
+) -> Option<(bool, f32, u16)> {
     let triangle = triangles.get(index)?;
     if !is_original_ground(triangle) {
         return None;
@@ -147,7 +151,7 @@ fn quad_halves(first: &PhysicsTri, second: &PhysicsTri) -> bool {
 /// [`UNCACHED`]. `None` when no polygon lies under the point.
 pub fn choose(
     recent: &mut Recent,
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     candidates: &[usize],
     point: [f32; 3],
 ) -> Option<Ground> {
@@ -162,7 +166,7 @@ pub fn choose(
 /// passed over too.
 pub fn choose_within(
     recent: &mut Recent,
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     candidates: &[usize],
     point: [f32; 3],
     within: Option<std::ops::Range<usize>>,

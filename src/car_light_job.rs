@@ -82,8 +82,11 @@ pub fn level_bit(level: usize) -> u8 {
 
 /// The level to draw for `wanted` among the levels a pass has lit (`lit`, a
 /// bit a level): `wanted` once lit; until then the nearest lit one, the
-/// nearer to A on a tie, or `wanted` where none is (ours: the rearview
-/// mirror's draw, which has no one-colour draw of a level not yet lit).
+/// nearer to A on a tie, or `wanted` where none is. Ours, a racer's in the
+/// main view and in the rearview mirror: its light job asks for the level
+/// wanted, so a level its size or a step of the frame rate's bias moved it
+/// to comes in lit, a few frames late, and one colour (`racer_colour`) is
+/// left to a car no pass has reached yet.
 pub fn nearest_lit(lit: u8, wanted: usize) -> usize {
     if lit & level_bit(wanted) != 0 {
         return wanted;
@@ -92,45 +95,6 @@ pub fn nearest_lit(lit: u8, wanted: usize) -> usize {
         .filter(|&level| lit & level_bit(level) != 0)
         .min_by_key(|&level| (level.abs_diff(wanted), level))
         .unwrap_or(wanted)
-}
-
-/// A racer's level in the main view across a step of the frame rate's bias
-/// (ours, `frame_hold::RacerDetail`): the step holds it at the nearest level
-/// a pass has lit ([`nearest_lit`]) until the level it wants is lit, its
-/// light job asking for that level, so a step either way, the last one back
-/// to R6's own level included, moves the racers in view with no frame drawn
-/// in one colour. Outside a hold a level not yet lit, where its size moved
-/// it, draws in one colour until lit, as the main view always has.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BiasHold {
-    /// The bias its level was last placed with.
-    bias: i32,
-    held: bool,
-}
-
-impl BiasHold {
-    /// One frame, before the main view draws: the bias now, the levels a
-    /// pass has lit and the level the main view wants, `None` where it does
-    /// not draw the racer. A step of the bias holds it, and the level wanted
-    /// lit lets it go.
-    pub fn step(&mut self, bias: i32, lit: u8, wanted: Option<usize>) {
-        if bias != self.bias {
-            self.bias = bias;
-            self.held = true;
-        }
-        if wanted.is_some_and(|level| lit & level_bit(level) != 0) {
-            self.held = false;
-        }
-    }
-
-    /// The level the main view draws for `wanted`.
-    pub fn draws(&self, lit: u8, wanted: usize) -> usize {
-        if self.held {
-            nearest_lit(lit, wanted)
-        } else {
-            wanted
-        }
-    }
 }
 
 /// One car part's vertices, each once, for `car_light`.
@@ -159,7 +123,7 @@ pub struct CarPartLight {
     pub pixel_env: Vec<bool>,
     /// Each textured slot's weight and vector last handed over, zero until
     /// the first.
-    pub published_env: Vec<(u32, u32)>,
+    pub published_env: Vec<[u32; 2]>,
     /// The untextured slots of the damageable windows' glass, in their
     /// batches' order (item 192, `car_damage`); empty but on the body.
     pub glass_slots: Vec<u32>,
@@ -171,6 +135,65 @@ pub struct CarLight {
     /// What each vertex is made of; the parts share them.
     pub surfaces: Vec<car_light::Surface>,
     pub parts: Vec<CarPartLight>,
+}
+
+/// A front end car's wheel as its seen side has it, for each part that
+/// rides with the wheels ([`car_light::Stand`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StandingWheels {
+    pub rim: car_light::Stand,
+    pub spinner: car_light::Stand,
+    pub brake: car_light::Stand,
+}
+
+impl StandingWheels {
+    /// The wheels at `rims`, `spinners` and `brakes` on the car at `car`,
+    /// all model matrices, for an eye at `eye` in the car's space: the
+    /// nearest wheel of the side the eye is on, moved along that side to
+    /// stand as near the eye as its two wheels allow. Ours: the four wheels
+    /// share one mesh's colours, so the side's two take one light, theirs
+    /// halfway, and the far side's take it too, which no view shows.
+    pub fn seen(
+        car: &[f32; 16],
+        eye: [f32; 3],
+        rims: &[[f32; 16]; 4],
+        spinners: &[[f32; 16]; 4],
+        brakes: &[[f32; 16]; 4],
+    ) -> Option<Self> {
+        let (mut best, mut ends) = (None::<(f32, usize)>, [f32::MAX, f32::MIN]);
+        for (k, rim) in rims.iter().enumerate() {
+            let at = car_light::Stand::of(car, rim)?.origin;
+            if (at[1] < 0.0) != (eye[1] < 0.0) {
+                continue;
+            }
+            ends = [ends[0].min(at[0]), ends[1].max(at[0])];
+            let away = (at[0] - eye[0]).abs();
+            if best.is_none_or(|(least, _)| away < least) {
+                best = Some((away, k));
+            }
+        }
+        let k = best?.1;
+        let place = |part: &[f32; 16]| {
+            let mut stand = car_light::Stand::of(car, part)?;
+            stand.origin[0] = eye[0].clamp(ends[0], ends[1]);
+            Some(stand)
+        };
+        Some(Self {
+            rim: place(&rims[k])?,
+            spinner: place(&spinners[k])?,
+            brake: place(&brakes[k])?,
+        })
+    }
+
+    /// Where `part` stands, if it rides with the wheels.
+    fn of(&self, part: CarPart) -> Option<&car_light::Stand> {
+        match part {
+            CarPart::Wheel => Some(&self.rim),
+            CarPart::Spinner => Some(&self.spinner),
+            CarPart::Brake | CarPart::RearBrake => Some(&self.brake),
+            _ => None,
+        }
+    }
 }
 
 /// One pass's input: the harmonic and the eye, both in the car's space, and
@@ -203,6 +226,86 @@ pub struct CarLightJob {
     /// [`CarPart::Audio`] and [`CarPart::AudioFitted`]; `None` lights them
     /// with the car's.
     pub audio: Option<car_light::Harmonic>,
+    /// A front end car's standing wheels; `None` on the road.
+    pub wheels: Option<StandingWheels>,
+}
+
+/// The slots a pass keeps in one run past the last that changed (32 bytes
+/// of a light): those between hold what the buffer already has, and copying
+/// a few again costs the main thread less than starting a run.
+const RUN_GAP: usize = 8;
+
+/// The part of a vertex buffer a pass changed, as whole runs of it: the main
+/// thread copies each run into the GPU's memory in one move, where a list of
+/// slots took it a store a slot (3 ms a pass of the player's car on the
+/// device, runs 0434 to 0449). The worker, holding all it last handed over,
+/// fills the short gaps with what the buffer has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Runs<T> {
+    /// Each run's first slot and its length, in the buffer's order.
+    pub spans: Vec<(u32, u32)>,
+    /// The runs' values, one after the other.
+    pub values: Vec<T>,
+}
+
+impl<T> Default for Runs<T> {
+    fn default() -> Self {
+        Self {
+            spans: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy> Runs<T> {
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Emptied for a pass over `slots`, with room for whatever it changes: no
+    /// two runs are nearer than [`RUN_GAP`] and one, so a warmed pass never
+    /// grows them.
+    fn restart(&mut self, slots: usize) {
+        self.spans.clear();
+        self.values.clear();
+        self.spans.reserve_exact(slots.div_ceil(RUN_GAP + 2));
+        self.values.reserve_exact(slots);
+    }
+
+    /// Adds `slot`, over the last one added, where `published`, holding every
+    /// slot's value as the buffer will have it, has just taken its new one.
+    fn push(&mut self, slot: usize, published: &[T]) {
+        if let Some((first, count)) = self.spans.last_mut() {
+            let end = (*first + *count) as usize;
+            if slot - end <= RUN_GAP {
+                self.values.extend_from_slice(&published[end..=slot]);
+                *count = slot as u32 + 1 - *first;
+                return;
+            }
+        }
+        self.spans.push((slot as u32, 1));
+        self.values.push(published[slot]);
+    }
+
+    /// Copies the runs into the buffer they are for; what runs past its end
+    /// is left out.
+    pub fn put(&self, buffer: &mut [T]) {
+        let mut values = &self.values[..];
+        for &(first, count) in &self.spans {
+            let (run, rest) = values.split_at(count as usize);
+            values = rest;
+            let Some(into) = buffer.get_mut(first as usize..) else {
+                return;
+            };
+            let count = run.len().min(into.len());
+            into[..count].copy_from_slice(&run[..count]);
+        }
+    }
+
+    /// The bytes its allocations hold.
+    pub fn held(&self) -> usize {
+        held(&self.spans) + held(&self.values)
+    }
 }
 
 /// One part's pass: the untextured slots whose colour changed, every
@@ -214,10 +317,10 @@ pub struct CarPartColours {
     pub level: u8,
     pub changed: Vec<(u32, u32)>,
     pub tints: Vec<u32>,
-    pub lights: Vec<(u32, u32)>,
-    pub speculars: Vec<(u32, u32)>,
-    /// The textured slots whose environment changed: slot, weight, vector.
-    pub envmap: Vec<(u32, u32, u32)>,
+    pub lights: Runs<u32>,
+    pub speculars: Runs<u32>,
+    /// The textured slots whose environment changed: weight and vector.
+    pub envmap: Runs<[u32; 2]>,
     /// The damageable windows' glass, [`CarPartLight::glass_slots`]' order:
     /// each vertex's light at its alpha and its added specular (item 192).
     pub glass: Vec<(u32, u32)>,
@@ -232,9 +335,9 @@ impl CarPartColours {
             level,
             changed: Vec::new(),
             tints: Vec::new(),
-            lights: Vec::new(),
-            speculars: Vec::new(),
-            envmap: Vec::new(),
+            lights: Runs::default(),
+            speculars: Runs::default(),
+            envmap: Runs::default(),
             glass: Vec::new(),
         }
     }
@@ -329,7 +432,7 @@ impl CarLight {
                 published += slots * 2 * std::mem::size_of::<u32>();
             }
             if part.published_env.is_empty() {
-                published += slots * std::mem::size_of::<(u32, u32)>();
+                published += slots * std::mem::size_of::<[u32; 2]>();
             }
             for mesh in [&part.colored, &part.textured] {
                 if !mesh.holds_terms() {
@@ -446,6 +549,7 @@ pub fn light_car_part_into(
         (CarPart::Audio | CarPart::AudioFitted, Some(audio)) => audio,
         _ => &job.harmonic,
     };
+    let stand = job.wheels.as_ref().and_then(|wheels| wheels.of(part.part));
     let count = part.colored.vertices.len();
     part.colored.light_with(
         harmonic,
@@ -455,6 +559,7 @@ pub fn light_car_part_into(
         job.specular,
         environment.as_ref(),
         None,
+        stand,
         0..count,
     );
     let first = part.published.is_empty();
@@ -479,6 +584,7 @@ pub fn light_car_part_into(
         job.specular,
         environment.as_ref(),
         job.per_pixel.then_some(&part.pixel_env[..]),
+        stand,
         0..count,
     );
     // A batch with no textured slots keeps white.
@@ -511,11 +617,12 @@ pub fn light_car_part_into(
         part.published_speculars = vec![0; part.textured.slots.len()];
         part.published_split = Some(job.split_specular);
     }
+    let slots = part.published_lights.len();
     let lights = &mut out.lights;
     let speculars = &mut out.speculars;
-    lights.clear();
-    speculars.clear();
-    for slot in 0..part.published_lights.len() {
+    lights.restart(slots);
+    speculars.restart(slots);
+    for slot in 0..slots {
         let (colour, specular) = if job.split_specular {
             part.textured.slot_split(slot)
         } else {
@@ -523,25 +630,25 @@ pub fn light_car_part_into(
         };
         if first_lights || colour != part.published_lights[slot] {
             part.published_lights[slot] = colour;
-            lights.push((slot as u32, colour));
+            lights.push(slot, &part.published_lights);
         }
         if first_lights || specular != part.published_speculars[slot] {
             part.published_speculars[slot] = specular;
-            speculars.push((slot as u32, specular));
+            speculars.push(slot, &part.published_speculars);
         }
     }
     // Each textured slot's environment for the per-pixel pass, where it
     // changed: the buffer starts zero, and stays so without the pass.
     if part.published_env.len() != part.textured.slots.len() {
-        part.published_env = vec![(0, 0); part.textured.slots.len()];
+        part.published_env = vec![[0, 0]; part.textured.slots.len()];
     }
     let envmap = &mut out.envmap;
-    envmap.clear();
-    for (slot, published) in part.published_env.iter_mut().enumerate() {
-        let env = part.textured.slot_env(slot);
-        if env != *published {
-            *published = env;
-            envmap.push((slot as u32, env.0, env.1));
+    envmap.restart(part.published_env.len());
+    for slot in 0..part.published_env.len() {
+        let (weight, vector) = part.textured.slot_env(slot);
+        if [weight, vector] != part.published_env[slot] {
+            part.published_env[slot] = [weight, vector];
+            envmap.push(slot, &part.published_env);
         }
     }
     // The windows' glass, every slot each pass while one is shown damaged
@@ -632,6 +739,7 @@ pub(crate) mod fixtures {
             glass_damage: false,
             levels: level_bit(0),
             audio: None,
+            wheels: None,
         }
     }
 
@@ -740,8 +848,8 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].part, CarPart::Body);
         assert_eq!(first[0].changed.len(), 6);
-        assert_eq!(first[0].lights.len(), 6);
-        assert_eq!(first[0].speculars.len(), 6);
+        assert_eq!(first[0].lights.spans, [(0, 6)]);
+        assert_eq!(first[0].speculars.spans, [(0, 6)]);
         assert_eq!(first[0].tints.len(), 1);
         let again = light_car(&mut light, &job([0.0, 0.0, 5.0]));
         assert!(again[0].changed.is_empty());
@@ -865,10 +973,10 @@ mod tests {
         assert_eq!(level_bit(9), level_bit(3));
     }
 
-    /// The mirror draws its own level once lit, the nearest lit one until
-    /// then (A's side on a tie), and its own where none is lit.
+    /// A view draws its own level once lit, the nearest lit one until then
+    /// (A's side on a tie), and its own where none is lit.
     #[test]
-    fn the_mirror_draws_the_nearest_lit_level() {
+    fn a_view_draws_the_nearest_lit_level() {
         let lit = |levels: &[usize]| {
             levels
                 .iter()
@@ -881,43 +989,26 @@ mod tests {
         assert_eq!(nearest_lit(0, 1), 1);
     }
 
-    /// A racer at R6's A drawn at B while the bias is 1, its A never lit
-    /// then: back to bias 0 it stays at B, lit, until A's pass lands, where
-    /// R6's own level drew A in one colour; a step down holds the same way;
-    /// with no step a level its size moved it to draws as wanted, in one
-    /// colour until lit, as before.
+    /// A racer coming nearer, or a step of the frame rate's bias either way,
+    /// keeps the level it was drawn at until the next one's pass lands; one
+    /// colour is left to a car no pass has reached at any level.
     #[test]
-    fn a_bias_step_holds_the_nearest_lit_level() {
-        let mut hold = BiasHold::default();
-        // Loaded under bias 1, seen at B: nothing lit, so B as any racer's
-        // first frames, then lit.
-        hold.step(1, 0, Some(1));
-        assert_eq!(hold.draws(0, 1), 1);
-        let lit = level_bit(1);
-        hold.step(1, lit, Some(1));
-        assert_eq!(hold.draws(lit, 1), 1);
-        // Back to 0: A wanted and not lit, B until A's pass lands.
-        for _ in 0..3 {
-            hold.step(0, lit, Some(0));
-            assert_eq!(hold.draws(lit, 0), 1);
+    fn a_level_waits_for_its_light() {
+        // First seen at C, nothing lit: C, in one colour.
+        let mut lit = 0;
+        assert_eq!(nearest_lit(lit, 2), 2);
+        assert_eq!(lit & level_bit(nearest_lit(lit, 2)), 0);
+        lit |= level_bit(2);
+        let mut drawn = vec![nearest_lit(lit, 2)];
+        for wanted in [1, 0] {
+            // The frames its pass is away, then lit.
+            drawn.extend([nearest_lit(lit, wanted), nearest_lit(lit, wanted)]);
+            lit |= level_bit(wanted);
+            drawn.push(nearest_lit(lit, wanted));
         }
-        let lit = lit | level_bit(0);
-        hold.step(0, lit, Some(0));
-        assert_eq!(hold.draws(lit, 0), 0);
-        // Its size moves it to C with no step: C, not lit, as wanted.
-        hold.step(0, lit, Some(2));
-        assert_eq!(hold.draws(lit, 2), 2);
-        // A step to D out of the main view holds until it is drawn at a
-        // level lit: in view at D, not lit, the nearest lit (B).
-        hold.step(3, lit, None);
-        hold.step(3, lit, Some(3));
-        assert_eq!(hold.draws(lit, 3), 1);
-        let lit = lit | level_bit(3);
-        hold.step(3, lit, Some(3));
-        assert_eq!(hold.draws(lit, 3), 3);
-        // Let go, a level its size moves it to is as wanted again.
-        hold.step(3, lit, Some(2));
-        assert_eq!(hold.draws(lit, 2), 2);
+        assert_eq!(drawn, [2, 2, 2, 1, 1, 1, 0]);
+        // Every one of them a level some pass has lit.
+        assert!((0..LEVELS).all(|wanted| lit & level_bit(nearest_lit(lit, wanted)) != 0));
     }
 
     /// A racer seen only at A makes no lit arrays for B, C or D: their
@@ -973,17 +1064,20 @@ mod tests {
     }
 
     /// Each list's allocation and length.
-    fn shapes(colours: &CarPartColours) -> [(usize, usize, usize); 6] {
+    fn shapes(colours: &CarPartColours) -> [(usize, usize, usize); 9] {
         fn shape<T>(list: &Vec<T>) -> (usize, usize, usize) {
             (list.as_ptr() as usize, list.capacity(), list.len())
         }
         [
             shape(&colours.changed),
             shape(&colours.tints),
-            shape(&colours.lights),
-            shape(&colours.speculars),
-            shape(&colours.envmap),
             shape(&colours.glass),
+            shape(&colours.lights.spans),
+            shape(&colours.lights.values),
+            shape(&colours.speculars.spans),
+            shape(&colours.speculars.values),
+            shape(&colours.envmap.spans),
+            shape(&colours.envmap.values),
         ]
     }
 
@@ -1023,6 +1117,101 @@ mod tests {
         }
     }
 
+    /// The runs put into a buffer leave what a store at each changed slot
+    /// left there, whatever changed: nothing, one slot, the ends, runs with
+    /// gaps on both sides of [`RUN_GAP`], everything; and none starts within
+    /// the gap of the last or outgrows the room made for it.
+    #[test]
+    fn runs_leave_what_a_store_a_slot_left() {
+        const SLOTS: usize = 400;
+        let mut random = 0x1234_5678u32;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random
+        };
+        let mut published = vec![0u32; SLOTS];
+        let mut by_slot = published.clone();
+        let mut by_run = published.clone();
+        let mut runs = Runs::default();
+        for pass in 0..600u32 {
+            // From none of the slots to all of them, some clustered.
+            let share = pass % 11;
+            let stride = 1 + pass as usize % 13;
+            runs.restart(SLOTS);
+            let room = (runs.spans.capacity(), runs.values.capacity());
+            for slot in 0..SLOTS {
+                let whole = (slot / stride) % 3 != 1;
+                if next() % 10 < share && whole {
+                    let value = next();
+                    if value != published[slot] {
+                        published[slot] = value;
+                        by_slot[slot] = value;
+                        runs.push(slot, &published);
+                    }
+                }
+            }
+            runs.put(&mut by_run);
+            assert_eq!(by_run, by_slot, "pass {pass}");
+            assert_eq!((runs.spans.capacity(), runs.values.capacity()), room);
+            for pair in runs.spans.windows(2) {
+                assert!(pair[1].0 - (pair[0].0 + pair[0].1) > RUN_GAP as u32);
+            }
+            let held: u32 = runs.spans.iter().map(|&(_, count)| count).sum();
+            assert_eq!(held as usize, runs.values.len());
+        }
+        // A buffer shorter than the runs takes what it holds.
+        let mut short = vec![0u32; 7];
+        runs.restart(SLOTS);
+        for slot in [2, 3, 6, 9, 200] {
+            runs.push(slot, &published);
+        }
+        runs.put(&mut short);
+        assert_eq!(short[2..], published[2..7]);
+        runs.put(&mut []);
+    }
+
+    /// A car lit pass after pass as it turns, the specular split off and
+    /// joined again: buffers kept by the runs hold, slot by slot, what the
+    /// pass published, which is what a store at each changed slot gave.
+    #[test]
+    fn a_turning_cars_buffers_hold_what_was_published() {
+        let surfaces = vec![mirror_surface()];
+        let mut part = wide_part(CarPart::Body, 0, 40);
+        let slots = part.textured.slots.len();
+        let mut lights = vec![0u32; slots];
+        let mut speculars = vec![0u32; slots];
+        let mut envmap = vec![[0u32; 2]; slots];
+        let mut out = CarPartColours::empty(CarPart::Body, 0);
+        let mut partial = false;
+        for pass in 0..60 {
+            let turn = pass as f32 * 0.013;
+            let job = CarLightJob {
+                split_specular: pass % 20 != 19,
+                ..full_job([3.0 * turn.sin(), 1.0, 5.0], turn)
+            };
+            light_car_part_into(&mut part, &surfaces, &job, &mut out);
+            out.lights.put(&mut lights);
+            out.speculars.put(&mut speculars);
+            out.envmap.put(&mut envmap);
+            assert_eq!(lights, part.published_lights, "pass {pass}");
+            assert_eq!(speculars, part.published_speculars, "pass {pass}");
+            assert_eq!(envmap, part.published_env, "pass {pass}");
+            for (slot, light) in lights.iter().enumerate() {
+                let (split, specular) = if job.split_specular {
+                    part.textured.slot_split(slot)
+                } else {
+                    (half_light(part.textured.slot_colour(slot)), 0xFF00_0000)
+                };
+                assert_eq!((*light, speculars[slot]), (split, specular));
+                assert_eq!(envmap[slot], <[u32; 2]>::from(part.textured.slot_env(slot)));
+            }
+            partial |= !out.lights.is_empty() && out.lights.values.len() < slots;
+        }
+        assert!(partial, "no pass changed a part of it");
+    }
+
     /// The same job again sends nothing that changed, its lists' room kept;
     /// the tints are every batch's and the glass is whole while damaged and
     /// empty once not.
@@ -1050,7 +1239,7 @@ mod tests {
         };
         light_car_part_into(&mut part, &surfaces, &mended, &mut out);
         assert!(out.glass.is_empty());
-        assert_eq!(out.glass.capacity(), warmed[5].1);
+        assert_eq!(out.glass.capacity(), warmed[2].1);
     }
 
     /// Two parts of different sizes, their lists handed back between passes
@@ -1093,7 +1282,7 @@ mod tests {
             );
             for (colours, before) in out.iter().zip(&first) {
                 let after = shapes(colours);
-                for list in 0..6 {
+                for list in 0..after.len() {
                     assert_eq!(
                         after[list].0, before[list].0,
                         "{:?} list {list}",

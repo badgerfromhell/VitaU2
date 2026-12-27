@@ -248,9 +248,17 @@ jobs:
           cp setup/licenses/ffmpeg-source.txt release/
           (cd release && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           pthread=$(cd release && ls pthread-embedded-*.tar.gz)
-          cat > notes.md <<EOF
-          VitaU2 $VERSION.
-
+          {
+            echo "VitaU2 $VERSION."
+            echo
+            echo "## What is new"
+            echo
+            awk -v v="## $VERSION" '$0 == v {on = 1; next} /^## / {on = 0} on' CHANGELOG.md
+            echo
+            echo "Every release's changes are in \`CHANGELOG.md\`."
+            echo
+          } > notes.md
+          cat >> notes.md <<EOF
           **To install**, download \`VitaU2-Setup-$VERSION.exe\` and follow the README's Install section. The setup carries the app; \`VitaU2-$VERSION.vpk\` is also here on its own.
 
           You need your own PC copy of Need for Speed Underground 2, patched to 1.2. No game files are included in this release.

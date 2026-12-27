@@ -217,7 +217,9 @@ pub const MASKS: &[(&str, u32, u32)] = &[
 /// `package`'s help mask (`0x50B790`, `0x551DE0`), by its FEng hash with its
 /// `.fng`; 0 for a screen the factory does not make or gives none.
 pub fn mask(package: &str) -> u32 {
-    let hash = if package.to_ascii_lowercase().ends_with(".fng") {
+    let named = package.as_bytes();
+    let whole = named.len() >= 4 && named[named.len() - 4..].eq_ignore_ascii_case(b".fng");
+    let hash = if whole {
         feng_hash(package)
     } else {
         feng_hash(&format!("{package}.fng"))
@@ -317,6 +319,82 @@ pub fn frame_mask(current: u32, package: &str) -> u32 {
         0 => current,
         _ if keeps_prompts(package) => current,
         mask => mask,
+    }
+}
+
+/// Where a shop's screen stands when its own code gives the bar more than
+/// its factory mask ([`MASKS`]): each `0x54E6E0` call with a mask of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shop {
+    /// The browser on a category's parts (`0x55EF75`).
+    Parts,
+    /// The browser on a layer's vinyls, the Graphics shop's (`0x55EF5F`).
+    Vinyls,
+    /// A layer whose vinyl's colours can change (`0x5535D0`).
+    Repaint,
+    /// A position's decals (`0x556919`).
+    Decals,
+    /// The paint screen on its swatches, not its areas (`0x55CE6D`): BACK is
+    /// Cancel Changes.
+    Swatches,
+    /// The package screen's rows (`0x54FF90`): the individual parts, the
+    /// first; a package; Return To Stock.
+    ChooseParts,
+    Package,
+    ReturnToStock,
+    /// The Car Specialties lists with a button of their own (`0x54FB70`):
+    /// the purge's Test N2O Purge (`shop_purge`), the hoods and the doors.
+    Purge,
+    Hoods,
+    Doors,
+    /// Tuning's MAIN in the dyno (`0x557350` with `0x83A7A4` set): Continue
+    /// alone, its BACK dead (`tuning_menu::back_refused`). The original's
+    /// bar says Back again once a question over it has closed (`0x5647E0` on
+    /// `0xB4623F67` gives the factory's mask), and it still does nothing;
+    /// ours keeps to Continue.
+    DynoMain,
+}
+
+impl Shop {
+    /// The screen it is said over.
+    fn screen(self) -> &'static str {
+        match self {
+            Shop::Parts | Shop::Vinyls => "UI_GenericParts_Browser.fng",
+            Shop::Repaint => "UI_ChooseVinylLayer.fng",
+            Shop::Decals => "UI_DecalsOverlay.fng",
+            Shop::Swatches => "UI_Paint.fng",
+            Shop::ChooseParts | Shop::Package | Shop::ReturnToStock => {
+                "UI_ChoosePerformancePackage.fng"
+            }
+            Shop::Purge | Shop::Hoods | Shop::Doors => "UI_IcePartsOverlay.fng",
+            Shop::DynoMain => "UI_PerformanceDyno_MAIN.fng",
+        }
+    }
+
+    fn mask(self) -> u32 {
+        match self {
+            Shop::Parts | Shop::ChooseParts => 0x409,
+            Shop::Vinyls => 0x411,
+            Shop::Repaint => 0x405 | bit::DECAL_COLOUR,
+            Shop::Decals => 0x421 | bit::DECAL_COLOUR,
+            Shop::Swatches => 0x281,
+            Shop::Package => 0x441,
+            Shop::ReturnToStock => 0x405,
+            Shop::Purge => 0x8_0409,
+            Shop::Hoods => 0x10_0409,
+            Shop::Doors => 0x20_0409,
+            Shop::DynoMain => 0x4,
+        }
+    }
+}
+
+/// The frame's mask with `shop`'s own words over its screen's; `current` as
+/// it is where another screen or a dialog holds the bar.
+pub fn shop_mask(current: u32, shop: Shop) -> u32 {
+    if current == mask(shop.screen()) {
+        shop.mask()
+    } else {
+        current
     }
 }
 
@@ -651,10 +729,11 @@ pub enum Press {
 /// a screen whose mask is `mask`. `0x52D170` asks two things of the screens
 /// open: Cancel Changes is `PAD_BUTTON1` on `UI_ChoosePaintCategory.fng`,
 /// else `PAD_BACK`; Reset is `PAD_BUTTON1` under
-/// `UI_PerformanceTuning_Master.fng`, else `PAD_BUTTON0`. Of the factory's
-/// masks ([`MASKS`]) only the paint categories' carries bit `0x200`, and of
-/// those with [`bit::RESET`] only the controller page's carries Quit Game,
-/// so both are read off `mask` (`the_presses_follow_the_screens`).
+/// `UI_PerformanceTuning_Master.fng`, else `PAD_BUTTON0`. The paint
+/// categories' mask has Back beside bit `0x200` and the swatches'
+/// ([`Shop::Swatches`]) none, and of the masks with [`bit::RESET`] only the
+/// controller page's carries Quit Game, so both are read off `mask`
+/// (`the_presses_follow_the_screens`).
 pub fn press(bit: u32, mask: u32) -> Option<Press> {
     use crate::fe_touch::message;
     let to = |hash| Some(Press::Message(hash));
@@ -665,7 +744,7 @@ pub fn press(bit: u32, mask: u32) -> Option<Press> {
             to(message::PAD_ACCEPT)
         }
         0x100 => to(message::ACCEPT),
-        0x200 if mask & 0x200 != 0 => to(message::PAD_BUTTON1),
+        0x200 if mask & bit::BACK != 0 => to(message::PAD_BUTTON1),
         0x200 => to(message::PAD_BACK),
         bit::BACK => to(message::PAD_BACK),
         bit::RESET if mask & bit::QUIT == 0 => to(message::PAD_BUTTON1),
@@ -779,6 +858,10 @@ mod tests {
             press(bit::BACK, paint),
             Some(Press::Message(message::PAD_BACK))
         );
+        assert_eq!(
+            press(0x200, Shop::Swatches.mask()),
+            Some(Press::Message(message::PAD_BACK))
+        );
         let main = mask("UI_Main.fng");
         assert_eq!(press(bit::QUIT, main), Some(Press::Quit));
         assert_eq!(press(0x4, main), Some(Press::Message(message::PAD_ACCEPT)));
@@ -806,6 +889,76 @@ mod tests {
         for each in bit::UNLABELLED {
             assert_eq!(press(each, 0), None);
         }
+    }
+
+    /// A shop's own words over its screen's, and what each press does there.
+    #[test]
+    fn a_shop_s_list_names_its_own_buttons() {
+        use crate::fe_touch::message;
+        let Some((_, strings)) = fonts_and_strings() else {
+            return;
+        };
+        let words = |shop: Shop| {
+            let base = mask(shop.screen());
+            assert_ne!(base, 0, "{shop:?}");
+            let mask = shop_mask(base, shop);
+            let mut bar = HelpBar::made(false, 0.0);
+            bar.open(mask, false, 0.0);
+            bar.buttons
+                .iter()
+                .flatten()
+                .map(|&each| {
+                    assert!(press(each, mask).is_some(), "{shop:?} {each:#x}");
+                    let layers = shop.screen() == "UI_ChooseVinylLayer.fng";
+                    strings.get(label(each, true, layers)).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let part = ["Quit Game", "Install Part", "Back"];
+        assert_eq!(words(Shop::Parts), part);
+        assert_eq!(words(Shop::ChooseParts), part);
+        assert_eq!(words(Shop::Vinyls), ["Quit Game", "Install Vinyl", "Back"]);
+        assert_eq!(
+            words(Shop::Package),
+            ["Quit Game", "Install Package", "Back"]
+        );
+        assert_eq!(
+            words(Shop::ReturnToStock),
+            ["Quit Game", "Continue", "Back"]
+        );
+        assert_eq!(
+            words(Shop::Repaint),
+            ["Quit Game", "Continue", "Back", "Repaint"]
+        );
+        assert_eq!(
+            words(Shop::Decals),
+            ["Quit Game", "Install Decal", "Back", "Decal Color"]
+        );
+        assert_eq!(
+            words(Shop::Swatches),
+            ["Quit Game", "Install paint", "Cancel Changes"]
+        );
+        for (shop, own, bit) in [
+            (Shop::Purge, "Test N2O Purge", 0x8_0000),
+            (Shop::Hoods, "Open/Close Hood", 0x10_0000),
+            (Shop::Doors, "Open/Close Doors", 0x20_0000),
+        ] {
+            let shown = words(shop);
+            assert_eq!(shown[..3], part, "{shop:?}");
+            assert_eq!(shown[3..], [own]);
+            assert_eq!(
+                press(bit, shop.mask()),
+                Some(Press::Message(message::PARTS_BUTTON))
+            );
+        }
+        // Tuning's MAIN: Continue alone in the dyno, Back on a test track.
+        let main = "UI_PerformanceDyno_MAIN.fng";
+        assert_eq!(words(Shop::DynoMain), ["Continue"]);
+        assert_eq!(mask(main), 0x404);
+        // A question over it, or another screen, keeps the bar.
+        assert_eq!(shop_mask(CLOSED_BY_DIALOG, Shop::Decals), CLOSED_BY_DIALOG);
+        let main = mask("UI_Main.fng");
+        assert_eq!(shop_mask(main, Shop::Decals), main);
     }
 
     /// The main menu's bar, drawn: Quit Game and Continue at their icons,

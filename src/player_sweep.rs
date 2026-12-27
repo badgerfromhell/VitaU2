@@ -44,9 +44,13 @@
 //! Usage: `cargo +nightly test --release --bin pcdrive player_sweep -- --ignored --nocapture`
 //! (`SWEEP_TRACKS=4014,4101`; `SWEEP_THREADS=n`, 4 by default;
 //! `PLAYER_SWEEP_PACE=m/s`; `PLAYER_SWEEP_CAR=NAME`; `PLAYER_SWEEP_TRACE=1`
-//! prints every event's place). The cook is `../vita-build/cooked-v24`
-//! (Region D's `cooked-v24-regiond`) and the game `../nfsu2/`, beside the
-//! checkout; a race whose region has no cook there is left out.
+//! prints every event's place, what a stuck car stands against and where the
+//! game's own reset would take it; `PLAYER_SWEEP_RESET=game` puts a stuck
+//! car there, `posts` only one stuck against a post, the race's line driven
+//! on). The cook is the build's or, with
+//! `SWEEP_COOK=memory`, this tree's own (`racer_sweep::cooked_files`), and
+//! the game `../nfsu2/`, beside the checkout; a race whose region has no
+//! cook there is left out.
 
 use std::collections::BTreeMap;
 
@@ -93,7 +97,7 @@ pub(crate) struct PlayerCar {
     pub rigid: crate::car_hull::RigidBody,
 }
 
-fn mode_key(mode: Mode) -> u8 {
+pub(crate) fn mode_key(mode: Mode) -> u8 {
     mode as u8
 }
 
@@ -272,8 +276,229 @@ impl Tally {
     }
 }
 
+/// The game's own reset (`car_reset::place`) on a race's or free roam's
+/// routes, the player's node the nearest (the tracker's own node is not
+/// followed here).
+struct GameReset {
+    file: crate::ai_route::RouteFile,
+    order: Vec<i32>,
+    race: Option<(RaceRoute, bool)>,
+}
+
+impl GameReset {
+    fn load(path: &str, race: Option<(RaceRoute, bool)>) -> Option<GameReset> {
+        let file = crate::ai_route::parse_route_file(&game_file(path)?).ok()?;
+        let order = file.network.keys().copied().collect();
+        Some(GameReset { file, order, race })
+    }
+
+    /// Where a car standing at `at`, facing `heading`, is put; no stored
+    /// pose, so a place from one shows as [`crate::car_reset::Source::Pose`].
+    /// `walls` are the reset's own tests' ([`game_walls`]).
+    fn place(
+        &self,
+        walls: &dyn crate::car_reset::Walls,
+        at: [f32; 3],
+        heading: f32,
+    ) -> crate::car_reset::Placement {
+        use crate::{car_reset, player_tracker};
+        let mut place = crate::race_route::Place::default();
+        let (reset, race) = match self.race.as_ref() {
+            Some((route, backward)) => {
+                route.project(&mut place, [at[0], at[1]]);
+                let looped = route.looped.then_some(route.total);
+                (
+                    Some(car_reset::RaceReset {
+                        tangent: place.tangent,
+                        coord: place.coordinate,
+                        looped,
+                        backward: *backward,
+                    }),
+                    player_tracker::Race {
+                        route: true,
+                        looped,
+                        backward: *backward,
+                    },
+                )
+            }
+            None => (None, player_tracker::Race::default()),
+        };
+        let node = player_tracker::select(
+            &self.file.network,
+            &self.order,
+            at,
+            place.coordinate,
+            player_tracker::SELECT_RACE,
+            &race,
+            None,
+        );
+        car_reset::place(
+            &car_reset::Car {
+                position: at,
+                forward: [heading.cos(), heading.sin()],
+                forward_speed: 0.0,
+            },
+            &[],
+            Some(&self.file.network),
+            &car_reset::History::default(),
+            walls,
+            car_reset::Held::Tracker {
+                node: node.map(|node| (node, true)),
+                race: reset,
+            },
+        )
+    }
+}
+
+/// The walls the game's reset tests against: the original's polygons, as
+/// the player's car meets them.
+fn game_walls<'a>(
+    world: &'a RaceWorld,
+) -> crate::car_reset::GridWalls<'a, Vec<crate::region_geometry::PhysicsTri>> {
+    crate::car_reset::GridWalls {
+        grid: &world.collision,
+        triangles: &world.triangles,
+        drawn_walls: false,
+    }
+}
+
+/// [`game_walls`] without the posts, for what the posts change.
+struct WithoutPosts<'a>(&'a RaceWorld<'a>);
+
+impl WithoutPosts<'_> {
+    fn any(&self, low: [f32; 2], high: [f32; 2], test: impl Fn(&[[f32; 3]; 3]) -> bool) -> bool {
+        let mut near = Vec::new();
+        self.0.collision.gather_original(low, high, &mut near);
+        near.iter().any(|&index| {
+            let t = &self.0.triangles[index];
+            !is_post(t) && crate::car_reset::steep_wall(t) && test(&t.p)
+        })
+    }
+}
+
+impl crate::car_reset::Walls for WithoutPosts<'_> {
+    fn line_blocked(&self, from: [f32; 3], to: [f32; 3]) -> bool {
+        self.any(
+            [from[0].min(to[0]), from[1].min(to[1])],
+            [from[0].max(to[0]), from[1].max(to[1])],
+            |t| crate::car_reset::segment_crosses(from, to, t),
+        )
+    }
+
+    fn sphere_blocked(&self, at: [f32; 3], radius: f32) -> bool {
+        self.any(
+            [at[0] - radius, at[1] - radius],
+            [at[0] + radius, at[1] + radius],
+            |t| crate::car_reset::within(at, t, radius),
+        )
+    }
+}
+
+/// One of the posts' own polygons (`supplies_free_roam_chassis_wall` beside
+/// the solid walls `0x1214`): street lights, gas pumps, planters, trucks.
+fn is_post(t: &crate::region_geometry::PhysicsTri) -> bool {
+    t.original_collision
+        && t.body_collision
+        && t.barrier == 0
+        && t.collision_flags & 0x0600 == 0x0200
+        && t.collision_flags != 0x1214
+}
+
+/// The original's upright faces a car's box (`bounds`, its half width and
+/// length, grown by `grow`) touches at `at` facing `heading`: those in its
+/// height over the wheels' ground, as the circles read them
+/// (`resolve_chassis_collision`: 1.45 m up, a kerb's lip let be).
+fn walls_touching(
+    world: &RaceWorld,
+    bounds: ([f32; 3], [f32; 3]),
+    grow: f32,
+    at: [f32; 3],
+    heading: f32,
+) -> Vec<usize> {
+    let (sin, cos) = heading.sin_cos();
+    let low = [bounds.0[0] - grow, bounds.0[1] - grow];
+    let high = [bounds.1[0] + grow, bounds.1[1] + grow];
+    let reach = low
+        .iter()
+        .chain(&high)
+        .fold(0.0f32, |m, v| m.max(v.abs()))
+        .hypot(1.5);
+    let mut near = Vec::new();
+    world.collision.gather_original(
+        [at[0] - reach, at[1] - reach],
+        [at[0] + reach, at[1] + reach],
+        &mut near,
+    );
+    near.retain(|&index| {
+        let t = &world.triangles[index];
+        if !crate::car_reset::steep_wall(t) {
+            return false;
+        }
+        let min_z = t.p.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
+        let max_z = t.p.iter().map(|v| v[2]).fold(f32::NEG_INFINITY, f32::max);
+        if max_z < at[2] - 0.10
+            || min_z > at[2] + 1.45
+            || crate::surface_height::face_is_mountable_lip(max_z, at[2], true)
+        {
+            return false;
+        }
+        let local = t.p.map(|v| {
+            let d = [v[0] - at[0], v[1] - at[1]];
+            [cos * d[0] + sin * d[1], -sin * d[0] + cos * d[1]]
+        });
+        (0..3).any(|k| crosses_box(local[k], local[(k + 1) % 3], low, high))
+    });
+    near
+}
+
+/// Whether the segment from `a` to `b` meets the box from `low` to `high`.
+fn crosses_box(a: [f32; 2], b: [f32; 2], low: [f32; 2], high: [f32; 2]) -> bool {
+    let (mut from, mut to) = (0.0f32, 1.0f32);
+    for k in 0..2 {
+        let d = b[k] - a[k];
+        if d.abs() < 1e-9 {
+            if a[k] < low[k] || a[k] > high[k] {
+                return false;
+            }
+            continue;
+        }
+        let (mut near, mut far) = ((low[k] - a[k]) / d, (high[k] - a[k]) / d);
+        if near > far {
+            std::mem::swap(&mut near, &mut far);
+        }
+        from = from.max(near);
+        to = to.min(far);
+    }
+    from <= to
+}
+
+/// What a car at `at` stands against, a line a face.
+fn stands_against(
+    world: &RaceWorld,
+    bounds: ([f32; 3], [f32; 3]),
+    at: [f32; 3],
+    heading: f32,
+) -> Vec<String> {
+    walls_touching(world, bounds, 0.35, at, heading)
+        .into_iter()
+        .map(|index| {
+            let t = &world.triangles[index];
+            let corner = |v: [f32; 3]| format!("({:.1}, {:.1}, {:.1})", v[0], v[1], v[2]);
+            format!(
+                "        against {} {:04X} of record {:?}: {}",
+                if is_post(t) { "a post" } else { "a wall" },
+                t.collision_flags,
+                world.record_of(index),
+                t.p.map(corner).join(" "),
+            )
+        })
+        .collect()
+}
+
 /// The player's car through one race: `race` on `world`, the circles
-/// meeting the drawn walls when `drawn_walls`.
+/// meeting the drawn walls when `drawn_walls`; a stuck car's reset the
+/// game's own with `game_resets` (with `only_posts`, one against a post's),
+/// else the harness's.
 fn drive_race(
     car: &PlayerCar,
     world: &RaceWorld,
@@ -284,6 +509,9 @@ fn drive_race(
     mode: Mode,
     pace: f32,
     trace: bool,
+    reset: Option<&GameReset>,
+    game_resets: bool,
+    only_posts: bool,
 ) -> Tally {
     let config = car.configs[&mode_key(mode)].clone();
     // A sprint's or a drag's finish line (its marker), where the route's
@@ -453,7 +681,27 @@ fn drive_race(
                     heights,
                 )
             };
-            vita_vehicle::step(&mut vehicle, &config, input, heights, FRAME / STEPS as f32);
+            vita_vehicle::step_over(
+                &mut vehicle,
+                &config,
+                input,
+                heights,
+                &mut |vehicle, moved| {
+                    original_wheel_heights(
+                        &world.triangles,
+                        &world.drive,
+                        [position[0] + moved[0], position[1] + moved[1]],
+                        vehicle,
+                        &config,
+                        &mut recent,
+                        &mut stats,
+                        sections,
+                        &mut hints,
+                        &span,
+                    )
+                },
+                FRAME / STEPS as f32,
+            );
             let h = FRAME / STEPS as f32;
             let velocity = vehicle.origin_velocity(config.yaw_centre());
             let movement = [velocity[0] * h, velocity[1] * h];
@@ -651,6 +899,7 @@ fn drive_race(
             tally.sunk += 1;
         }
         let mut cause: Option<&'static str> = None;
+        let mut game_place: Option<([f32; 3], f32)> = None;
         if no_ground::asks_reset(world_frame, true, &mut || {
             world_ground::off_every_polygon(
                 &world.triangles,
@@ -696,7 +945,7 @@ fn drive_race(
         } else {
             unsupported = 0.0;
         }
-        let body = crate::overturn_reset::Body::of(
+        let mut body = crate::overturn_reset::Body::of(
             vehicle.pitch,
             vehicle.roll,
             [
@@ -706,6 +955,17 @@ fn drive_race(
             ],
             [vehicle.yaw_rate, vehicle.pitch_rate, vehicle.roll_rate],
         );
+        body.stand = Some(crate::overturn_reset::Stand {
+            down: vehicle.wheels.map(|wheel| wheel.in_contact),
+            driven: crate::ai_nitrous::driven_wheels(config.rear_drive),
+            body_down: chassis_contacts > 0,
+            gas: out.gas,
+            neutral: vehicle.drive_train.gear == 1,
+            tilt: crate::overturn_reset::tilt(vehicle.pitch, vehicle.roll),
+            lifting: false,
+            resetting: false,
+        });
+        let beached = body.up_z >= crate::overturn_reset::UP_LIMIT;
         let turned_over = matches!(
             overturned.step(FRAME, body),
             crate::overturn_reset::Step::Asked | crate::overturn_reset::Step::Backstop
@@ -716,6 +976,8 @@ fn drive_race(
                 Some("invalid pose")
             } else if wheels == 0 && vehicle.z < safe_height - EXCESSIVE_FALL_METRES {
                 Some("depth limit")
+            } else if turned_over && beached {
+                Some("no driven wheel down")
             } else if turned_over {
                 Some("overturned")
             } else if unsupported >= LOST_CAR_SECONDS
@@ -737,6 +999,48 @@ fn drive_race(
             tally.stuck += 1;
             tally.note(trace, place("stuck", t));
             cause = Some("");
+            if let Some(reset) = reset {
+                let put = reset.place(&game_walls(world), at3, vehicle.heading);
+                let without = reset.place(&WithoutPosts(world), at3, vehicle.heading);
+                let way = crate::car_reset::radians(put.heading);
+                if trace {
+                    for line in stands_against(world, car.bounds, at3, vehicle.heading) {
+                        tally.note(trace, line);
+                    }
+                    let touching = walls_touching(world, car.bounds, 0.0, put.position, way);
+                    tally.note(
+                        trace,
+                        format!(
+                            "        heading {:.2}; the game's reset: {:?} at ({:.1}, {:.1}, {:.1}) heading {way:.2}, {:.1} m off, touching {} walls{}",
+                            vehicle.heading,
+                            put.source,
+                            put.position[0],
+                            put.position[1],
+                            put.position[2],
+                            (put.position[0] - at3[0]).hypot(put.position[1] - at3[1]),
+                            touching.len(),
+                            if without == put {
+                                String::new()
+                            } else {
+                                format!(
+                                    "; without the posts {:?} {:.1} m off",
+                                    without.source,
+                                    (without.position[0] - at3[0])
+                                        .hypot(without.position[1] - at3[1])
+                                )
+                            },
+                        ),
+                    );
+                }
+                let asked = game_resets
+                    && (!only_posts
+                        || walls_touching(world, car.bounds, 0.35, at3, vehicle.heading)
+                            .iter()
+                            .any(|&index| is_post(&world.triangles[index])));
+                if asked && matches!(put.source, crate::car_reset::Source::Node { .. }) {
+                    game_place = Some((put.position, way));
+                }
+            }
         }
         if let Some(cause) = cause {
             if !cause.is_empty() {
@@ -770,7 +1074,12 @@ fn drive_race(
                 ahead += 2.0;
             }
             recent.clear();
-            let (p, way) = line.at_lane(ahead, lane);
+            let (mut p, mut way) = line.at_lane(ahead, lane);
+            if let Some((at, heading)) = game_place {
+                p = [at[0], at[1]];
+                way = [heading.cos(), heading.sin()];
+                safe_height = at[2];
+            }
             let z = stand(&mut recent, p, safe_height).unwrap_or(safe_height);
             position = p;
             vehicle = VehicleState::at(z, way[1].atan2(way[0]), config.idle_rpm);
@@ -836,14 +1145,34 @@ fn sweep_race(
         });
     let world = RaceWorld::new(data, &on);
     let _ = globalb;
-    Some([
+    let resets = std::env::var("PLAYER_SWEEP_RESET").unwrap_or_default();
+    let (only_posts, game_resets) = (resets == "posts", matches!(&*resets, "game" | "posts"));
+    let reset = (trace || game_resets)
+        .then(|| {
+            let way = if backward { "B" } else { "F" };
+            GameReset::load(
+                &format!("{dir}/Routes{number}{way}.bin"),
+                Some((built, backward)),
+            )
+        })
+        .flatten();
+    let drive = |drawn_walls: bool| {
         drive_race(
-            car, &world, true, race, &track, &line, setup.mode, pace, trace,
-        ),
-        drive_race(
-            car, &world, false, race, &track, &line, setup.mode, pace, trace,
-        ),
-    ])
+            car,
+            &world,
+            drawn_walls,
+            race,
+            &track,
+            &line,
+            setup.mode,
+            pace,
+            trace,
+            reset.as_ref(),
+            game_resets,
+            only_posts,
+        )
+    };
+    Some([drive(true), drive(false)])
 }
 
 fn summary(tally: &Tally) -> String {
@@ -1026,6 +1355,176 @@ fn player_sweep() {
             100.0 * (1.0 - total.candidates_original as f32 / total.candidates_all.max(1) as f32),
         );
     }
+}
+
+/// A car nose to nose with a post is freed by the game's reset: from each
+/// face of every post in Bayview a car can stand against, free roam's reset
+/// lands on a route's node, clear of every post by more than the car stood
+/// off the first. And no node of free roam's routes or of a race's stands a
+/// car in a post, whichever way it faces, so a race's reset does not either.
+#[test]
+fn a_car_against_a_post_is_freed_by_the_reset() {
+    let Some(globalb) = game_file("nfsu2/GLOBAL/GLOBALB.BUN") else {
+        return;
+    };
+    let Some(data) = load_region(&crate::track_region::BAYVIEW) else {
+        return;
+    };
+    let car = PlayerCar::load(&globalb, "240SX").expect("the car");
+    let world = RaceWorld::new(&data, &crate::race_barriers::On::none());
+    let posts: Vec<usize> = (0..world.triangles.len())
+        .filter(|&index| {
+            let t = &world.triangles[index];
+            is_post(t) && crate::car_reset::steep_wall(t)
+        })
+        .collect();
+    let routes = format!("{}/nfsu2/{}", crate::racer_sweep::ROOT, data.region.routes);
+    let free_roam = GameReset::load(
+        &format!("nfsu2/{}/RoutesFreeRoam.bin", data.region.routes),
+        None,
+    )
+    .expect("free roam's routes");
+    let post_at = |grow: f32, at: [f32; 3], heading: f32| {
+        walls_touching(&world, car.bounds, grow, at, heading)
+            .into_iter()
+            .find(|&index| is_post(&world.triangles[index]))
+    };
+
+    let (mut stood, mut replaced, mut nearest) = (0usize, 0usize, f32::INFINITY);
+    // The stored pose, no clear node within 150 m, and the places the posts
+    // send a car elsewhere, by how far.
+    let (mut poses, mut moved) = (Vec::new(), Vec::new());
+    // The squares of 2 m with a post, and the cars that stood against it.
+    let mut places = BTreeMap::<(i32, i32), usize>::new();
+    for &index in &posts {
+        let t = &world.triangles[index];
+        let n = crate::vecmath::normalize(crate::vecmath::triangle_normal(&t.p));
+        let flat = n[0].hypot(n[1]);
+        let foot = t.p.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
+        let place = places
+            .entry((
+                (t.p[0][0] / 2.0).round() as i32,
+                (t.p[0][1] / 2.0).round() as i32,
+            ))
+            .or_default();
+        for side in [1.0f32, -1.0] {
+            let out = [side * n[0] / flat, side * n[1] / flat];
+            let off = car.bounds.1[0] + 0.05;
+            let at: [f32; 2] =
+                std::array::from_fn(|k| (t.p[0][k] + t.p[1][k] + t.p[2][k]) / 3.0 + off * out[k]);
+            let heading = (-out[1]).atan2(-out[0]);
+            let Some(z) = ground_near(&world, at, foot, 4.0) else {
+                continue;
+            };
+            let at = [at[0], at[1], z];
+            // Where a car can stand: in none of the original's walls.
+            if !walls_touching(&world, car.bounds, 0.0, at, heading).is_empty() {
+                continue;
+            }
+            if post_at(0.35, at, heading).is_none() {
+                continue;
+            }
+            stood += 1;
+            *place += 1;
+            let put = free_roam.place(&game_walls(&world), at, heading);
+            let without = free_roam.place(&WithoutPosts(&world), at, heading);
+            let away = |p: &crate::car_reset::Placement| {
+                (p.position[0] - at[0]).hypot(p.position[1] - at[1])
+            };
+            let crate::car_reset::Source::Node {
+                replaced: other, ..
+            } = put.source
+            else {
+                poses.push((at, without));
+                continue;
+            };
+            replaced += usize::from(other);
+            if put.source != without.source {
+                moved.push((away(&without), away(&put), at));
+            }
+            let way = crate::car_reset::radians(put.heading);
+            assert_eq!(post_at(0.35, put.position, way), None, "{at:?} to {put:?}");
+            nearest = nearest.min(away(&put));
+        }
+    }
+    // Only where no node is clear with the posts left out either.
+    for (at, without) in &poses {
+        assert_eq!(without.source, crate::car_reset::Source::Pose(1), "{at:?}");
+    }
+    moved.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+    println!(
+        "{} faces of posts, {stood} cars against them in {} of {} squares; {replaced} put on another node than the nearest, the shortest move {nearest:.1} m; {} on a stored pose, no node clear within 150 m; {} elsewhere than without the posts, the farthest {:?}",
+        posts.len(),
+        places.values().filter(|&&n| n > 0).count(),
+        places.len(),
+        poses.len(),
+        moved.len(),
+        moved.first()
+    );
+
+    // The places the sweep's car stuck against a park lamp of Bayview's
+    // circuits 4003 and 4084, both run backward, with the race's own reset.
+    for (track, at, heading) in [
+        (4003, [-686.9f32, -224.4, 28.9], -0.76f32),
+        (4003, [-670.1, -244.4, 28.6], -0.88),
+        (4084, [-686.0, -225.5, 28.9], -0.85),
+        (4084, [-670.1, -244.4, 28.6], -0.87),
+    ] {
+        let dir = format!("nfsu2/{}", data.region.routes);
+        let paths = game_file(&format!("{dir}/Paths{track}.bin")).expect("the paths");
+        let active =
+            crate::race_barriers::group_names(track).map(|name| crate::career::bstring_hash(&name));
+        let route = crate::race_route::Paths::parse(&paths)
+            .and_then(|paths| RaceRoute::build_way(paths, track, &active, true))
+            .expect("the race's route");
+        let race = GameReset::load(&format!("{dir}/Routes{track}B.bin"), Some((route, true)))
+            .expect("the race's routes");
+        assert!(post_at(0.35, at, heading).is_some(), "{track} {at:?}");
+        let put = race.place(&game_walls(&world), at, heading);
+        let way = crate::car_reset::radians(put.heading);
+        assert!(
+            matches!(put.source, crate::car_reset::Source::Node { .. }),
+            "{track} {at:?} {put:?}"
+        );
+        assert!(
+            walls_touching(&world, car.bounds, 0.35, put.position, way).is_empty(),
+            "{track} {at:?} {put:?}"
+        );
+    }
+
+    let (mut files, mut nodes, mut held) = (0usize, 0usize, Vec::new());
+    for entry in std::fs::read_dir(&routes).expect("the routes").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("Routes") || !name.ends_with(".bin") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(file) = crate::ai_route::parse_route_file(&bytes) else {
+            continue;
+        };
+        files += 1;
+        for (id, segment) in &file.network {
+            for (k, node) in segment.nodes.iter().enumerate() {
+                nodes += 1;
+                let at = crate::ai_route::node_position(node);
+                let way = f32::from(node.direction[1]).atan2(f32::from(node.direction[0]));
+                if let Some(post) = post_at(0.0, at, way) {
+                    held.push(format!(
+                        "{name} {id}:{k} at {at:?}: {:04X} at {:?}",
+                        world.triangles[post].collision_flags, world.triangles[post].p[0]
+                    ));
+                }
+            }
+        }
+    }
+    println!(
+        "{files} route files, {nodes} nodes, {} in a post",
+        held.len()
+    );
+    assert!(stood > 500 && files > 100, "{stood} {files}");
+    assert!(held.is_empty(), "{:?}", &held[..held.len().min(5)]);
 }
 
 /// Every cooked triangle holding each point in plan, with its flags, and
@@ -1326,5 +1825,473 @@ fn drawn_wall_places() {
             cy as f32 * CELL,
             names.join(", ")
         );
+    }
+}
+
+/// A steady turn on the flat takes the car round as the original's own step
+/// takes its 240SX, out of gear, the front wheels held at an angle: the
+/// path's bend, the yaw rate over the speed, a second and a half in. The
+/// least steering used to be 2.86 degrees, which gave the 1 degree turn at
+/// 40 m/s nearly three times its bend.
+#[test]
+fn a_held_wheel_turns_the_car_as_the_originals() {
+    // Degrees, the speed set, the original's bend (1/m).
+    const ORIGINAL: [(f32, f32, f32); 5] = [
+        (1.0, 20.0, 0.00712),
+        (5.0, 20.0, 0.0333),
+        (15.0, 20.0, 0.0582),
+        (1.0, 40.0, 0.00629),
+        (2.0, 40.0, 0.0129),
+    ];
+    let Some(globalb) = game_file("nfsu2/GLOBAL/GLOBALB.BUN") else {
+        return;
+    };
+    let car = PlayerCar::load(&globalb, "240SX").expect("the car");
+    let mut config = car.configs[&mode_key(Mode::Circuit)].clone();
+    config.weight_transfer = true;
+    let ground = [Some(-car.ground_offset); 4];
+    for (degrees, speed, bend) in ORIGINAL {
+        let mut state = VehicleState::at(0.0, 0.0, config.idle_rpm);
+        let mut run = |state: &mut VehicleState, input: DriveInput, frames: usize| {
+            for _ in 0..frames {
+                vita_vehicle::step_over(
+                    state,
+                    &config,
+                    input,
+                    ground,
+                    &mut |_, _| ground,
+                    1.0 / 60.0,
+                );
+            }
+        };
+        run(&mut state, DriveInput::default(), 120);
+        state.longitudinal_speed = speed;
+        for (rotation, wheel) in state.wheel_rotation.iter_mut().zip(&config.wheels) {
+            rotation.angular_velocity = speed / wheel.radius;
+        }
+        let held = DriveInput {
+            steer_angle: Some(degrees.to_radians()),
+            gear_request: Some(1),
+            ..DriveInput::default()
+        };
+        run(&mut state, held, 90);
+        let ours = state.yaw_rate / state.speed();
+        println!("{degrees} degrees at {speed} m/s: bend {ours:.5}, the original's {bend:.5}");
+        assert!(
+            (ours / bend - 1.0).abs() < 0.15,
+            "{degrees} degrees at {speed} m/s: {ours} against {bend}"
+        );
+    }
+}
+
+/// A wheel swung side to side at speed: how far the car's yaw swings and how
+/// far behind the wheel it runs, as the original's own step answers it.
+#[test]
+fn a_swung_wheel_is_answered_as_the_originals() {
+    // The speed, the wheel's degrees and its period, then the original's yaw
+    // rate (degrees a second) and how far behind it runs (degrees).
+    const ORIGINAL: [(&str, [(f32, f32, f32, f32, f32); 6]); 2] = [
+        (
+            "240SX",
+            [
+                (47.0, 1.0, 1.0, 9.43, 53.0),
+                (47.0, 1.0, 2.0, 12.68, 34.0),
+                (47.0, 2.0, 2.0, 25.32, 31.0),
+                (47.0, 3.0, 2.0, 36.08, 35.0),
+                (47.0, 1.0, 4.0, 12.84, 19.0),
+                (25.0, 2.0, 2.0, 15.87, 25.0),
+            ],
+        ),
+        (
+            "MIATA",
+            [
+                (47.0, 1.0, 1.0, 10.28, 46.0),
+                (47.0, 1.0, 2.0, 12.49, 28.0),
+                (47.0, 2.0, 2.0, 25.12, 24.0),
+                (47.0, 3.0, 2.0, 35.09, 24.0),
+                (47.0, 1.0, 4.0, 12.75, 16.0),
+                (25.0, 2.0, 2.0, 17.38, 24.0),
+            ],
+        ),
+    ];
+    let Some(globalb) = game_file("nfsu2/GLOBAL/GLOBALB.BUN") else {
+        return;
+    };
+    for (name, waves) in ORIGINAL {
+        let car = PlayerCar::load(&globalb, name).expect("the car");
+        let mut config = car.configs[&mode_key(Mode::Circuit)].clone();
+        config.weight_transfer = true;
+        let ground = [Some(-car.ground_offset); 4];
+        for (speed, degrees, period, swing, behind) in waves {
+            let mut state = VehicleState::at(0.0, 0.0, config.idle_rpm);
+            let mut step = |state: &mut VehicleState, input: DriveInput| {
+                vita_vehicle::step_over(
+                    state,
+                    &config,
+                    input,
+                    ground,
+                    &mut |_, _| ground,
+                    1.0 / 60.0,
+                );
+            };
+            for _ in 0..120 {
+                step(&mut state, DriveInput::default());
+            }
+            state.longitudinal_speed = speed;
+            for (rotation, wheel) in state.wheel_rotation.iter_mut().zip(&config.wheels) {
+                rotation.angular_velocity = speed / wheel.radius;
+            }
+            let turn = std::f32::consts::TAU / period;
+            let (mut sine, mut cosine, mut count) = (0.0f32, 0.0f32, 0.0f32);
+            for frame in 1..=(3.0 * period * 60.0) as usize {
+                let at = frame as f32 / 60.0;
+                let held = DriveInput {
+                    steer_angle: Some(degrees.to_radians() * (turn * at).sin()),
+                    gear_request: Some(1),
+                    ..DriveInput::default()
+                };
+                step(&mut state, held);
+                if at > period {
+                    sine += state.yaw_rate.to_degrees() * (turn * at).sin();
+                    cosine += state.yaw_rate.to_degrees() * (turn * at).cos();
+                    count += 1.0;
+                }
+            }
+            let ours = 2.0 / count * sine.hypot(cosine);
+            let late = -cosine.atan2(sine).to_degrees();
+            println!(
+                "{name:<6} {speed} m/s, {degrees} deg every {period} s: yaw {ours:.2} deg/s, {late:.0} behind; the original's {swing:.2}, {behind:.0}"
+            );
+            assert!(
+                (ours / swing - 1.0).abs() < 0.12 && (late - behind).abs() < 10.0,
+                "{name} at {speed} m/s, {degrees} degrees every {period} s"
+            );
+        }
+    }
+}
+
+/// A steady corner at a drag's speed on the throttle: the car on the record
+/// a circuit and a drag build it turns as the original's own step turns it
+/// on the same record, so a racer that runs wide in a drag's long bend runs
+/// as wide as the original's.
+#[test]
+fn a_corner_at_speed_turns_as_the_originals() {
+    const DEGREES: [f32; 3] = [2.0, 3.5, 5.2];
+    // The original's yaw rate at each angle (degrees a second), on the
+    // circuit's record and on the drag's.
+    const ORIGINAL: [(&str, [f32; 3], [f32; 3]); 3] = [
+        ("240SX", [25.26, 32.10, 35.20], [26.97, 34.82, 38.30]),
+        ("PEUGOT", [24.93, 30.63, 30.35], [27.09, 35.88, 35.65]),
+        ("MIATA", [25.62, 35.83, 39.52], [26.67, 34.70, 40.06]),
+    ];
+    let Some(globalb) = game_file("nfsu2/GLOBAL/GLOBALB.BUN") else {
+        return;
+    };
+    for (name, circuit, drag) in ORIGINAL {
+        let car = PlayerCar::load(&globalb, name).expect("the car");
+        for (mode, rates, most) in [(Mode::Circuit, circuit, 0.13), (Mode::Drag, drag, 0.07)] {
+            let mut config = car.configs[&mode_key(mode)].clone();
+            config.weight_transfer = true;
+            let ground = [Some(-car.ground_offset); 4];
+            for (degrees, rate) in DEGREES.into_iter().zip(rates) {
+                let mut state = VehicleState::at(0.0, 0.0, config.idle_rpm);
+                let mut step = |state: &mut VehicleState, input: DriveInput| {
+                    vita_vehicle::step_over(
+                        state,
+                        &config,
+                        input,
+                        ground,
+                        &mut |_, _| ground,
+                        1.0 / 60.0,
+                    );
+                };
+                for _ in 0..120 {
+                    step(&mut state, DriveInput::default());
+                }
+                state.longitudinal_speed = 46.0;
+                for (rotation, wheel) in state.wheel_rotation.iter_mut().zip(&config.wheels) {
+                    rotation.angular_velocity = 46.0 / wheel.radius;
+                }
+                for _ in 0..120 {
+                    let held = DriveInput {
+                        throttle: 0.93,
+                        steer_angle: Some(degrees.to_radians()),
+                        gear_request: Some(6),
+                        ..DriveInput::default()
+                    };
+                    step(&mut state, held);
+                }
+                let ours = state.yaw_rate.to_degrees();
+                println!(
+                    "{name:<6} {mode:?} {degrees} deg: {ours:.2} deg/s, the original's {rate:.2}"
+                );
+                assert!(
+                    (ours / rate - 1.0).abs() < most,
+                    "{name} {mode:?} at {degrees} degrees"
+                );
+            }
+        }
+    }
+}
+
+/// A racer's driver through lane changes at speed, on the flat: its path
+/// laid as a drag's request lays it (3 m across at 0.151 a metre, a node
+/// every 15 m), each change `every` metres after the last. Its speed and
+/// where it is across the road each frame from the first change.
+fn lane_changes(car: &PlayerCar, times: usize, every: f32) -> Vec<(f32, f32)> {
+    use crate::ai_racer;
+    const NODE: f32 = 15.0;
+    const FIRST: f32 = 1500.0;
+    let mut config = car.configs[&mode_key(Mode::Circuit)].clone();
+    config.weight_transfer = true;
+    let ground = [Some(-car.ground_offset); 4];
+    let mut state = VehicleState::at(0.0, 0.0, config.idle_rpm);
+    let mut step = |state: &mut VehicleState, input: DriveInput| {
+        vita_vehicle::step_over(
+            state,
+            &config,
+            input,
+            ground,
+            &mut |_, _| ground,
+            1.0 / 60.0,
+        );
+    };
+    for _ in 0..120 {
+        step(&mut state, DriveInput::default());
+    }
+    state.longitudinal_speed = 40.0;
+    for (rotation, wheel) in state.wheel_rotation.iter_mut().zip(&config.wheels) {
+        rotation.angular_velocity = 40.0 / wheel.radius;
+    }
+    let mut driver = crate::ai_driver::Driver::new(1.0);
+    let mut laid: Vec<f32> = Vec::new();
+    let mut asked = 0.0f32;
+    let mut out = Vec::new();
+    let mut from = None;
+    let mut place = [0.0f32; 2];
+    for frame in 1..60 * 60 {
+        let now = frame as f32 / 60.0;
+        let position = [place[0], place[1], state.z];
+        let wanted = if position[0] < FIRST {
+            0.0
+        } else {
+            let k = ((position[0] - FIRST) / every) as usize;
+            if k.min(times - 1) % 2 == 1 {
+                0.0
+            } else {
+                3.0
+            }
+        };
+        let first = (position[0] / NODE).max(0.0) as usize;
+        if wanted != asked {
+            asked = wanted;
+            laid.truncate(first + 1);
+        }
+        while laid.len() < first + 20 {
+            let y = laid.last().copied().unwrap_or(0.0);
+            laid.push(y + (asked - y).clamp(-0.151 * NODE, 0.151 * NODE));
+        }
+        let mut path = crate::ai_route::Path::default();
+        path.nodes = (first..first + 19)
+            .map(|k| [k as f32 * NODE, laid[k], position[2]])
+            .collect();
+        let v = state.world_velocity();
+        let body = [state.heading.cos(), state.heading.sin()];
+        let speed = v[0].hypot(v[1]);
+        let heading = crate::ai_planner::heading16(body[0], body[1]);
+        let plan = crate::ai_route::PlanCar {
+            position,
+            velocity: [v[0], v[1], 0.0],
+            body,
+            heading,
+            signed_speed: state.longitudinal_speed,
+            speed,
+            half_width: 0.9,
+            half_length: 2.2,
+            child: true,
+        };
+        let point = crate::ai_route::target(&mut path, &plan, 1, 3, 0.0, -1.0).point;
+        let lateral = ai_racer::path_lateral(&path.nodes, position);
+        let word = |x: f32, y: f32| i64::from(crate::ai_planner::heading16(x, y));
+        let driven = driver.frame(&crate::ai_driver::DriverInput {
+            frame: crate::ai_steering::Frame {
+                tick: 4000 + (now * 4000.0) as u32,
+                dt: 1.0 / 60.0,
+                mover: 1,
+                controller: 3,
+                speed,
+                forward: state.longitudinal_speed,
+                target_word: word(point[0] - position[0], point[1] - position[1]),
+                body_word: i64::from(heading),
+                velocity_word: word(v[0], v[1]),
+                lateral_word: word(5.0, lateral as f32),
+                slip: state.slip_angle,
+                drag: true,
+                ..crate::ai_steering::Frame::default()
+            },
+            target: 1000.0,
+            traction_contact: true,
+            descriptor: 2,
+            enabled: true,
+            stage: 4,
+            timer_band: 0,
+            contact: None,
+            traction: true,
+            pairs: std::array::from_fn(|k| {
+                let w = &state.wheels[k];
+                (
+                    w.longitudinal_slip,
+                    w.contact_speed * w.slip_angle.tan().clamp(-10.0, 10.0),
+                )
+            }),
+        });
+        if position[0] >= FIRST {
+            let from = *from.get_or_insert(now);
+            if now - from >= 8.0 {
+                break;
+            }
+            out.push((speed, position[1]));
+        }
+        step(&mut state, ai_racer::drive_input(&driven, false));
+        let moved = state.origin_velocity(config.yaw_centre());
+        place[0] += moved[0] / 60.0;
+        place[1] += moved[1] / 60.0;
+    }
+    out
+}
+
+/// A racer's lane changes in a drag: the original's own driver on its own car
+/// overshoots each lane and swings back, and ours does by no more. The
+/// furthest out and the furthest back, in metres, for a 3 m change, one back
+/// again after 100 m, and three 80 m apart.
+#[test]
+fn a_racers_lane_changes_run_as_the_originals() {
+    let Some(globalb) = game_file("nfsu2/GLOBAL/GLOBALB.BUN") else {
+        return;
+    };
+    let car = PlayerCar::load(&globalb, "240SX").expect("the car");
+    for (times, every, most, least, near) in [
+        (1, 1e9, 3.71, 0.0, 0.2),
+        (2, 100.0, 3.71, -0.49, 0.2),
+        (3, 80.0, 4.37, -1.30, 0.9),
+    ] {
+        let run = lane_changes(&car, times, every);
+        let out = run.iter().map(|&(_, y)| y).fold(f32::MIN, f32::max);
+        let back = run.iter().map(|&(_, y)| y).fold(f32::MAX, f32::min);
+        println!(
+            "{times} change(s) at {:.1} m/s: out {out:.2}, back {back:.2}; the original's {most:.2}, {least:.2}",
+            run[0].0
+        );
+        assert!(
+            out > 3.0 && (out - most).abs() < near && (back - least).abs() < near,
+            "{times} change(s)"
+        );
+    }
+}
+
+/// A full-throttle pull from 10 m/s in the automatic runs as the original's
+/// own step: when each speed is reached, counted from 12 m/s, for three
+/// stock cars.
+#[test]
+fn a_rolling_pull_runs_as_the_originals() {
+    // The car, then a speed and the original's seconds to it.
+    const ORIGINAL: [(&str, [(f32, f32); 8]); 3] = [
+        (
+            "240SX",
+            [
+                (15.0, 0.63),
+                (20.0, 2.50),
+                (25.0, 4.27),
+                (30.0, 6.82),
+                (35.0, 9.55),
+                (40.0, 13.38),
+                (45.0, 17.68),
+                (50.0, 23.43),
+            ],
+        ),
+        (
+            "MIATA",
+            [
+                (15.0, 0.75),
+                (20.0, 2.88),
+                (25.0, 4.90),
+                (30.0, 7.77),
+                (35.0, 10.83),
+                (40.0, 15.03),
+                (45.0, 19.95),
+                (50.0, 25.95),
+            ],
+        ),
+        (
+            "SKYLINE",
+            [
+                (15.0, 0.48),
+                (20.0, 1.37),
+                (25.0, 2.58),
+                (30.0, 3.95),
+                (35.0, 5.70),
+                (40.0, 7.63),
+                (45.0, 9.95),
+                (50.0, 12.80),
+            ],
+        ),
+    ];
+    let Some(globalb) = game_file("nfsu2/GLOBAL/GLOBALB.BUN") else {
+        return;
+    };
+    for (name, marks) in ORIGINAL {
+        let car = PlayerCar::load(&globalb, name).expect("the car");
+        let mut config = car.configs[&mode_key(Mode::Circuit)].clone();
+        config.weight_transfer = true;
+        let ground = [Some(-car.ground_offset); 4];
+        let mut state = VehicleState::at(0.0, 0.0, config.idle_rpm);
+        let gas = DriveInput {
+            throttle: 1.0,
+            ..DriveInput::default()
+        };
+        let mut step = |state: &mut VehicleState, input: DriveInput| {
+            vita_vehicle::step_over(
+                state,
+                &config,
+                input,
+                ground,
+                &mut |_, _| ground,
+                1.0 / 60.0,
+            );
+        };
+        for _ in 0..120 {
+            step(&mut state, DriveInput::default());
+        }
+        state.longitudinal_speed = 10.0;
+        for (rotation, wheel) in state.wheel_rotation.iter_mut().zip(&config.wheels) {
+            rotation.angular_velocity = 10.0 / wheel.radius;
+        }
+        let mut from = None;
+        let mut next = marks.iter().peekable();
+        let mut gear = state.drive_train.gear;
+        for frame in 0..60 * 60 {
+            step(&mut state, gas);
+            let now = frame as f32 / 60.0;
+            if state.drive_train.gear != gear {
+                println!(
+                    "  {name} gear {gear} -> {} at {:.1} m/s, {now:.2} s",
+                    state.drive_train.gear, state.longitudinal_speed
+                );
+                gear = state.drive_train.gear;
+            }
+            if now > 0.6 && from.is_none() && state.longitudinal_speed >= 12.0 {
+                from = Some(now);
+            }
+            let Some(from) = from else { continue };
+            while let Some((speed, seconds)) = next.next_if(|m| state.longitudinal_speed >= m.0) {
+                let ours = now - from;
+                println!("{name} {speed} m/s after {ours:.2} s, the original {seconds:.2}");
+                assert!(
+                    (ours - seconds).abs() < 0.12 + 0.02 * seconds,
+                    "{name} {speed} m/s after {ours:.2} s, the original {seconds:.2}"
+                );
+            }
+        }
+        assert!(next.next().is_none(), "{name} never got there");
     }
 }

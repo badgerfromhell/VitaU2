@@ -62,12 +62,20 @@ impl TextureAnimation {
     /// which stands while the game does): the ticks to seconds in f32 at
     /// [`TICK`], times the rate, truncated, wrapped by the count.
     pub fn frame_at_ticks(&self, ticks: i64) -> u32 {
+        self.frames
+            .get(self.phase_at_ticks(ticks))
+            .copied()
+            .unwrap_or(self.base)
+    }
+
+    /// Which of [`TextureAnimation::frames`] that is.
+    pub fn phase_at_ticks(&self, ticks: i64) -> usize {
         if self.frames.is_empty() || !(self.fps > 0.0) {
-            return self.base;
+            return 0;
         }
         let seconds = ticks as f32 * TICK;
         let step = (seconds * self.fps) as i64;
-        self.frames[step.rem_euclid(self.frames.len() as i64) as usize]
+        step.rem_euclid(self.frames.len() as i64) as usize
     }
 
     /// The frame to draw `seconds` into the run.

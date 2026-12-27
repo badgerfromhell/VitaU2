@@ -20,9 +20,11 @@
 //! S is the light trails' target (`0x86F2E4`), full size in the original:
 //! each frame `0x5CBB00` fades it by `FADE` (ZERO, BLENDFACTOR) and draws
 //! the coronas into it, so the glow lingers, the blue longest, and the
-//! coronas never reach the bright pass. Here S holds the glow alone, at half
-//! size (the same sums, rounded at half size): the coronas are drawn after
-//! the bright pass has read the frame, and Light Trails is not built.
+//! coronas never reach the bright pass. Here S is half size (the same sums,
+//! rounded at half size). With Options > Display > Light Trails on it holds
+//! the coronas too and fades by the clock (`light_trails`, item 215;
+//! [`Params::timed`]); with it off, ours, the glow alone, a step of the fade
+//! a frame, the coronas drawn on the frame after the bright pass has read it.
 //!
 //! In game (`0x8654A4` = 6) the subtraction is 176 and the strength
 //! `0x7FF114`'s byte; in the front end, which here is a shop's set, 160 and
@@ -103,11 +105,15 @@ pub fn bright(colour: [f32; 3]) -> [f32; 3] {
 }
 
 /// A frame's parameters, as `nfsu2_bloom_run` takes them: the subtraction,
-/// the strength, the fade's three channels and the bright pass's offset.
+/// the strength's three channels (the strength times the gain), the fade's
+/// three and the bright pass's offset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
     pub subtract: f32,
     pub strength: f32,
+    /// What the strength is scaled by for the frame's length, 1 for the
+    /// original's step a frame.
+    pub gain: [f32; 3],
     pub fade: [f32; 3],
     /// `OverBrightOffset`, the cutoff's byte over 255 times 0.5.
     pub offset: f32,
@@ -122,6 +128,7 @@ impl Params {
         Self {
             subtract: f32::from(SUBTRACT[place]) / 255.0,
             strength: (f32::from(STRENGTH[place]) / 255.0 * strength).max(0.0),
+            gain: [1.0; 3],
             fade: if afterglow {
                 FADE.map(|channel| f32::from(channel) / 255.0)
             } else {
@@ -142,10 +149,20 @@ impl Params {
         self
     }
 
-    pub fn to_array(self) -> [f32; 6] {
+    /// The fade and the glow's gain by the frame's length
+    /// (`light_trails::Rates`), in place of a step a frame.
+    pub fn timed(mut self, fade: [f32; 3], gain: [f32; 3]) -> Self {
+        self.fade = fade;
+        self.gain = gain;
+        self
+    }
+
+    pub fn to_array(self) -> [f32; 8] {
         [
             self.subtract,
-            self.strength,
+            self.strength * self.gain[0],
+            self.strength * self.gain[1],
+            self.strength * self.gain[2],
             self.fade[0],
             self.fade[1],
             self.fade[2],
@@ -156,7 +173,7 @@ impl Params {
     /// What S settles at for a glow `a` held still, channel by channel: `a
     /// strength / (1 - fade)`.
     pub fn steady(self, a: f32) -> [f32; 3] {
-        self.fade.map(|fade| a * self.strength / (1.0 - fade))
+        std::array::from_fn(|k| a * self.strength * self.gain[k] / (1.0 - self.fade[k]))
     }
 }
 
@@ -218,10 +235,20 @@ mod tests {
         // `0x5BC180`'s: at rest 22 at the strength's scale, the cutoff 185.
         let rest = Params::new(true, 1.0, true).glow(true, 1.0, 22, 185.0 / 255.0 * 0.5);
         assert_eq!(rest.strength, 22.0 / 255.0);
-        assert_eq!(rest.to_array()[5], 185.0 / 255.0 * 0.5);
+        assert_eq!(rest.to_array()[7], 185.0 / 255.0 * 0.5);
+        assert_eq!(rest.to_array()[1..4], [22.0 / 255.0; 3]);
+        assert_eq!(rest.to_array()[4..7], rest.fade);
         let shop = Params::new(false, 1.0, true).glow(false, 1.0, 22, 0.25);
         assert_eq!((shop.strength, shop.offset), (80.0 / 255.0, 0.25));
         assert_eq!(Params::new(true, 2.0, false).strength, 340.0 / 255.0);
+        // By the clock, as bright held still at 25 frames a second as the
+        // original's step is at 60.
+        let rates = crate::light_trails::Rates::over(1.0 / 25.0, true);
+        let timed = game.timed(rates.fade, rates.gain);
+        for (timed, steady) in timed.steady(0.25).into_iter().zip(steady) {
+            assert!((timed - steady).abs() < 1.0e-5, "{timed} {steady}");
+        }
+        assert!(timed.to_array()[3] > timed.to_array()[1]);
         let across = taps(&ACROSS);
         assert_eq!(across[4], 3.0 / 480.0);
         assert_eq!(across[6], 1.0 / 6.0);

@@ -152,6 +152,17 @@ pub fn required(cat: &Catalogue, stage: i32) -> Vec<u32> {
     out
 }
 
+/// The stages' blocks holding a config (`+0x100`), bit n stage n: the
+/// career's reset gives every block its stage's (`0x500700` from
+/// `0x500190`), played or not, so stages 0 to 5 have one. It is what the
+/// status screen's hidden shops ask before a region's row (`0x4E13C0`), the
+/// stage under way's too; a stage not finished ends them.
+pub fn configured(cat: &Catalogue) -> u32 {
+    (0..BLOCKS as i32)
+        .filter(|&stage| cat.stage(stage).is_some())
+        .fold(0, |mask, stage| mask | 1 << stage)
+}
+
 /// `0x500B80`: the first record of the hash is done.
 fn complete(entries: &[Entry], hash: u32) -> bool {
     entries
@@ -343,6 +354,16 @@ impl Career {
         self
     }
 
+    /// The first wins `+0xE4` does not count, as the save keeps them
+    /// (`SaveGame::reputation_uncounted`), by stage: taken off the races the
+    /// replay counted.
+    pub fn with_uncounted(mut self, uncounted: &[u32]) -> Career {
+        for (block, &races) in self.blocks.iter_mut().zip(uncounted) {
+            block.races = block.races.saturating_sub(races);
+        }
+        self
+    }
+
     /// The career rebuilt from the races won and the mandatory missions
     /// done (N46's shoots and covers), in the order done, taken stage by
     /// stage as the original offers them, a stage's end race last; a hash
@@ -429,6 +450,30 @@ impl Career {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hidden shops' rows run to the stage under way, a race won in it
+    /// or not (`0x4E13C0`).
+    #[test]
+    fn the_stage_under_ways_hidden_shops_are_listed() {
+        let Ok(globalb) = std::fs::read("../nfsu2/GLOBAL/GLOBALB.BUN") else {
+            return;
+        };
+        let cat = Catalogue::parse(&globalb).expect("the career's tables");
+        assert_eq!(configured(&cat), 0b11_1111);
+        let regions = |completed: u32| {
+            crate::status_screen::career_rows(
+                &crate::status_screen::Snapshot::default(),
+                completed,
+                configured(&cat),
+                0,
+                &|_| String::new(),
+            )
+            .iter()
+            .filter(|row| (0..5).any(|n| row.key == crate::status_screen::field::REGION_BASE + n))
+            .count()
+        };
+        assert_eq!([0b1, 0b11, 0b111, 0b11_1111].map(regions), [1, 2, 3, 5]);
+    }
 
     const GLOBALB: &str = "../nfsu2/GLOBAL/GLOBALB.BUN";
 

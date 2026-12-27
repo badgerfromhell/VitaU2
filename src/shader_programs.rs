@@ -88,6 +88,20 @@ pub const BLOOM_FINAL: Source = Source {
     fragment: true,
 };
 
+/// The light trails' coronas (item 215, `light_trails`): into the trails'
+/// target, weighed by whether the frame has them in view
+/// (`vita_texture_bridge.c`).
+pub const TRAIL_VERTEX: Source = Source {
+    name: "trail_v",
+    text: include_str!("../shaders/trail_v.cg"),
+    fragment: false,
+};
+pub const TRAIL_FRAGMENT: Source = Source {
+    name: "trail_f",
+    text: include_str!("../shaders/trail_f.cg"),
+    fragment: true,
+};
+
 /// Motion Blur's filter and its mix over the frame (N60's layer 1,
 /// `screen_fx`), each linked with vita2d's texture vertex program.
 pub const MOTION_BLUR: Source = Source {
@@ -395,6 +409,19 @@ mod tests {
             assert!(BLOOM_FINAL.text.contains(name), "{name}");
         }
         assert!(BLOOM_FINAL.fragment);
+        assert!(
+            BLOOM_FINAL.text.contains("uMix.yzw"),
+            "the strength's three"
+        );
+        // The light trails' coronas (item 215): the world's light stream's
+        // attributes, the corona on unit 0 and the frame on unit 1.
+        for name in ["aPosition", "aTexcoord", "aLight", "wvp"] {
+            assert!(TRAIL_VERTEX.text.contains(name), "{name}");
+        }
+        for name in ["uScale", "tex", "frame", "TEXUNIT0", "TEXUNIT1"] {
+            assert!(TRAIL_FRAGMENT.text.contains(name), "{name}");
+        }
+        assert!(!TRAIL_VERTEX.fragment && TRAIL_FRAGMENT.fragment);
         // The car's one pass (A6): its four streams' attributes, its two
         // matrices, the tint, the scale and the cube on unit 1.
         for name in [
@@ -432,6 +459,8 @@ mod tests {
             DEPTH_ALPHA_VERTEX,
             DEPTH_ALPHA_FRAGMENT,
             DOF_FRAGMENT,
+            TRAIL_VERTEX,
+            TRAIL_FRAGMENT,
         ] {
             // The code alone: the comments say what they like.
             let code: String = source

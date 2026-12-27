@@ -57,7 +57,9 @@
 //! offsets; `TSWEEP_DRAWN_WALLS` gives struck traffic the port's drawn
 //! walls too, the runtime's Drawn walls Everyone, its contact the original's
 //! polygons alone without it, the default Racers only). The cook is
-//! `../vita-build/cooked-v24` and the game `../nfsu2/`, beside the checkout.
+//! the build's or, with `SWEEP_COOK=memory`, this tree's own
+//! (`racer_sweep::cooked_files`), and the game `../nfsu2/`, beside the
+//! checkout.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -623,6 +625,39 @@ struct SpotSweep {
     seconds: f32,
     off_seen: u32,
     off_at: Vec<String>,
+    /// Every car's state each frame, to the bit ([`digest`]): the same
+    /// number before and after a change that moves no car.
+    digest: u64,
+}
+
+/// `into` with each car's whole state folded in (FNV-1a).
+fn digest(into: u64, cars: &[traffic::Car]) -> u64 {
+    let mut hash = into;
+    let mut word = |value: u32| {
+        hash = (hash ^ u64::from(value)).wrapping_mul(0x0000_0100_0000_01B3);
+    };
+    for car in cars {
+        let (state, moving) = match car.state {
+            State::Idle => (0, [0.0; 3]),
+            State::Driving => (1, [0.0; 3]),
+            State::Struck { velocity, .. } => (2, velocity),
+        };
+        word(state);
+        for value in moving
+            .into_iter()
+            .chain(car.position)
+            .chain(car.axes.into_iter().flatten())
+            .chain([car.heading, car.speed, car.steer, car.place.along])
+        {
+            word(value.to_bits());
+        }
+        for value in [car.place.route, car.place.segment, car.place.lane] {
+            word(value as u32);
+        }
+        word(u32::from(car.place.forward) << 2 | u32::from(car.braking) << 1);
+        word(u32::from(car.on_road));
+    }
+    hash
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -657,6 +692,7 @@ fn sweep_spot(
     let tracker_world = crate::player_tracker::TrackerWorld {
         network: &routes.network,
         order: &order,
+        index: None,
         intersections: &routes.intersections,
         endpoints: &routes.endpoints,
         stacks: &routes.stacks,
@@ -763,6 +799,7 @@ fn sweep_spot(
     let drive_ground =
         |point: [f32; 2], ceiling: f32| world.drive.top_at(&world.triangles, point, ceiling);
     let inline: traffic::Runner<'_> = &|count, task| (0..count).for_each(task);
+    let mut state_digest = 0xCBF2_9CE4_8422_2325;
     for frame in 0..frames {
         let game = frame as f32 * DT;
         let now = (game * car_contact::TICKS_PER_SECOND) as u32;
@@ -924,6 +961,7 @@ fn sweep_spot(
             &mut sweep_world,
             inline,
         );
+        state_digest = digest(state_digest, &traffic.cars);
         for &k in &traffic.placed_now {
             watches[k].reset();
             flags[k].placed += 1;
@@ -1470,6 +1508,7 @@ fn sweep_spot(
         seconds: started.elapsed().as_secs_f32(),
         off_seen: sweep_world.off_seen.get(),
         off_at: sweep_world.off_at.take(),
+        digest: state_digest,
     })
 }
 
@@ -1515,7 +1554,7 @@ fn nearest_ahead(traffic: &Traffic, index: usize, player: [f32; 2]) -> String {
 
 fn print_spot(sweep: &SpotSweep) -> Vec<String> {
     let mut lines = vec![format!(
-        "== {}: {:.1} shown on average, placed {} failed {} parked {} struck {} stopped {}, {:.1} s on the host ==",
+        "== {}: {:.1} shown on average, placed {} failed {} parked {} struck {} stopped {}, {:.1} s on the host, digest {:016x} ==",
         sweep.label,
         sweep.shown,
         sweep.tally.placed,
@@ -1523,7 +1562,8 @@ fn print_spot(sweep: &SpotSweep) -> Vec<String> {
         sweep.tally.parked,
         sweep.tally.struck,
         sweep.tally.stopped,
-        sweep.seconds
+        sweep.seconds,
+        sweep.digest
     )];
     for place in &sweep.off_at {
         lines.push(format!("  off every polygon: {place}"));

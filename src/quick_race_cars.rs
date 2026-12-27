@@ -38,7 +38,8 @@
 //! preset of its name, available only while its type 6 cheat code is on
 //! (`0x529F70` through `0x579D70`, `cheat_codes`), so with none on their
 //! category is skipped as the original skips an empty one. Quick
-//! Race's own BUTTON1 Customize (`0x83898C` 2) is not built. The profile's
+//! Race's own BUTTON1 Customize (`0x83898C` 2) is `front_end_menu`'s, whose
+//! category cycle is [`step_customize_category`]. The profile's
 //! ask byte is Options > Player > Ask for Transmission (`0x83AA6A`, On on a
 //! new profile, `0x5025B0`).
 

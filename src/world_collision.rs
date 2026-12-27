@@ -8,9 +8,6 @@ const COLLISION_GRID: u32 = 0x0003_4137;
 
 const POLYGON_SIZE: usize = 0x20;
 
-/// The original's solid walls: flags byte `0x12`, surface 20 (`SOLID_WALL`).
-pub const SOLID_WALL_FLAGS: u16 = 0x1214;
-
 /// How the 24 bytes of vertex data in a 0x34134 polygon are arranged.
 ///
 /// A polygon is 32 bytes: eight of surface/flags/material/unknown and then
@@ -76,8 +73,7 @@ impl CollisionPolygon {
     /// 12,049 grouped polygons carry 0x0200, so this drops every race
     /// barrier; it also drops 27,438 of group 0 the original always takes:
     /// the fences (`original_barriers` stands them again), the kerb lines
-    /// `0x1214` and the lamp posts' prisms `0x121A`, which the cook's own
-    /// walls stand in for.
+    /// `0x1214` and the lamp posts' prisms `0x121A`.
     ///
     /// *Corrected the same day, later*: with the heights decoded as
     /// `0x5D2CC0` decodes them, the "kerb lines" are the original's solid
@@ -114,8 +110,18 @@ impl CollisionPolygon {
     /// record 276's stone wall under the freeway (item 106): a terrain face
     /// with ground on one side only, and one of these along it from -1.1 m
     /// to 3.3 m.
+    ///
+    /// *2026-12-25*: and every other wall of its kind the original always
+    /// stands: flags `0x02` without the fence's `0x04`, group 0, whatever
+    /// surface it is of. Beside the solid walls those are the posts: the
+    /// street lights', the gas pumps' and the traffic lights' prisms
+    /// (surface 26, `0x121A`), the park lamps, palms and planters
+    /// (`0x1200`), the cement and construction trucks (`0x121C`) and a few
+    /// faces of terrain (`0x1201`), 370 posts in Bayview. The drawn world's
+    /// walls stood in for 298 of them until those walls were switched off
+    /// for every car (2026-12-11), and then no car met one.
     pub fn supplies_free_roam_chassis_wall(&self) -> bool {
-        self.flags == SOLID_WALL_FLAGS && self.surface & 0xFF == 0
+        self.flags & 0x0600 == 0x0200 && self.surface & 0xFF == 0
     }
 }
 
@@ -354,6 +360,38 @@ mod tests {
         assert!(!polygon.visible_in_free_roam());
         polygon.flags = 0x1001;
         assert!(polygon.visible_in_free_roam());
+    }
+
+    /// The walls taken as they stand: the solid walls and the posts of every
+    /// surface, not the fences (`original_barriers` lays those), a race's
+    /// barriers, the partitions' skirts or the ground.
+    #[test]
+    fn the_solid_walls_and_the_posts_are_chassis_walls() {
+        let polygon = |surface: u16, flags: u16| CollisionPolygon {
+            surface,
+            flags,
+            material: 0,
+            unknown: 0,
+            vertices: [[0.0; 3]; 4],
+        };
+        for flags in [0x1214, 0x121A, 0x1200, 0x121C, 0x1201, 0x1211, 0x1217] {
+            assert!(
+                polygon(0x2100, flags).supplies_free_roam_chassis_wall(),
+                "{flags:#06x}"
+            );
+        }
+        for (surface, flags) in [
+            (0, 0x1614),
+            (0, 0x161A),
+            (7, 0x1214),
+            (0, 0x0801),
+            (0, 0x1001),
+        ] {
+            assert!(
+                !polygon(surface, flags).supplies_free_roam_chassis_wall(),
+                "{surface} {flags:#06x}"
+            );
+        }
     }
 
     #[test]

@@ -11,7 +11,8 @@
 //! Reward:") and the amount, its `Cash_Animate` script restarted from 0
 //! (`0x51CF70(.., 1)`, 2700 ms: in, a bounce, held, up and out), and the
 //! pending cleared; while it is hidden the pending is kept for the first
-//! visible update. A tip pays with neither (`0x532D40`).
+//! visible update. A tip pays with neither (`0x532D40`). As the line's
+//! script ends it sends the bank's figure its `Flash`, 300 ms.
 //!
 //! **Ours**: the object is drawn only while its script runs (the original
 //! keeps it at alpha 0 after), and not the package's load-time pass of
@@ -22,6 +23,9 @@ pub const OBJECT: u32 = 0x192F_96D9;
 /// `CASH_ANIMATE` (`0x790970`), and its length.
 pub const SCRIPT: u32 = 0x6287_657C;
 pub const SCRIPT_MS: f32 = 2700.0;
+/// `FLASH`, `CASH_DATA`'s own, and its length.
+pub const FLASH: u32 = 0x02C8_56ED;
+pub const FLASH_MS: f32 = 300.0;
 /// `HUD_GETAWAY_CASH` (`0x4A9F57`), English "Bank Reward:".
 pub const LABEL: u32 = 0x5D10_F6AF;
 /// `0x790980`.
@@ -59,6 +63,14 @@ impl CashHud {
         let ms = ((now - start) * 1000.0).max(0.0);
         (ms < SCRIPT_MS).then_some((text.as_str(), ms))
     }
+
+    /// The bank's figure's [`FLASH`], ms into it: it starts as the line's
+    /// script ends.
+    pub fn flash(&self, now: f32) -> Option<f32> {
+        let (_, start) = self.shown.as_ref()?;
+        let ms = (now - start) * 1000.0 - SCRIPT_MS;
+        (0.0..FLASH_MS).contains(&ms).then_some(ms)
+    }
 }
 
 #[cfg(test)]
@@ -88,6 +100,10 @@ mod tests {
         let (_, ms) = hidden.change(21.35).unwrap();
         assert!((ms - 1350.0).abs() < 0.5);
         assert_eq!(hidden.change(22.7), None);
+        // The bank's figure flashes as the line ends.
+        assert_eq!(hidden.flash(21.35), None);
+        assert!((hidden.flash(22.8).unwrap() - 100.0).abs() < 0.5);
+        assert_eq!(hidden.flash(23.1), None);
         // A second pickup while it runs: from 0 with the new text.
         hidden.collect(1_234_567);
         assert!(hidden.update(true, 21.5, LABEL_EN));

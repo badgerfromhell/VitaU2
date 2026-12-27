@@ -583,6 +583,48 @@ impl Bank {
         self.patches.iter().flatten().count()
     }
 
+    /// Patch `id` as a voice plays it from its start: its samples, then
+    /// `round` more past the loop's end if it has one, and whether the data
+    /// ran out before its count (`soundsweep`).
+    #[allow(dead_code)]
+    pub fn decoded(&self, id: usize, round: usize) -> Option<(Vec<i16>, bool)> {
+        let patch = self.patch(id)?;
+        let whole = patch.looped.map_or(patch.count, |looped| looped.end + 1);
+        let want = whole + patch.looped.map_or(0, |_| round);
+        let Some(mut cursor) = Cursor::new(&self.bytes, patch) else {
+            return Some((Vec::new(), true));
+        };
+        let mut samples = vec![cursor.sample()];
+        while samples.len() < want && cursor.advance(&self.bytes, patch, false) {
+            samples.push(cursor.sample());
+        }
+        let short = samples.len() < want;
+        Some((samples, short))
+    }
+
+    /// The patches entry `entry`'s voices can start: each voice block's
+    /// list, `(kind, patch)` a row (`soundsweep`).
+    #[allow(dead_code)]
+    pub fn entry_patches(&self, entry: usize) -> Vec<i32> {
+        let Some(e) = self.entries.get(entry) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for op in &e.ops {
+            let Op::Call { import: 27, block } = *op else {
+                continue;
+            };
+            let list = self.i32((e.image as i64 + BASE + i64::from(block) + 4) as usize);
+            let list = list as u32 as usize;
+            for row in 0..self.i32(list).clamp(0, 256) as usize {
+                ids.push(self.i32(list + 8 + 12 * row));
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// The bank file's bytes held.
     pub fn bytes(&self) -> usize {
         self.bytes.len()
@@ -1675,6 +1717,12 @@ impl Instance {
         1
     }
 
+    /// The patches its voices play now (`soundsweep`).
+    #[allow(dead_code)]
+    pub fn patches(&self) -> impl Iterator<Item = usize> + '_ {
+        self.voices.iter().flatten().map(|voice| voice.patch)
+    }
+
     /// The instance's voices over one tick, added into `out` (stereo pairs).
     pub fn mix(&mut self, bank: &Bank, out: &mut [f32]) {
         let mut block = Vec::new();
@@ -1992,6 +2040,11 @@ pub struct Mixer {
     /// [`RETIRED_KEPT`]: each an allocation on the sound thread.
     pub kept_misses: u32,
     streams: Vec<Streaming>,
+    /// The handle whose streams are a source of their own ([`Mixer::
+    /// mix_apart`]), 0 for none, with its hold and its last outputs.
+    apart: u32,
+    apart_hold: crate::engine_audio::Hold,
+    apart_carry: [f32; 2],
     /// The soundtrack's tap and where the mixer is in it: a source of the
     /// one sum of its own, pulled by [`Mixer::mix_music`] whatever this
     /// mixer's hold.
@@ -2001,6 +2054,8 @@ pub struct Mixer {
     )>,
     /// The music's tick before it joins the sum, for its own peak.
     music_scratch: Vec<f32>,
+    /// The streams set apart, the same way.
+    apart_scratch: Vec<f32>,
     seed: u32,
     /// The tick's f32 sum, stereo pairs (MIX G8, the original's one f32
     /// sum a speaker, `0x7292BC`..`0x729573`).
@@ -2012,6 +2067,8 @@ pub struct Mixer {
     pub levels: [f32; LEVEL_SLOTS],
     /// Starts refused (no bank, no entry).
     pub refused: u32,
+    /// The last of them, its bank slot and event (ours, for the log).
+    refused_last: Option<(usize, u16)>,
     /// The bus held and let go, a fade at each edge (item 139).
     pub hold: crate::engine_audio::Hold,
     /// The original's 64 voices (N81, `voice_pool`): every bank voice and
@@ -2102,11 +2159,16 @@ impl Mixer {
             streams: Vec::with_capacity(STREAMS_KEPT),
             music: None,
             music_scratch: Vec::with_capacity(2 * TICK_FRAMES),
+            apart_scratch: Vec::with_capacity(2 * TICK_FRAMES),
+            apart: 0,
+            apart_hold: crate::engine_audio::Hold::default(),
+            apart_carry: [0.0; 2],
             seed: 0,
             scratch: Vec::with_capacity(2 * TICK_FRAMES),
             block: Vec::with_capacity(TICK_FRAMES),
             levels: [1.0; LEVEL_SLOTS],
             refused: 0,
+            refused_last: None,
             hold: crate::engine_audio::Hold::default(),
             pool: crate::voice_pool::Pool::default(),
             music_slot: None,
@@ -2146,12 +2208,15 @@ impl Mixer {
                 payload,
             } => {
                 self.retire(|h, _| h == handle);
+                let refused = self.refused;
                 let Some(bank) = self.banks.get(slot).and_then(Option::as_ref) else {
                     self.refused += 1;
+                    self.refused_last = Some((slot, event));
                     return;
                 };
                 let Some(entry) = bank.entry(event) else {
                     self.refused += 1;
+                    self.refused_last = Some((slot, event));
                     return;
                 };
                 self.seed = self
@@ -2178,6 +2243,9 @@ impl Mixer {
                             None => self.refused += 1,
                         }
                     }
+                }
+                if self.refused != refused {
+                    self.refused_last = Some((slot, event));
                 }
             }
             Command::Update { handle, payload } => {
@@ -2313,8 +2381,13 @@ impl Mixer {
     /// output carried and its samples back to the game.
     fn end_stream(&mut self, index: usize) {
         let stream = self.streams.remove(index);
-        self.carry[0] += stream.last;
-        self.carry[1] += stream.last;
+        let carry = if self.is_apart(stream.handle) {
+            &mut self.apart_carry
+        } else {
+            &mut self.carry
+        };
+        carry[0] += stream.last;
+        carry[1] += stream.last;
         hand_back(
             &mut self.retired,
             &mut self.kept_misses,
@@ -2380,6 +2453,15 @@ impl Mixer {
 
     pub fn instances(&self) -> usize {
         self.instances.len()
+    }
+
+    /// Each running instance: its handle, its bank's slot, its entry there
+    /// and itself (`soundsweep`).
+    #[allow(dead_code)]
+    pub fn playing(&self) -> impl Iterator<Item = (u32, usize, usize, &Instance)> + '_ {
+        self.instances
+            .iter()
+            .map(|(handle, slot, instance)| (*handle, *slot, instance.entry, instance))
     }
 
     /// Voices sounding, a stream one.
@@ -2557,7 +2639,7 @@ impl Mixer {
         });
         let mut index = 0;
         while index < self.streams.len() {
-            if self.streams[index].mix(&mut scratch) {
+            if self.is_apart(self.streams[index].handle) || self.streams[index].mix(&mut scratch) {
                 index += 1;
             } else {
                 self.end_stream(index);
@@ -2595,6 +2677,42 @@ impl Mixer {
             .fold(0.0f32, |most, sample| most.max(sample.abs()));
         self.scratch = scratch;
         self.block = block;
+    }
+
+    fn is_apart(&self, handle: u32) -> bool {
+        self.apart != 0 && handle == self.apart
+    }
+
+    /// The streams of the handle set apart ([`SoundBus::hold_apart`]) added
+    /// into `out` at `volume`, under a hold of their own: the career's
+    /// speech, which the original pauses in one menu and not with the world
+    /// (`0x4810F0`, `music_runtime::Overlay::holds_speech`). Their voices
+    /// stay in the pool with the rest.
+    pub fn mix_apart(&mut self, out: &mut [f32], volume: f32, held: bool) {
+        let silent =
+            self.apart_carry == [0.0; 2] && !self.streams.iter().any(|s| self.is_apart(s.handle));
+        if silent || !self.apart_hold.renders(held) {
+            self.apart_hold.finish_f32(held, &mut [], 2);
+            return;
+        }
+        let mut speech = std::mem::take(&mut self.apart_scratch);
+        speech.clear();
+        speech.resize(out.len(), 0.0);
+        declick(&mut self.apart_carry, &mut speech);
+        let mut index = 0;
+        while index < self.streams.len() {
+            if !self.is_apart(self.streams[index].handle) || self.streams[index].mix(&mut speech) {
+                index += 1;
+            } else {
+                self.end_stream(index);
+            }
+        }
+        self.apart_hold.finish_f32(held, &mut [&mut speech[..]], 2);
+        let volume = volume.max(0.0);
+        for (total, value) in out.iter_mut().zip(&speech) {
+            *total += value * volume;
+        }
+        self.apart_scratch = speech;
     }
 
     /// The soundtrack's tick added into `out`, the one sum's stereo pairs
@@ -2665,8 +2783,140 @@ pub fn saturate(mixed: &[f32], volume: f32, out: &mut [i16]) {
     }
 }
 
+/// The most a sample of the sum may be after [`Limiter::run`]: one under
+/// the 16 bits' end, so a held peak is not counted as clipped.
+pub const LIMIT: f32 = 32766.0;
+/// The frames a gain falls over ahead of a peak it can see in its tick:
+/// 1 ms at [`OUTPUT_RATE`].
+const LIMIT_ATTACK_FRAMES: f32 = 48.0;
+/// The frames a gain takes back to 1 from 0: 0.2 s.
+const LIMIT_RELEASE_FRAMES: f32 = 9600.0;
+
+/// The sum's hold under full scale (ours, items 91 and 144; runs 0461 to
+/// 0475: 2 to 1,251 samples a window past the 16 bits at the race starts,
+/// to +5.3 dBFS, heard). The original saturates its sum and so does the
+/// port ([`saturate`]); this turns the sum down for the moment it would
+/// pass [`LIMIT`], both sides alike, and leaves every sample of a sum that
+/// stays under it as it was, bit for bit. The gain falls over a
+/// millisecond ahead of a peak in the same tick and comes back over 0.2 s
+/// at most.
+pub struct Limiter {
+    /// The gain the last tick ended at.
+    gain: f32,
+    /// The tick's gain a frame, kept so the sound thread allocates nothing.
+    need: Vec<f32>,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Limiter {
+            gain: 1.0,
+            need: Vec::with_capacity(TICK_FRAMES),
+        }
+    }
+}
+
+impl Limiter {
+    /// One tick of stereo pairs held under [`LIMIT`]: the frames turned
+    /// down and the least gain among them (1 with none).
+    pub fn run(&mut self, mixed: &mut [f32]) -> (u32, f32) {
+        let peak = mixed
+            .iter()
+            .fold(0.0f32, |most, sample| most.max(sample.abs()));
+        if peak <= LIMIT && self.gain >= 1.0 {
+            return (0, 1.0);
+        }
+        self.need.clear();
+        self.need.extend(mixed.chunks_exact(2).map(|pair| {
+            let most = pair[0].abs().max(pair[1].abs());
+            if most > LIMIT {
+                LIMIT / most
+            } else {
+                1.0
+            }
+        }));
+        // The fall ahead of each peak, from the tick's end back.
+        let attack = 1.0 / LIMIT_ATTACK_FRAMES;
+        for at in (0..self.need.len().saturating_sub(1)).rev() {
+            self.need[at] = self.need[at].min(self.need[at + 1] + attack);
+        }
+        let release = 1.0 / LIMIT_RELEASE_FRAMES;
+        let mut gain = self.gain;
+        let (mut limited, mut least) = (0u32, 1.0f32);
+        for (pair, need) in mixed.chunks_exact_mut(2).zip(self.need.iter()) {
+            gain = (gain + release).min(1.0).min(*need);
+            if gain < 1.0 {
+                pair[0] *= gain;
+                pair[1] *= gain;
+                limited += 1;
+                least = least.min(gain);
+            }
+        }
+        self.gain = gain;
+        (limited, least)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A sum under full scale leaves the limiter as it came, and a sum past
+    /// it comes out under the 16 bits' end with no sample clipped.
+    #[test]
+    fn the_limiter_holds_the_sum_under_full_scale() {
+        let mut limiter = super::Limiter::default();
+        let quiet: Vec<f32> = (0..1920)
+            .map(|at| ((at as f32) * 0.37).sin() * 32766.0)
+            .collect();
+        let mut mixed = quiet.clone();
+        assert_eq!(limiter.run(&mut mixed), (0, 1.0));
+        assert!(mixed
+            .iter()
+            .zip(&quiet)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        // +5.3 dBFS, run 0465's peak, for 2 ms in the tick's middle.
+        let mut loud = quiet.clone();
+        for sample in &mut loud[900..1092] {
+            *sample = if *sample < 0.0 { -60_300.0 } else { 60_300.0 };
+        }
+        let (limited, least) = limiter.run(&mut loud);
+        assert!(
+            limited >= 96 && least < 0.55 && least > 0.54,
+            "{limited} {least}"
+        );
+        let mut out = vec![0i16; loud.len()];
+        super::saturate(&loud, 1.0, &mut out);
+        assert!(out.iter().all(|&s| s != i16::MAX && s != i16::MIN));
+        assert!(loud.iter().all(|s| s.abs() <= super::LIMIT + 0.01));
+        // The frames well before the peak are untouched: the fall is the
+        // last millisecond's.
+        assert!(loud[..700].iter().zip(&quiet).all(|(a, b)| a == b));
+    }
+
+    /// The gain comes back to 1 within 0.2 s and the sum is then its own
+    /// again, bit for bit.
+    #[test]
+    fn the_limiter_lets_go() {
+        let mut limiter = super::Limiter::default();
+        let mut loud = vec![65_532.0f32; 1920];
+        let (_, least) = limiter.run(&mut loud);
+        assert!((least - 0.5).abs() < 1e-4);
+        let quiet = vec![1000.0f32; 1920];
+        let mut ticks = 0;
+        loop {
+            let mut mixed = quiet.clone();
+            let (limited, _) = limiter.run(&mut mixed);
+            ticks += 1;
+            if limited == 0 {
+                assert!(mixed.iter().all(|&s| s == 1000.0));
+                break;
+            }
+            assert!(mixed.iter().all(|&s| s <= 1000.0 && s >= 499.0));
+        }
+        // Half the way back: 4,800 frames, five ticks of 960, and the sixth
+        // untouched.
+        assert_eq!(ticks, 6);
+    }
+
     /// Audio Mode's Mono: each pair the mean of its two, a side's sound at
     /// half on both.
     #[test]
@@ -2756,6 +3006,27 @@ mod tests {
         assert_eq!(Holders::default().line(), "-");
     }
 
+    /// A start with no bank to play from is named in the line by its slot
+    /// and its event, not only counted.
+    #[test]
+    fn a_refused_start_is_named() {
+        let output = Output::new(crate::engine_audio::VOLUME_MAX);
+        let mut sum = Sum::default();
+        let mut out = vec![0i16; 2 * TICK_FRAMES];
+        output.tick(&mut sum, &mut out);
+        assert!(!output.report_line(None).contains("last refused"));
+        output.effects.send(&mut vec![Command::Start {
+            handle: 1,
+            slot: 13,
+            event: 0x2D15,
+            payload: Payload::new(&[0]),
+        }]);
+        output.tick(&mut sum, &mut out);
+        let line = output.report_line(None);
+        assert!(line.contains(" refused 1 "), "{line}");
+        assert!(line.contains("  last refused s13:0x2D15"), "{line}");
+    }
+
     /// MIX G5, G7: the one line keeps the bus's older fields where they
     /// were, the sound thread's timing in them, and adds each source's
     /// render: the effects', the front end's and the engine's.
@@ -2784,7 +3055,9 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.ends_with("  engine none  kept misses 0 front end 0  holders -"),
+            line.ends_with(
+                "  engine none  kept misses 0 front end 0  holders -  limited 0 frames least gain 0.0 dB"
+            ),
             "{line}"
         );
         output.tick(&mut sum, &mut out);
@@ -2795,7 +3068,7 @@ mod tests {
         assert!(line.contains("  engine render mean 3.00 ms p99 "), "{line}");
         assert!(
             line.ends_with(
-                "racers 3 lock misses 1 ring dry 0 least ahead -  kept misses 0 front end 0  holders -"
+                "racers 3 lock misses 1 ring dry 0 least ahead -  kept misses 0 front end 0  holders -  limited 0 frames least gain 0.0 dB"
             ),
             "{line}"
         );
@@ -2819,7 +3092,7 @@ mod tests {
 
     /// MIX G7: the sources summed in f32 and clamped once (`0x72CAC7`): the
     /// engine and the effects at 0.6 of full scale each, in phase, hold
-    /// 32,767 and never wrap; the engine past full scale against the effects
+    /// under 32,767 and never wrap; the engine past full scale against the effects
     /// in opposition comes back in range, which a clip a source (each port
     /// clipped alone, until 2026-10-21) could not give.
     #[test]
@@ -2840,7 +3113,14 @@ mod tests {
         };
         let (out, want) = run(side, level);
         assert!(want > 1.19 * 32_767.0, "{want}");
-        assert!(out.iter().all(|&s| s == i16::MAX));
+        // Past full scale the sum is held just under it, never wrapped and
+        // never at the 16 bits' end (the limiter, 2026-12-27; until then
+        // every sample was 32,767).
+        assert!(
+            out.iter().all(|&s| s == 32_766 || s == 32_765),
+            "{}",
+            out[0]
+        );
         let (out, want) = run(2.0 * side, -level);
         assert!((want - side).abs() < 1.0, "{want}");
         assert!(
@@ -2881,6 +3161,68 @@ mod tests {
         output.effects.set_paused(false);
         output.tick(&mut sum, &mut out);
         assert_eq!((out[0], out[last]), (front, both), "and back in");
+    }
+
+    /// The career's line set apart plays on while the world is held, at its
+    /// level and with no edge, and ends there: a shop's notice was held
+    /// under the shop until it was left or the next one cut it. Its own hold
+    /// (the pause menu's) fades it out and keeps its place, and a cut under
+    /// it leaves nothing for later.
+    #[test]
+    fn a_line_set_apart_plays_through_a_held_world() {
+        let output = Output::new(crate::engine_audio::VOLUME_MAX);
+        let mut sum = Sum::default();
+        let line = |ticks: usize| Command::Stream {
+            handle: 7,
+            samples: std::sync::Arc::new(vec![5_000i16; ticks * TICK_FRAMES]),
+            rate: OUTPUT_RATE,
+            level: 1.0,
+        };
+        output.effects.hold_apart(7, false);
+        output.effects.send(&mut vec![steady(1, 10_000), line(20)]);
+        let speech = crate::engine_audio::clip(centred(5_000));
+        let both = crate::engine_audio::clip(centred(5_000) + centred(10_000));
+        let last = 2 * TICK_FRAMES - 1;
+        let mut out = vec![0i16; 2 * TICK_FRAMES];
+        output.tick(&mut sum, &mut out);
+        assert_eq!((out[0], out[last]), (both, both));
+        output.effects.set_paused(true);
+        output.tick(&mut sum, &mut out);
+        assert_eq!((out[0], out[last]), (both, speech), "the world fades out");
+        for _ in 0..5 {
+            output.tick(&mut sum, &mut out);
+            assert!(out.iter().all(|&s| s == speech), "{:?}", &out[..4]);
+        }
+        let left = output.effects.stream_left(7).unwrap();
+        assert!((left - 13.0 * 0.02).abs() < 1e-3, "{left}");
+        // The pause menu's hold: faded out, its place kept, and back.
+        output.effects.hold_apart(7, true);
+        output.tick(&mut sum, &mut out);
+        assert_eq!((out[0], out[last]), (speech, 0));
+        let left = output.effects.stream_left(7);
+        output.tick(&mut sum, &mut out);
+        assert!(out.iter().all(|&s| s == 0));
+        assert_eq!(output.effects.stream_left(7), left);
+        output.effects.hold_apart(7, false);
+        output.tick(&mut sum, &mut out);
+        assert_eq!((out[0], out[last]), (0, speech));
+        // It ends with the world still held.
+        for _ in 0..20 {
+            output.tick(&mut sum, &mut out);
+        }
+        assert!(!output.effects.is_alive(7) && output.effects.is_alive(1));
+        // Cut under the hold: its last output's declick there, no click as
+        // the world comes back.
+        output.effects.send(&mut vec![line(20)]);
+        output.tick(&mut sum, &mut out);
+        output.effects.send(&mut vec![Command::Kill { handle: 7 }]);
+        output.tick(&mut sum, &mut out);
+        assert!(out[0] > 0 && out[last] == 0);
+        output.tick(&mut sum, &mut out);
+        assert!(out.iter().all(|&s| s == 0));
+        output.effects.set_paused(false);
+        output.tick(&mut sum, &mut out);
+        assert_eq!(out[0], 0);
     }
 
     /// MIX G7: the soundtrack is a source of its own with its own hold, the
@@ -3929,13 +4271,18 @@ pub struct SoundBus {
     /// Each stream's handle and seconds to go at the last tick.
     stream_left: std::sync::Mutex<Vec<(u32, f32)>>,
     paused: std::sync::atomic::AtomicBool,
+    /// The handle whose streams [`SoundBus::paused`] does not hold, and
+    /// their own hold ([`SoundBus::hold_apart`]).
+    apart: std::sync::atomic::AtomicU32,
+    apart_held: std::sync::atomic::AtomicBool,
     volume: std::sync::atomic::AtomicI32,
     /// Each slot's level (item 91), as `f32` bits; 0 reads as not set.
     levels: [std::sync::atomic::AtomicU32; LEVEL_SLOTS],
     /// Instances, voices sounding, starts refused, ticks run; the pool's
     /// most slots in use since the log took it, groups stolen and requests
     /// it refused (N81); the kept pool's misses (the push's group 34).
-    pub stats: [std::sync::atomic::AtomicU32; 8],
+    /// The last start refused, `slot + 1 << 16 | event`, 0 for none.
+    pub stats: [std::sync::atomic::AtomicU32; 9],
     /// What the mixer let go of, swapped in whole by the sound thread when
     /// this is empty and freed by the game ([`SoundBus::sweep`]).
     retired: std::sync::Mutex<Vec<Retired>>,
@@ -4050,6 +4397,14 @@ impl SoundBus {
             .store(paused, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The streams of `handle` held or let go by themselves, whatever holds
+    /// the rest of the bus.
+    pub fn hold_apart(&self, handle: u32, held: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.apart_held.store(held, Relaxed);
+        self.apart.store(handle, Relaxed);
+    }
+
     pub fn paused(&self) -> bool {
         self.paused.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -4100,6 +4455,7 @@ impl SoundBus {
         }
         mixer.commands = commands;
         mixer.levels = self.levels();
+        mixer.apart = self.apart.load(std::sync::atomic::Ordering::Relaxed);
         // Held, the instances stand where they are: one tick fades out and
         // silence follows; let go, they play on from there, faded in.
         let rendered = mixer.hold.renders(held);
@@ -4115,6 +4471,9 @@ impl SoundBus {
         } else {
             mixer.hold.finish_f32(held, &mut [], 2);
         }
+        let volume = self.volume() as f32 / crate::engine_audio::VOLUME_MAX as f32;
+        let apart_held = self.apart_held.load(std::sync::atomic::Ordering::Relaxed);
+        mixer.mix_apart(sum, volume, apart_held);
         mixer.handles_into();
         self.set_alive(&mixer.handles_buf);
         mixer.streams_left_into();
@@ -4140,6 +4499,10 @@ impl SoundBus {
         self.stats[5].store(mixer.pool.stolen, Relaxed);
         self.stats[6].store(mixer.pool.refused, Relaxed);
         self.stats[7].store(mixer.kept_misses, Relaxed);
+        let last = mixer.refused_last.map_or(0, |(slot, event)| {
+            (slot as u32 + 1) << 16 | u32::from(event)
+        });
+        self.stats[8].store(last, Relaxed);
         self.steals
             .fetch_add(mixer.pool.stolen.wrapping_sub(mixer.stolen_seen), Relaxed);
         mixer.stolen_seen = mixer.pool.stolen;
@@ -4183,8 +4546,16 @@ impl SoundBus {
         use std::sync::atomic::Ordering::Relaxed;
         let stat = |k: usize| self.stats[k].load(Relaxed);
         let steals = self.steals.swap(0, Relaxed);
+        let last = match stat(8) {
+            0 => String::new(),
+            last => format!(
+                "  last refused s{}:{:#06X}",
+                (last >> 16) - 1,
+                last & 0xFFFF
+            ),
+        };
         format!(
-            "instances {} voices {} refused {} ticks {}  pool peak {} of {} stolen {} refused {}  worst gap {:.1} ms render {:.1} ms late {} clipped {}  {} voices at peak {} steals {}",
+            "instances {} voices {} refused {} ticks {}  pool peak {} of {} stolen {} refused {}  worst gap {:.1} ms render {:.1} ms late {} clipped {}  {} voices at peak {} steals {}{last}",
             stat(0),
             stat(1),
             stat(2),
@@ -4420,6 +4791,8 @@ impl EnginePuller {
 /// BGM port, which the Vita mutes for the owner's own music), each clipped
 /// alone, and the Vita's mixer summed them, that sum's clipping never
 /// measured.
+/// Since 2026-12-27 the sum is turned down for the moment it would pass
+/// full scale ([`Limiter`], ours): a sum under it is the original's.
 pub struct Output {
     /// The car's and the world's sounds; the soundtrack's tap comes on its
     /// commands.
@@ -4435,6 +4808,9 @@ pub struct Output {
     /// The soundtrack's pulls as a source's (MIX G5, G7): its render and
     /// its peak before the sum.
     pub music_timing: crate::engine_audio::Timing,
+    /// The window's frames the limiter turned down and its least gain in
+    /// thousandths ([`Limiter`]).
+    limited: [std::sync::atomic::AtomicU32; 2],
 }
 
 /// What the sound thread keeps from tick to tick for the [`Output`].
@@ -4446,6 +4822,8 @@ pub struct Sum {
     mixed: Vec<f32>,
     /// When the last tick started, for the timing (item 91).
     ticked: Option<std::time::Instant>,
+    /// The sum's hold under full scale.
+    limiter: Limiter,
 }
 
 impl Default for Sum {
@@ -4475,6 +4853,7 @@ impl Sum {
             engine: EnginePuller::default(),
             mixed: Vec::with_capacity(2 * TICK_FRAMES),
             ticked: None,
+            limiter: Limiter::default(),
         }
     }
 
@@ -4482,6 +4861,12 @@ impl Sum {
     /// in (N81).
     pub fn effects(&self) -> &Mixer {
         &self.effects
+    }
+
+    /// The same, to change (`soundsweep`).
+    #[allow(dead_code)]
+    pub fn effects_mut(&mut self) -> &mut Mixer {
+        &mut self.effects
     }
 }
 
@@ -4498,6 +4883,10 @@ impl Output {
             running: AtomicBool::new(true),
             timing: crate::engine_audio::Timing::default(),
             music_timing: crate::engine_audio::Timing::default(),
+            limited: [
+                std::sync::atomic::AtomicU32::new(0),
+                std::sync::atomic::AtomicU32::new(1000),
+            ],
         })
     }
 
@@ -4564,6 +4953,13 @@ impl Output {
         let peak = mixed
             .iter()
             .fold(0.0f32, |most, sample| most.max(sample.abs()));
+        // Held under full scale for the moment it would pass it (ours).
+        let (limited, least) = sum.limiter.run(&mut mixed);
+        if limited > 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.limited[0].fetch_add(limited, Relaxed);
+            self.limited[1].fetch_min((least * 1000.0) as u32, Relaxed);
+        }
         saturate(&mixed, 1.0, out);
         sum.mixed = mixed;
         self.timing.peak(peak, voices);
@@ -4632,6 +5028,14 @@ impl Output {
         );
         // The pool's holders at the window's peak (the push's group 54).
         let _ = write!(line, "  holders {}", holders.line());
+        // The limiter's window (ours), after every older field.
+        let frames = self.limited[0].swap(0, Relaxed);
+        let least = self.limited[1].swap(1000, Relaxed).max(1) as f32 / 1000.0;
+        let _ = write!(
+            line,
+            "  limited {frames} frames least gain {:.1} dB",
+            20.0 * least.log10()
+        );
         line
     }
 }

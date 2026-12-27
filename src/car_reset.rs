@@ -676,15 +676,15 @@ pub fn within(p: [f32; 3], t: &[[f32; 3]; 3], radius: f32) -> bool {
 /// default, only the original's polygons, all the original's tests know,
 /// so a reset is never refused or moved by a wall the car drives through.
 /// The runtime to v87 tested every wall whatever the setting.
-pub struct GridWalls<'a> {
+pub struct GridWalls<'a, T: crate::region_geometry::Triangles + ?Sized> {
     pub grid: &'a crate::region_geometry::CollisionGrid,
-    pub triangles: &'a [crate::region_geometry::PhysicsTri],
+    pub triangles: &'a T,
     /// Whether the player's car meets the drawn walls
     /// (`DrawnWalls::player`).
     pub drawn_walls: bool,
 }
 
-impl GridWalls<'_> {
+impl<T: crate::region_geometry::Triangles + ?Sized> GridWalls<'_, T> {
     fn any(&self, low: [f32; 2], high: [f32; 2], test: impl Fn(&[[f32; 3]; 3]) -> bool) -> bool {
         let mut candidates = Vec::new();
         self.grid
@@ -713,7 +713,7 @@ pub fn steep_wall(triangle: &crate::region_geometry::PhysicsTri) -> bool {
     triangle.body_collision && length > 0.0 && (n[2] / length).abs() < 0.5
 }
 
-impl Walls for GridWalls<'_> {
+impl<T: crate::region_geometry::Triangles + ?Sized> Walls for GridWalls<'_, T> {
     fn line_blocked(&self, from: [f32; 3], to: [f32; 3]) -> bool {
         self.any(
             [from[0].min(to[0]), from[1].min(to[1])],

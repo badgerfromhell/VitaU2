@@ -34,6 +34,17 @@ const SENT_HISTORY: usize = 256;
 /// further ahead is dropped unacked, so its sender resends it once the gap
 /// has closed: acking it unheld would lose it.
 const HOLD_WINDOW: u16 = 256;
+/// Unreliable messages waiting for one poll at most: two datagrams' worth,
+/// of which one goes.
+const MAX_WAITING: usize = 2 * MAX_MESSAGES;
+/// A whole state told again (a list of games, of players, a room) goes out
+/// at once while fewer of its kind are unacked; past it only the newest
+/// waits, so a peer long silent (a console starting itself again) does not
+/// fill its queue with them.
+const STATES_UNACKED: usize = 4;
+/// The queue's part that talk may fill: past it a chat line is dropped for
+/// that peer alone, before it costs the peer its seat.
+const TALK_QUEUE: usize = MAX_RELIABLE / 2;
 
 /// Whether sequence `a` is newer than `b`, across the wrap.
 pub fn newer(a: u16, b: u16) -> bool {
@@ -53,6 +64,30 @@ struct Pending {
     sent_ms: Option<f64>,
 }
 
+/// What a reliable message may do when its peer has fallen behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The whole of something, by which: the newest stands for the others.
+    State(usize),
+    /// Can be missed.
+    Talk,
+    /// Each one, in its place.
+    Ordered,
+}
+
+const STATES: usize = 3;
+
+fn kind(message: &Message) -> Kind {
+    match message {
+        Message::Games(_) => Kind::State(0),
+        Message::Room(_) => Kind::State(1),
+        Message::GameRoom(_) => Kind::State(2),
+        // A player gone is out of the next ROOM too.
+        Message::ChatLine { .. } | Message::ClientLeft { .. } => Kind::Talk,
+        _ => Kind::Ordered,
+    }
+}
+
 /// The reliable queue is full: the peer has acked nothing for too long.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stuck;
@@ -69,6 +104,8 @@ pub struct Link {
     sent: VecDeque<Sent>,
     next_reliable: u16,
     outbox: VecDeque<Pending>,
+    /// The newest of each state behind [`STATES_UNACKED`] of its kind.
+    newest: [Option<Message>; STATES],
     unreliable: Vec<Message>,
     next_delivery: u16,
     held: BTreeMap<u16, Message>,
@@ -99,6 +136,7 @@ impl Link {
             sent: VecDeque::new(),
             next_reliable: 0,
             outbox: VecDeque::new(),
+            newest: [None, None, None],
             unreliable: Vec::new(),
             next_delivery: 0,
             held: BTreeMap::new(),
@@ -115,6 +153,39 @@ impl Link {
     }
 
     pub fn send_reliable(&mut self, message: Message) -> Result<(), Stuck> {
+        match kind(&message) {
+            Kind::State(k) => {
+                if self.unacked_states(k) >= STATES_UNACKED {
+                    self.newest[k] = Some(message);
+                    return Ok(());
+                }
+                self.newest[k] = None;
+            }
+            Kind::Talk if self.outbox.len() >= TALK_QUEUE => {
+                self.dropped += 1;
+                return Ok(());
+            }
+            Kind::Talk => {}
+            // The states before it stay before it.
+            Kind::Ordered => {
+                for k in 0..STATES {
+                    if let Some(state) = self.newest[k].take() {
+                        self.queue(state)?;
+                    }
+                }
+            }
+        }
+        self.queue(message)
+    }
+
+    fn unacked_states(&self, k: usize) -> usize {
+        self.outbox
+            .iter()
+            .filter(|p| kind(&p.message) == Kind::State(k))
+            .count()
+    }
+
+    fn queue(&mut self, message: Message) -> Result<(), Stuck> {
         if self.outbox.len() >= MAX_RELIABLE {
             return Err(Stuck);
         }
@@ -129,6 +200,10 @@ impl Link {
 
     /// Goes in the next datagram, or nowhere.
     pub fn send(&mut self, message: Message) {
+        if self.unreliable.len() >= MAX_WAITING {
+            self.dropped += 1;
+            return;
+        }
         self.unreliable.push(message);
     }
 
@@ -188,14 +263,14 @@ impl Link {
             }
             Some(newest) => {
                 let back = u32::from(newest.wrapping_sub(header.seq));
+                // Older than the acks reach, it cannot be told from one
+                // sent again; its sender has counted it lost.
                 let duplicate =
-                    back == 0 || (back <= 32 && self.received_bits & (1 << (back - 1)) != 0);
+                    back == 0 || back > 32 || self.received_bits & (1 << (back - 1)) != 0;
                 if duplicate {
                     return Vec::new();
                 }
-                if back <= 32 {
-                    self.received_bits |= 1 << (back - 1);
-                }
+                self.received_bits |= 1 << (back - 1);
             }
         }
         self.packets_received += 1;
@@ -241,6 +316,13 @@ impl Link {
         }
         if !acked_ids.is_empty() {
             self.outbox.retain(|p| !acked_ids.contains(&p.id));
+            for k in 0..STATES {
+                if self.newest[k].is_some() && self.unacked_states(k) < STATES_UNACKED {
+                    let state = self.newest[k].take().unwrap();
+                    // Room just made: one of its kind is acked.
+                    let _ = self.queue(state);
+                }
+            }
         }
         // Past the ack window: lost if never acked.
         while let Some(front) = self.sent.front() {
@@ -586,5 +668,119 @@ pub mod tests {
         // 6 no, 5 no, 4 yes, 3 no, 2 yes, 1 yes.
         assert_eq!(header.ack_bits, 0b110100);
         assert_eq!(b.packets_received, 4);
+    }
+
+    /// What waits for the next datagram is bounded: between two polls a
+    /// peer can ask for any number of answers.
+    #[test]
+    fn what_waits_for_a_poll_is_bounded() {
+        let mut a = Link::new(1, 0, 0.0);
+        for i in 0..10_000 {
+            a.send(Message::ClockSync {
+                client_ms: i,
+                host_ms: 0,
+            });
+        }
+        assert!(a.unreliable.len() <= 64, "{}", a.unreliable.len());
+    }
+
+    /// A datagram older than the acks reach is not known to be new: sent
+    /// again by someone who kept it, it says nothing.
+    #[test]
+    fn a_datagram_kept_and_sent_again_says_nothing() {
+        let mut b = Link::new(1, 1, 0.0);
+        let mut hear = |seq: u16| {
+            let header = Header {
+                key: 1,
+                seq,
+                ..Header::default()
+            };
+            let framed = Framed {
+                reliable: None,
+                message: Message::KeepAlive,
+            };
+            b.receive(&header, vec![framed], 0.0).len()
+        };
+        for seq in 1..=100 {
+            assert_eq!(hear(seq), 1);
+        }
+        assert_eq!(hear(1), 0);
+        assert_eq!(hear(99), 0);
+        assert_eq!(hear(101), 1);
+    }
+
+    /// A console starting itself again is silent for up to 25 s: the
+    /// others' talk and the rooms' changes meanwhile do not fill its queue
+    /// and cost it its seat. Back, it hears the newest room, and what must
+    /// be in order in order.
+    #[test]
+    fn a_silent_peer_s_queue_outlasts_the_others_talk() {
+        let games = |n: usize| {
+            Message::Games(
+                (0..n)
+                    .map(|i| net_wire::Listing {
+                        id: i as u16 + 1,
+                        settings: net_wire::GameSettings::default(),
+                        locked: false,
+                        started: false,
+                        players: 1,
+                    })
+                    .collect(),
+            )
+        };
+        let mut a = Link::new(1, 0, 0.0);
+        let mut b = Link::new(1, 1, 0.0);
+        let state = |state: u8| Message::CStateChange { state };
+        let mut now = 0.0;
+        for i in 0..2500 {
+            now += 10.0;
+            if i % 5 == 0 {
+                a.send_reliable(games(i / 5 % 15)).unwrap();
+            }
+            if i % 25 == 0 {
+                let line = Message::ChatLine {
+                    from: 0,
+                    to: 0xFF,
+                    name: "A".into(),
+                    text: "hello".into(),
+                };
+                a.send_reliable(line).unwrap();
+            }
+            if i % 1000 == 999 {
+                a.send_reliable(state(i as u8 / 100)).unwrap();
+            }
+            a.poll(now);
+        }
+        a.send_reliable(games(3)).unwrap();
+        a.send_reliable(state(9)).unwrap();
+        a.send_reliable(games(7)).unwrap();
+        assert!(a.unacked() < MAX_RELIABLE, "{}", a.unacked());
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            now += 10.0;
+            if let Some(bytes) = a.poll(now) {
+                got.extend(deliver(&mut b, &bytes, now));
+            }
+            if let Some(bytes) = b.poll(now) {
+                deliver(&mut a, &bytes, now);
+            }
+        }
+        assert_eq!(a.unacked(), 0);
+        let at = got.iter().position(|m| *m == state(9)).expect("in order");
+        assert_eq!(
+            got[..at]
+                .iter()
+                .rev()
+                .find(|m| matches!(m, Message::Games(_))),
+            Some(&games(3))
+        );
+        assert_eq!(
+            got.iter().rev().find(|m| matches!(m, Message::Games(_))),
+            Some(&games(7))
+        );
+        let states = got
+            .iter()
+            .filter(|m| matches!(m, Message::CStateChange { .. }));
+        assert_eq!(states.count(), 3);
     }
 }

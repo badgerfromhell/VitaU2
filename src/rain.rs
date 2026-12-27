@@ -333,6 +333,9 @@ pub const MAX_SLICE_DEPTH: f32 = 295.0;
 /// The layers a ramp is cut into (ours).
 pub const FOG_LAYERS: usize = 12;
 
+/// `0x7A19E4`: the tyres' grip under a rain of 1.
+const WET_GRIP: f32 = 0.975;
+
 /// The rain.
 #[derive(Clone, Debug)]
 pub struct Rain {
@@ -351,6 +354,8 @@ pub struct Rain {
     pub seed: u32,
     /// The game's seconds (`0x7FB718`).
     pub seconds: f32,
+    /// The last frame's setting, [`Rain::road_grip`]'s.
+    mode: Mode,
     wind_smoother: Smoother,
     fog_states: [Smoother; 4],
     steps_owed: f32,
@@ -400,6 +405,7 @@ impl Rain {
             weather_colour: [0; 3],
             seed,
             seconds: 0.0,
+            mode: Mode::Off,
             wind_smoother,
             fog_states,
             steps_owed: 0.0,
@@ -421,6 +427,33 @@ impl Rain {
         self.drops_total
     }
 
+    /// What the rain leaves of the player's tyres' grip at `(x, y)`
+    /// (`0x5A4D80` through `0x5ED5D0`): the weather's own query of the
+    /// region's grid there (`0x61E380`), at most a 40th off at a row of 1
+    /// (`0x7A19E4`, 0.975). Whole with the rain off (ours) or none here.
+    pub fn road_grip(&self, x: f32, y: f32) -> f32 {
+        let Some(grid) = self.resources.rain.as_ref() else {
+            return 1.0;
+        };
+        if self.mode == Mode::Off {
+            return 1.0;
+        }
+        let always = self.mode == Mode::Always;
+        let seconds = f64::from(self.seconds);
+        let rain = crate::weather::target(grid, f64::from(x), f64::from(y), seconds, always, false);
+        (1.0 - (1.0 - f64::from(WET_GRIP)) * rain.value) as f32
+    }
+
+    /// The game's seconds the weather runs on, for a replay's snapshot.
+    pub fn clock(&self) -> f32 {
+        self.seconds
+    }
+
+    /// That clock put back with the snapshot.
+    pub fn set_clock(&mut self, seconds: f32) {
+        self.seconds = seconds;
+    }
+
     fn has_rain(&self) -> bool {
         self.precip.current[..4].iter().any(|&count| count != 0)
     }
@@ -428,6 +461,7 @@ impl Rain {
     /// One frame: the order of `0x5CAAD0`.
     pub fn frame(&mut self, input: &Input) -> Output {
         let settings = input.settings;
+        self.mode = settings.mode;
         let mut out = Output::default();
         self.vertices.clear();
         let prior_intensity = f64::from(self.weather.intensity);
@@ -534,7 +568,9 @@ impl Rain {
             && input.driving
             && settings.mode != Mode::Off
         {
-            for splat in rain_camera::visible(&self.splats) {
+            let visible = rain_camera::visible(&self.splats);
+            out.drops.reserve_exact(visible.len());
+            for splat in visible {
                 let inputs = rain_camera::draw_inputs(splat);
                 out.drops.push(DropDraw {
                     vertices: inputs.vertices,
@@ -651,11 +687,12 @@ impl Rain {
                 rain_fog::DEFAULT_RADIUS,
                 true,
                 true,
-            )
-            .getter_values
-            .get(1)
-            .copied()
-            .unwrap_or(0.0)
+            );
+            self.wind_smoother
+                .getter_values(true)
+                .get(1)
+                .copied()
+                .unwrap_or(0.0)
         });
         let stepped = rain_precip::wind_step(
             &mut self.precip.wind,
@@ -832,6 +869,13 @@ mod tests {
             last.intensity
         );
         assert_eq!((created, released), (1, 0));
+        // The road under it is as wet as the row, and dry with no rain.
+        let grip = f64::from(rain.road_grip(x as f32, y as f32));
+        assert!(row_intensity > 0.0);
+        assert!(
+            (grip - (1.0 - 0.025 * row_intensity)).abs() < 1e-6,
+            "{grip}"
+        );
         // The visible particles are the intensity's share of 400, each a quad.
         let wanted = (row_intensity * 400.0) as usize;
         assert!(
@@ -855,6 +899,40 @@ mod tests {
         }
         assert_eq!(last.intensity, 0.0);
         assert!(rain.vertices().is_empty());
+        assert_eq!(rain.road_grip(x as f32, y as f32), 1.0);
+    }
+
+    /// The rain on the road comes and goes by the game's seconds, so a
+    /// replay from a snapshot reads the race's own grip only with the clock
+    /// put back as well ([`Rain::set_clock`]).
+    #[test]
+    fn a_replay_with_its_clock_put_back_meets_the_same_rain() {
+        let Some((resources, covers)) = bayview() else {
+            return;
+        };
+        let (x, y) = (-2000.0f32, -1000.0f32);
+        let settings = Settings {
+            mode: Mode::Weather,
+            ..Settings::default()
+        };
+        let car = car_at([x, y, 20.0], [25.0, 0.0, 0.0]);
+        let mut rain = Rain::new(resources, covers);
+        rain.frame(&input(car, &settings, false));
+        let clock = rain.clock();
+        let mut run = |rain: &mut Rain| -> Vec<u32> {
+            (0..60 * 200)
+                .map(|_| {
+                    let grip = rain.road_grip(x, y);
+                    rain.frame(&input(car, &settings, false));
+                    grip.to_bits()
+                })
+                .collect()
+        };
+        let race = run(&mut rain);
+        assert!(race.iter().any(|&grip| f32::from_bits(grip) < 1.0));
+        assert!(race.iter().any(|&grip| f32::from_bits(grip) == 1.0));
+        rain.set_clock(clock);
+        assert_eq!(run(&mut rain), race);
     }
 
     /// The sound controller runs on the 20 ms tick whatever the frame: a

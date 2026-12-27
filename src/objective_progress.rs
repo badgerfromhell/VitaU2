@@ -18,8 +18,11 @@
 //!   `[1, 0x08000000, 0x20]` and queues a type 11; otherwise it sends
 //!   `[1, 0x10, 0x20]`.
 //! - **The enable** (`0x5243D0`): in the mode `850078 == 1` an effective
-//!   notification code of 2 sets byte `28`, which lets a DVD be scheduled. A
-//!   special shop may turn a 1, 2 or 18 into 17.
+//!   notification code of 2 sets byte `28`, which lets a DVD be scheduled.
+//!   The crib's notice, 17, sets a latch that turns a 1, 2 or 18 into 17;
+//!   the shop engaged at its door rewrites it on every notice, set at a
+//!   garage and clear at any other, and at Megalow a 1 is a 0
+//!   ([`EnableGate::career`]).
 //!
 //! Progress entries are `career::Entry`: the hash, `+4` the state (here
 //! `kind`) and `+6` the complete byte (`state`).
@@ -208,7 +211,10 @@ pub fn initialise_dvd(manager: &mut Manager, callbacks: bool) -> Initialised {
 pub struct EnableGate {
     /// `850078`, 1 in free roam.
     pub mode: u32,
+    /// A zone engaged (`863444`), copied by every engage from the zone the
+    /// car is in (`0x500B00`), a shop's door among them.
     pub active_objective: bool,
+    /// Its shop (`86344C`), none at a race's zone.
     pub shop_present: bool,
     /// The shop's kind (`+50`).
     pub shop_kind: u8,
@@ -216,6 +222,23 @@ pub struct EnableGate {
     pub shop_hash: u32,
     /// The special-shop latch, which a notification of 17 sets.
     pub special_shop_latch: u32,
+}
+
+impl EnableGate {
+    /// The gate on Career with the latch as it stands and the shop entered
+    /// through its door, its record's type (`+50`) and hash (`+38`): none in
+    /// the crib with no door (a race's Return to World Map).
+    pub fn career(latch: u32, shop: Option<(u8, u32)>) -> Self {
+        let (shop_kind, shop_hash) = shop.unwrap_or_default();
+        Self {
+            mode: 1,
+            active_objective: shop.is_some(),
+            shop_present: shop.is_some(),
+            shop_kind,
+            shop_hash,
+            special_shop_latch: latch,
+        }
+    }
 }
 
 /// The enable's outcome.

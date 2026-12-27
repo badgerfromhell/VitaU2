@@ -23,11 +23,18 @@
 //! frame the camera reaches 1 and the frame the cars are let go are that
 //! frame, and `nis_intro::Director`'s release is the poll's.
 //!
-//! Not built: the three spotlight quaternion tracks each bundle holds drive
-//! nothing (no `0x37040` actor binds them, and the three `XV_PLANEC_2A_00`
-//! planes of Region G's world animation are other nodes, item 31), and the
-//! event sidecar's one `CAR_AUDIO_PATTERN` (time 0, pattern 1 on entering,
-//! 2 on leaving) plays no sound.
+//! **The engine.** Each event sidecar's one `CAR_AUDIO_PATTERN` (time 0,
+//! pattern 1 on entering, 2 on leaving) plays the player's engine through
+//! the scene: a table of revs and throttle, one row every fourth call
+//! (`nis_actions::RevControl`, `0x46FA30`), out of `dyno_flow::Out::engine`.
+//!
+//! Not built: the three spotlight quaternion tracks each bundle holds
+//! ([`SPOTLIGHTS`]) turn nothing on the PC either. A track is found by its
+//! node's name, and nothing has these names: no `0x37040` actor in the
+//! bundles, no node or solid of Region G (its three `XV_PLANEC_2A_00` planes
+//! are other nodes, item 31), nothing in the executable. The same three,
+//! byte for byte, are in all 42 of `NIS/`'s scenes, intros and shops alike:
+//! the export's leftovers by the look of it, not the dyno's lamps.
 
 use crate::nis_intro::{self, Director, Plan, Prepared};
 use crate::nis_select::Tables;
@@ -35,6 +42,13 @@ use crate::world_anim::bstring_hash;
 
 /// Track 4706's selector key (`0x1262`).
 pub const TRACK: u32 = 4706;
+
+/// The spotlight tracks every `NIS/` scene carries, bound to nothing.
+pub const SPOTLIGHTS: [&str; 3] = [
+    "XO_SpotlightA_Lamp_00",
+    "XO_SpotlightA_Swivel_00",
+    "XO_SpotlightB_1a_00",
+];
 
 /// The two scenes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,4 +145,43 @@ pub fn line(markers: &[crate::test_track::Marker]) -> Option<([f32; 3], u16)> {
     let marker = crate::dyno::anchor(markers)?;
     let word = (marker.angle / std::f32::consts::TAU * 65_536.0).round() as i64;
     Some((marker.position, (word & 0xFFFF) as u16))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`SPOTLIGHTS`] are in every scene of `NIS/`, not the dyno's own, and
+    /// Region G has no node or solid by those names for them to turn.
+    #[test]
+    fn the_spotlight_tracks_turn_nothing() {
+        let Ok(scenes) = std::fs::read_dir("../nfsu2/NIS") else {
+            return;
+        };
+        let holds = |bytes: &[u8], what: &[u8]| bytes.windows(what.len()).any(|at| at == what);
+        let mut checked = 0;
+        for scene in scenes.flatten() {
+            let name = scene.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".bun") {
+                continue;
+            }
+            let bytes = std::fs::read(scene.path()).unwrap();
+            for track in SPOTLIGHTS {
+                assert!(holds(&bytes, format!("{track}_q").as_bytes()), "{name}");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 42);
+        for file in ["TRACKS/L4RG.BUN", "TRACKS/STREAML4RG.BUN"] {
+            let Ok(bytes) = std::fs::read(format!("../nfsu2/{file}")) else {
+                return;
+            };
+            for track in SPOTLIGHTS {
+                for name in [track.to_string(), track.to_uppercase()] {
+                    let key = bstring_hash(&name).to_le_bytes();
+                    assert!(!holds(&bytes, &key), "{file} {name}");
+                }
+            }
+        }
+    }
 }

@@ -36,6 +36,13 @@
 //! snapshot is taken up at the first [`RemoteCar::pose`] after its
 //! [`RemoteCar::push`]; of several pushed in between, only the newest.
 //!
+//! **Moved.** The original's remote car is a car of the console's own: it is
+//! struck by the others there, and what a hit left of its place and
+//! velocity is where the next blend starts (`0x5F8D40`). So the caller says
+//! where the car ended up ([`RemoteCar::moved`]) after a hit, and on every
+//! frame its own mover carried it because the snapshots stopped
+//! ([`RemoteCar::live`]).
+//!
 //! **The link** is the age of the newest snapshot: Live, then Lagging past
 //! [`LAG_MS`] (the original's Bad Connection), then Lost past [`LOST_MS`]
 //! (Disconnected).
@@ -209,6 +216,41 @@ impl RemoteCar {
             Link::Lagging
         } else {
             Link::Live
+        }
+    }
+
+    /// Whether the newest snapshot still carries the car: at most
+    /// [`EXTRAPOLATE_CAP_MS`] old, past which the console's own mover does
+    /// (`0x5F8AF0`: no node left alive).
+    pub fn live(&self, now_ms: f64) -> bool {
+        self.newest_ms()
+            .is_some_and(|t| now_ms - t <= EXTRAPOLATE_CAP_MS)
+    }
+
+    /// The car is at `pose` at `now_ms`, not where the snapshots had it: the
+    /// next poses blend from there. Nothing before the first state, or with
+    /// a value that is not a number.
+    pub fn moved(&mut self, now_ms: f64, pose: &Pose) {
+        if self.target.is_none() {
+            return;
+        }
+        let state = State {
+            time_ms: now_ms,
+            position: pose.position,
+            rotation: pose.rotation,
+            velocity: pose.velocity,
+            angular_velocity: pose.angular_velocity,
+        };
+        if let Some(at) = Snap::from_state(&state) {
+            self.blend = Some(Blend {
+                start_ms: now_ms,
+                from: Drawn {
+                    pos: at.pos,
+                    rot: at.rot,
+                    vel: at.vel,
+                    ang: at.ang,
+                },
+            });
         }
     }
 
@@ -504,6 +546,68 @@ mod tests {
         assert_eq!(car.pose(0.0), None);
         assert_eq!(car.link(0.0), Link::Lost);
         assert_eq!(car.newest_ms(), None);
+    }
+
+    /// `0x5F8AF0`: the newest snapshot carries the car for the cap's 300 ms,
+    /// no longer.
+    #[test]
+    fn a_car_is_live_until_its_newest_snapshot_is_old() {
+        let mut car = RemoteCar::new();
+        assert!(!car.live(0.0));
+        car.push(state(1000.0, [0.0; 3], [10.0, 0.0, 0.0]));
+        assert!(car.live(1000.0 + EXTRAPOLATE_CAP_MS));
+        assert!(!car.live(1001.0 + EXTRAPOLATE_CAP_MS));
+        car.push(state(1500.0, [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]));
+        assert!(car.live(1600.0));
+    }
+
+    /// `0x5F8D40`: a hit's car goes on from where the hit left it and comes
+    /// back to its snapshots without a step.
+    #[test]
+    fn a_moved_car_blends_back_from_where_it_was_put() {
+        let v = [20.0, 0.0, 0.0];
+        let mut car = RemoteCar::new();
+        car.moved(
+            0.0,
+            &Pose {
+                position: [9.0; 3],
+                rotation: IDENTITY,
+                velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+            },
+        );
+        assert_eq!(car.pose(0.0), None, "nothing before the first state");
+        let mut now = 1000.0;
+        for k in 0..20 {
+            let t = 1000.0 + 50.0 * k as f64;
+            car.push(state(t, along([0.0; 3], v, t - 1000.0), v));
+            now = t;
+            car.pose(now);
+        }
+        // Struck 0.8 m to the side at 4 m/s across.
+        let at = car.pose(now).unwrap();
+        let hit = Pose {
+            position: [at.position[0], at.position[1] + 0.8, at.position[2]],
+            velocity: [18.0, 4.0, 0.0],
+            ..at
+        };
+        car.moved(now, &hit);
+        let after = car.pose(now + 1.0).unwrap();
+        assert!((after.position[1] - hit.position[1]).abs() < 0.05);
+        assert!((after.velocity[1] - 4.0).abs() < 0.3);
+        let mut last = after.position;
+        for k in 1..60 {
+            let t = now + FRAME * k as f64;
+            if k % 3 == 0 {
+                car.push(state(t, along([0.0; 3], v, t - 1000.0), v));
+            }
+            let drawn = car.pose(t).unwrap();
+            assert!(gap(drawn.position, last) < 1.0, "{k}: a step");
+            last = drawn.position;
+        }
+        let t = now + FRAME * 59.0;
+        assert!(gap(last, along([0.0; 3], v, t - 1000.0)) < 0.1);
+        car.moved(f64::NAN, &hit);
     }
 
     #[test]

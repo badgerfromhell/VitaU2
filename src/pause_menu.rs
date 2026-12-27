@@ -551,9 +551,19 @@ pub enum Key {
     // Developer > Streaming: LAN play's stage 0 test (item 203, ours,
     // dev-only, item 201): host a LAN server or join the first one found.
     LanTest,
+    // LAN Main's Options > LAN Options (`0x4B81A0`): the names over the
+    // cars in a LAN race (`0x8500C9`) and the lobby's warning at a join
+    // (`0x8500CA`, `lan_screens::Front::lobby_input`).
+    ShowPlayerNames,
+    BadConnectionWarning,
+    // Options > Display: Horizon Fog (`g_HorizonFogEnable`, `0x870D0C`;
+    // `horizon_fog`).
+    HorizonFog,
+    // Options > Display: Light Trails (`0x870CE0`; `light_trails`).
+    LightTrails,
 }
 
-pub const KEY_COUNT: usize = 89;
+pub const KEY_COUNT: usize = 93;
 
 /// The LAN test row's values ([`Key::LanTest`]).
 pub const LAN_TEST_LABELS: [&str; 4] = [
@@ -658,6 +668,10 @@ impl Key {
         Key::Feedback,
         Key::DrawnWalls,
         Key::LanTest,
+        Key::ShowPlayerNames,
+        Key::BadConnectionWarning,
+        Key::HorizonFog,
+        Key::LightTrails,
     ];
 
     pub fn index(self) -> usize {
@@ -849,7 +863,7 @@ impl Key {
                 Kind::Toggle,
                 1.0,
                 Ours,
-                "Traffic's cars' moves and their stand on the ground run on cores 1 and 2 beside the main thread, their thinks and the intersections still in order on it, so the picture is the same; the run log's traffic_cost line says what it costs and how many moves the helpers took. Off: all on the main thread",
+                "Traffic's cars' moves and their stand on the ground, and the racers' steps, run on cores 1 and 2 beside the main thread, traffic's thinks and the intersections still in order on it, so the picture is the same; the run log's traffic_cost line says what it costs and how many moves the helpers took. Off: all on the main thread",
             ),
             Key::Language => spec(
                 "Language",
@@ -1153,6 +1167,22 @@ impl Key {
                 Ours,
                 "Developer only, a comparison: who meets the walls this runtime builds from the drawn buildings, rails and props the original's polygons do not cover (encyclopedia 36.7), which the original's cars never meet. No one (the default since 2026-12-11, the Author's ruling of 2026-12-10): every car meets the original's polygons alone, its fences among them, and a car driven off every polygon is reset as the original resets it (0x604740). Racers only: the racers meet them too, the default of 2026-12-10 while the racers' lines ran wide (item 180). Everyone: every car meets them, as before 2026-12-10",
             ),
+            Key::ShowPlayerNames => spec(
+                "Show Player Names",
+                "show_player_names",
+                Kind::Toggle,
+                1.0,
+                Canon,
+                "OPT_ONLINE_SHOW_NAMES, 0x8500C9, On (0x5030E0): each other player's name over their car in a LAN race (0x4EBEC0)",
+            ),
+            Key::BadConnectionWarning => spec(
+                "Bad Game Connection Warning",
+                "bad_connection_warning",
+                Kind::Toggle,
+                1.0,
+                Canon,
+                "OL_OP_BADCONWARNING, 0x8500CA, On (0x5030E0): Join Game asks first where the round trip is over 175 ms or not yet known (0x4F1620)",
+            ),
             Key::LanTest => spec(
                 "LAN test",
                 "lan_test",
@@ -1162,6 +1192,23 @@ impl Key {
                 0.0,
                 Ours,
                 "Developer only (item 203, stage 0): the network's first test, no screens yet. Host LAN server answers the server list's broadcast on UDP 9999 and takes joiners on UDP 9900, relaying their cars; Join a LAN server asks the network every 3 s and joins the first server that answers; Join an address asks for a server's address on the keyboard (ip or ip:port, kept for next time; step off and back to type another) and joins it, over the internet too where its port is forwarded. While a session runs this box shows the console's address and the session's state; the run log's lan lines carry the players, each link's round trip and loss and the cars heard; netpeer on a PC is the other side (nfsu2-vita/netpeer). Off closes the session",
+            ),
+            Key::HorizonFog => spec(
+                "Horizon Fog",
+                "horizon_fog",
+                Kind::Toggle,
+                1.0,
+                Canon,
+                "g_HorizonFogEnable (0x870D0C): the coloured glow of the city in the night sky (0x5C7470), a grid over the screen behind everything within some 350 m, its colours the eight glow sources of the region's bundle (0x34250); Bayview and the organic drags have them. The PC's default is On on its top three hardware tiers and Off on the lower ones",
+            ),
+            // Off until a run has timed it (ours): the frames first.
+            Key::LightTrails => spec(
+                "Light Trails",
+                "light_trails",
+                Kind::Toggle,
+                0.0,
+                Canon,
+                "0x870CE0: the lamps' coronas drawn into a target that keeps a share of what was in it (0x5CBB00), so a lamp that moves on the screen leaves a trail, the blue longest; with Light Glow (0x5CB565). The target is Over Bright's, half the frame's size, and the fade by the clock at the original's 60 frames a second. The PC's default is On on its top three hardware tiers and Off on the lower ones. Needs the runtime's own programs",
             ),
             Key::PadSteering => spec(
                 "Pad steering",
@@ -1939,6 +1986,8 @@ pub enum Page {
     Display,
     Gameplay,
     Player,
+    /// LAN Main's Options' last page (`0x4B81A0`).
+    LanOptions,
     Controls,
     /// A list `main.rs` fills: the actions and their inputs
     /// (`pad_bindings`).
@@ -2030,7 +2079,7 @@ pub enum Page {
     CribMap,
 }
 
-pub const PAGE_COUNT: usize = 65;
+pub const PAGE_COUNT: usize = 66;
 
 /// One row of a page that is not a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2086,6 +2135,7 @@ impl Page {
         Page::Display,
         Page::Gameplay,
         Page::Player,
+        Page::LanOptions,
         Page::Controls,
         Page::Bindings,
         Page::MenuBindings,
@@ -2189,8 +2239,8 @@ impl Page {
             // The original's Customize Display Settings rows the port has,
             // in `0x4B6510`'s order (Car Shadow `0x792178` to Rain
             // `0x792660`); the reflections', Car Geometry Detail, Road
-            // Reflection Detail, Light Trails, Fog, Horizon Fog, Texture
-            // Filtering and VSync it has not here. Ours after them; the
+            // Reflection Detail, Fog, Texture Filtering and VSync it has
+            // not here. Ours after them; the
             // multisampling row under the original's Full Screen
             // Anti-Aliasing label (`OPT_FSAA`, `0x49C1B3`), its values ours.
             Page::Display => &[
@@ -2198,11 +2248,13 @@ impl Page {
                 Setting(Key::CarHeadlight),
                 Setting(Key::Crowd),
                 Setting(Key::WorldDetail),
+                Setting(Key::LightTrails),
                 Setting(Key::LampGlow),
                 Setting(Key::ParticleSystem),
                 Setting(Key::MotionBlur),
                 Setting(Key::DepthOfField),
                 Setting(Key::RainTint),
+                Setting(Key::HorizonFog),
                 Setting(Key::OverBright),
                 Setting(Key::EnhancedContrast),
                 Setting(Key::RainSplatter),
@@ -2240,6 +2292,11 @@ impl Page {
                 Setting(Key::SplitTime),
                 Setting(Key::Leaderboard),
                 Setting(Key::Score),
+            ],
+            // `0x4B81A0`, in its order.
+            Page::LanOptions => &[
+                Setting(Key::ShowPlayerNames),
+                Setting(Key::BadConnectionWarning),
             ],
             Page::Controls => &[
                 Open(Page::Bindings),
@@ -2520,6 +2577,7 @@ impl Page {
             | Page::Display
             | Page::Gameplay
             | Page::Player
+            | Page::LanOptions
             | Page::Controls
             | Page::Developer => Page::Options,
             Page::Bindings
@@ -2565,6 +2623,8 @@ impl Page {
             Page::Display => Label("OPT_DISPLAY"),
             Page::Gameplay => Label("OPT_GAMEPLAY"),
             Page::Player => Label("OPT_PLAYER"),
+            // The front end's alone, in a LAN session (`0x4B81A0`).
+            Page::LanOptions => Label("LAN_OPTIONS"),
             Page::Controls => Label(crate::options_canon::CONTROLS_LABEL),
             // The Vita's controls pages: the PC's Controls is one screen
             // of keys (`UI_Options_PC_Controller.fng`).
@@ -2697,6 +2757,7 @@ impl Page {
             Page::Display => "options/display",
             Page::Gameplay => "options/gameplay",
             Page::Player => "options/player",
+            Page::LanOptions => "options/lan",
             Page::Controls => "options/controls",
             Page::Bindings => "options/controls/buttons",
             Page::MenuBindings => "options/controls/menu_buttons",
@@ -3776,11 +3837,13 @@ mod tests {
                 Setting(Key::CarHeadlight),
                 Setting(Key::Crowd),
                 Setting(Key::WorldDetail),
+                Setting(Key::LightTrails),
                 Setting(Key::LampGlow),
                 Setting(Key::ParticleSystem),
                 Setting(Key::MotionBlur),
                 Setting(Key::DepthOfField),
                 Setting(Key::RainTint),
+                Setting(Key::HorizonFog),
                 Setting(Key::OverBright),
                 Setting(Key::EnhancedContrast),
                 Setting(Key::RainSplatter),
@@ -4511,11 +4574,13 @@ mod tests {
         }
         for page in Page::ALL {
             // A list's row opens its child: the Body shop's slots open their
-            // parts. The crib opens at its door, not from the root, and the
-            // Cheats page at free roam's chord.
+            // parts. The crib opens at its door, not from the root, the
+            // Cheats page at free roam's chord, and LAN Options from the
+            // main menu's Options in a LAN session.
             if page == Page::Root
                 || page == Page::Crib
                 || page == Page::Cheats
+                || page == Page::LanOptions
                 || page.parent().is_list()
             {
                 continue;

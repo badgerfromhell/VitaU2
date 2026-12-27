@@ -364,8 +364,6 @@ pub struct RuntimeSample {
     pub saturated_wheels: usize,
     pub wheel_contacts: usize,
     pub chassis_contacts: usize,
-    pub draw_triangles: usize,
-    pub total_triangles: usize,
     pub draw_runs: usize,
     pub skipped_runs: usize,
     pub gxm_errors: usize,
@@ -701,7 +699,10 @@ impl RunLogger {
 
     /// Samples once per second during costly/unstable frames, every two
     /// seconds while moving, and every ten seconds while sitting normally.
-    pub fn sample(&mut self, sample: RuntimeSample) {
+    /// `triangles`: the row's drawn and resident triangles, asked for only
+    /// when a row is written, at most once a second: the first reads every
+    /// batch in view.
+    pub fn sample(&mut self, sample: RuntimeSample, triangles: impl FnOnce() -> (usize, usize)) {
         let now = Instant::now();
         self.booting = false;
         if self.full {
@@ -772,8 +773,9 @@ impl RunLogger {
         csv_field!(sample.saturated_wheels);
         csv_field!(sample.wheel_contacts);
         csv_field!(sample.chassis_contacts);
-        csv_field!(sample.draw_triangles);
-        csv_field!(sample.total_triangles);
+        let (drawn, resident) = triangles();
+        csv_field!(drawn);
+        csv_field!(resident);
         csv_field!(sample.draw_runs);
         csv_field!(sample.skipped_runs);
         csv_field!(sample.gxm_errors);
@@ -1154,7 +1156,9 @@ mod tests {
         logger.flush();
         assert!(!logger.enabled());
         logger.event("record_load", "after the cap");
-        logger.sample(RuntimeSample::default());
+        logger.sample(RuntimeSample::default(), || {
+            unreachable!("no row past the cap")
+        });
         logger.close();
         drop(logger);
         let written = fs::read_to_string(&path).unwrap();
@@ -1176,6 +1180,33 @@ mod tests {
         let after = fs::read_to_string(&path).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(after, written);
+    }
+
+    /// The triangles are summed for a row written and no other frame, and
+    /// stand in their two columns.
+    #[test]
+    fn the_triangles_are_asked_for_with_a_row() {
+        let _one = one_logger();
+        let path = temp_log("triangles");
+        let mut logger = RunLogger::public_at(&path, false, PUBLIC_CAP, Instant::now());
+        logger.last_sample = Instant::now() - Duration::from_secs(20);
+        logger.sample(RuntimeSample::default(), || (1234, 56789));
+        logger.sample(RuntimeSample::default(), || {
+            unreachable!("no row so soon after the last")
+        });
+        logger.close();
+        drop(logger);
+        let written = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let at = |name: &str| CSV_HEADER.split(',').position(|column| column == name);
+        let rows: Vec<Vec<&str>> = written
+            .lines()
+            .filter(|row| row.contains(",sample,"))
+            .map(|row| row.split(',').collect())
+            .collect();
+        assert_eq!(rows.len(), 1, "{written}");
+        assert_eq!(rows[0][at("draw_triangles").unwrap()], "1234");
+        assert_eq!(rows[0][at("total_triangles").unwrap()], "56789");
     }
 
     /// The `log_full` row fits the room kept for it, pose and all.

@@ -154,6 +154,25 @@ pub fn sample(action: Action, control: Control) -> Option<(usize, u16, i32)> {
 /// row plays it.
 pub const CASH_PICKUP: i32 = 0x11;
 
+/// The GPS's sample as its search ends in a way found (`0x4C85A2`), again
+/// after each search made anew.
+pub const GPS_FOUND: i32 = 0x12;
+
+/// The GPS group's word for it (`0x4C8410`, its `+0x35`): guiding at the
+/// last update.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpsFound(bool);
+
+impl GpsFound {
+    /// One update on whether the GPS guides (`0x501100` giving 3): its
+    /// sample as it begins to.
+    pub fn step(&mut self, guiding: bool) -> Option<i32> {
+        let found = guiding && !self.0;
+        self.0 = guiding;
+        found.then_some(GPS_FOUND)
+    }
+}
+
 /// A bare id's bank, event and id within it (`0x458520`): under
 /// [`COMMON_IDS`] the common bank's, else the front end's less 0x17;
 /// negative none.
@@ -176,6 +195,16 @@ pub fn payload(id: i32, level: i32) -> [i32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The GPS is heard once a way is found, not while it guides, and again
+    /// after the way is lost.
+    #[test]
+    fn the_gps_is_heard_as_it_finds_its_way() {
+        let mut gps = GpsFound::default();
+        let heard = [false, true, true, false, true].map(|guiding| gps.step(guiding));
+        assert_eq!(heard, [None, Some(0x12), None, None, Some(0x12)]);
+        assert_eq!(id(GPS_FOUND), Some((COMMON_SLOT, COMMON_EVENT, 0x12)));
+    }
 
     /// A bare id splits as the menus' do.
     #[test]

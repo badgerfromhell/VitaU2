@@ -73,6 +73,16 @@ pub fn part_name<'a>(
     }
 }
 
+/// [`part_name`] of a part of the database.
+pub fn database_name<'a>(
+    strings: &'a crate::language::Strings,
+    parts: &'a crate::car_parts_db::PartsDatabase,
+    part: &crate::car_parts_db::Part,
+) -> &'a str {
+    let label = parts.attribute(part, crate::car_parts_db::attr::LANGUAGEHASH);
+    part_name(strings, label, parts.name(part))
+}
+
 /// The port's own text drawn on screen, by module and the literal as the
 /// source writes it: no original string says these. The Developer pages
 /// and overlays; the port's key lines (the PC's help bar names keys the
@@ -84,7 +94,7 @@ pub const PORT_OWN: &[(&str, &str)] = &[
     ("main", "{} laps"),
     ("main", " back"),
     ("main", "{measured_fps:.1} FPS"),
-    ("main", "{}  {:.1} FPS  {}  {}  LOG:{}{}  {}"),
+    ("main", "{}  {:.1} FPS  {}{}{}  {}  LOG:{}{}  {}"),
     ("main", "RET"),
     ("main", "OFF"),
     ("main", "ON"),
@@ -100,7 +110,6 @@ pub const PORT_OWN: &[(&str, &str)] = &[
     ("main", "   garage {}"),
     ("main", "   driving"),
     // The port's key lines under screens whose PC help bar names keyboard keys, and the World Map's buttons.
-    ("main", "X {yes}   CIRCLE {no}"),
     (
         "main",
         "LEFT/RIGHT select   X enter   CIRCLE back   START resume",
@@ -152,7 +161,6 @@ pub const PORT_OWN: &[(&str, &str)] = &[
     ),
     ("main", "UP/DOWN part   X install   CIRCLE back"),
     ("main", "X GPS or Teleport"),
-    ("main", "SQUARE Deactivate GPS"),
     // The button word before the original's DEACTIVATE_GPS.
     ("main", "SQUARE"),
     ("main", "Sticks: cursor, zoom"),
@@ -196,8 +204,6 @@ pub const PORT_OWN: &[(&str, &str)] = &[
     ("main", "level 3"),
     ("main", "unique"),
     ("main", "none offered"),
-    ("main", "{label} (not built)"),
-    ("main", "not built"),
     // The runtime's own pause lists' key lines, under a list drawn where
     // the menu's package is missing (the original's help is its package's
     // button bar), and the binding pages' capture and help.
@@ -358,6 +364,8 @@ pub const PORT_OWN: &[(&str, &str)] = &[
     ("controls_menu", "Look Around"),
     ("controls_menu", "Accelerate / Brake"),
     ("controls_menu", "Unassigned:"),
+    ("main", "{}+ ... or let go"),
+    ("main", "press a button"),
     ("controls_menu", "{name}: {}+ ... or let go"),
     ("controls_menu", "{name}: press a button  {}"),
     (
@@ -417,11 +425,6 @@ pub const PORT_OWN: &[(&str, &str)] = &[
 /// `no_new_english_stand_ins`; read the original's fallback instead
 /// (`language::Strings::resolve`, or `None` for a label).
 pub const STAND_INS: &[(&str, &str)] = &[
-    // The dyno's peaks' formats and its seconds unit: the formats are
-    // fetched with the default string (`0x4FF9D0` at `0x54A9E3`,
-    // `0x54AE7F`); the dyno's own, left to it.
-    ("car_dyno", "%$3.1f %s^@%$d rpm"),
-    ("car_dyno", "Sec."),
     // The profiles' screens, MC_Main and the Profile Manager
     // (2026-12-11).
     ("front_end_menu", "Creating a new profile will result in any unsaved changes to the current profile to be lost. Are you sure you want to create a new profile?"),
@@ -430,10 +433,6 @@ pub const STAND_INS: &[(&str, &str)] = &[
     ("front_end_menu", "Load"),
     ("front_end_menu", "Delete"),
     ("front_end_menu", "Profile Manager"),
-    // The test list's buttons (`IG_PREV`, `IG_FIRST_RUN`: no read of
-    // either in the PC's code; the dyno's own).
-    ("main", "Previous"),
-    ("main", "First Run"),
     // The profile name screen.
     ("profile_name", "NAME"),
     ("profile_name", "Create User Name"),
@@ -2541,6 +2540,37 @@ mod tests {
         }
     }
 
+    /// The calls a sink's text is one of, chosen by an `if` or a `match`
+    /// in the sink itself (`label: if trunk { row.trunk_label() } else {
+    /// row.label().to_string() }`): each from its name to its bracket,
+    /// where [`value_call`] sees no one call.
+    fn chosen_calls(code: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
+        let start = code[from..to]
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map_or(to, |p| from + p);
+        if !(code[start..to].starts_with(b"if ") || code[start..to].starts_with(b"match ")) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for open in (start..to).filter(|&at| code[at] == b'(') {
+            let name = code[start..open]
+                .iter()
+                .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+                .map_or(start, |p| start + p + 1);
+            // In a branch's block, not in the condition.
+            let braces = code[start..name].iter().fold(0i32, |n, b| match b {
+                b'{' => n + 1,
+                b'}' => n - 1,
+                _ => n,
+            });
+            if name < open && braces > 0 && value_position(code, start, name) {
+                out.push((name, open + 1));
+            }
+        }
+        out
+    }
+
     /// The words the drawing sinks take through a call, not typed in them
     /// (`name: page.text(&strings)`, `draw_text(.., &page.title(..))`):
     /// the call a sink's text is ([`sink_values`], [`value_call`])
@@ -2554,11 +2584,12 @@ mod tests {
         let mut queue: Vec<(usize, usize, usize, usize)> = Vec::new();
         for (index, source) in parsed.iter().enumerate() {
             for (from, to) in sink_values(source) {
-                let Some((call_from, call_to)) = value_call(&source.code, from, to) else {
-                    continue;
-                };
-                for body in called_bodies(&parsed, index, call_from, call_to) {
-                    queue.push((body.0, body.1, body.2, 0));
+                let calls = value_call(&source.code, from, to)
+                    .map_or_else(|| chosen_calls(&source.code, from, to), |call| vec![call]);
+                for (call_from, call_to) in calls {
+                    for body in called_bodies(&parsed, index, call_from, call_to) {
+                        queue.push((body.0, body.1, body.2, 0));
+                    }
                 }
             }
         }
@@ -2624,8 +2655,7 @@ mod tests {
                 .any(|&(own_module, own)| own_module == module && own == literal)
         };
         // Through a call or a name, a key's stand-in is on [`STAND_INS`]
-        // instead (the test list's buttons' English, a `for`'s tuple beside
-        // its key).
+        // instead (a `for`'s tuple with the English beside its key).
         let new: Vec<String> = typed
             .iter()
             .filter(|(module, _, literal)| {
@@ -2822,10 +2852,18 @@ mod tests {
                 draw_text(font, 1, 2, white, 0.5, &page.title(strings).to_uppercase());
                 draw_text(font, 1, 2, white, 0.5, m::heading());
                 draw_text(font, 1, 2, white, 0.5, strings.get(KEY).unwrap_or(page.text(strings)));
-            }"#;
+                let row = feng::IconRow { icon: 1, label: if page.is(first("Not chosen")) { page.other().to_string() } else { third(strings) } };
+                let row = feng::IconRow { icon: 1, label: { let kept = log("Not a branch"); kept } };
+            }
+            fn first(name: &str) -> &'static str { "Not drawn either" }
+            fn third(strings: &Strings) -> &'static str { "A branch's words" }
+            impl Page { fn other(self) -> &'static str { "Other words" } }"#;
         let found = drawn_through_calls(&[("m".to_string(), text.to_string())]);
         let words: Vec<&str> = found.iter().map(|(_, _, l)| l.as_str()).collect();
-        assert_eq!(words, ["Own words", "Path words"]);
+        assert_eq!(
+            words,
+            ["Own words", "Path words", "A branch's words", "Other words"]
+        );
     }
 
     /// The walk reads each shape: a sink's literal, a stand-in, a name.

@@ -253,6 +253,9 @@ impl TrackerCar {
 pub struct TrackerWorld<'a> {
     pub network: &'a Network,
     pub order: &'a [i32],
+    /// The routes' bounds in `order`'s order (ours, for the search's time
+    /// only: the same node with it or without).
+    pub index: Option<&'a RouteIndex>,
     pub intersections: &'a [[i16; 2]],
     pub endpoints: &'a [[i16; 2]],
     pub stacks: &'a [Stack],
@@ -462,29 +465,64 @@ pub fn select(
     race: &Race,
     walls: Option<&dyn Walls>,
 ) -> Option<(i32, usize)> {
-    let mut best = if flags & SELECT_NEAR != 0 {
+    let best = if flags & SELECT_NEAR != 0 {
         NEAR_BEST
     } else {
         crate::car_reset::SEARCH_BEST
     };
-    let race_coord = race.coord(coord);
-    let race_metric = flags & SELECT_RACE != 0 && race.route;
-    let mut chosen = None;
+    let mut near = NearestRoute::new(position, coord, flags, race, best);
     for id in order {
-        let Some(segment) = network.get(id) else {
-            continue;
-        };
+        if let Some(segment) = network.get(id) {
+            near.offer(*id, segment, walls);
+        }
+    }
+    near.chosen
+}
+
+/// [`select`]'s state over the routes: the best metric so far and its node.
+struct NearestRoute<'a> {
+    position: [f32; 3],
+    flags: u32,
+    race: &'a Race,
+    race_coord: Option<RaceCoord>,
+    race_metric: bool,
+    best: f32,
+    chosen: Option<(i32, usize)>,
+}
+
+impl<'a> NearestRoute<'a> {
+    fn new(position: [f32; 3], coord: f32, flags: u32, race: &'a Race, best: f32) -> Self {
+        NearestRoute {
+            position,
+            flags,
+            race,
+            race_coord: race.coord(coord),
+            race_metric: flags & SELECT_RACE != 0 && race.route,
+            best,
+            chosen: None,
+        }
+    }
+
+    /// One route in its turn.
+    fn offer(
+        &mut self,
+        id: i32,
+        segment: &crate::ai_collection::Segment,
+        walls: Option<&dyn Walls>,
+    ) {
+        let (position, flags, best) = (self.position, self.flags, self.best);
         if flags & SELECT_LANES != 0 && !any_lane(segment) {
-            continue;
+            return;
         }
         if flags & SELECT_NO_LANES != 0 && any_lane(segment) {
-            continue;
+            return;
         }
-        let Some(k) = nearest_node_on(segment, position, best, flags, race_coord.as_ref()) else {
-            continue;
+        let race_coord = self.race_coord.as_ref();
+        let Some(k) = nearest_node_on(segment, position, best, flags, race_coord) else {
+            return;
         };
         let n = &segment.nodes[k];
-        let metric = match (race_metric, race_coord.as_ref()) {
+        let metric = match (self.race_metric, race_coord) {
             (true, Some(race)) => crate::ai_route::race_metric(n, position, race) as f32,
             _ => distance3(node_position(n), position) as f32,
         };
@@ -497,7 +535,7 @@ pub fn select(
         if flags & SELECT_INSIDE != 0 {
             let previous = k.checked_sub(1).map(|j| &segment.nodes[j]);
             let xy = [position[0], position[1]];
-            let (across, along) = if race.backward {
+            let (across, along) = if self.race.backward {
                 (
                     outside_across_backward(n, previous, position) as f32,
                     outside_ends(n, previous, position, true),
@@ -506,11 +544,11 @@ pub fn select(
                 (outside_across(n, xy) as f32, outside_along(n, previous, xy))
             };
             if 0.0 <= across || 0.0 <= along {
-                continue;
+                return;
             }
         }
         if !(level && metric < best) {
-            continue;
+            return;
         }
         if metric < crate::car_reset::GEOMETRY_METRIC && flags & SELECT_WALLS != 0 {
             if let Some(walls) = walls {
@@ -518,14 +556,104 @@ pub fn select(
                 if walls.line_blocked(point, position)
                     || walls.sphere_blocked(point, crate::car_reset::SPHERE_RADIUS)
                 {
-                    continue;
+                    return;
                 }
             }
         }
-        best = metric;
-        chosen = Some((*id, k));
+        self.best = metric;
+        self.chosen = Some((id, k));
     }
-    chosen
+}
+
+/// The routes' header bounds in load order, kept together (ours): a node is
+/// sought on hundreds of routes, each a map's lookup away, and all but a few
+/// answer by their bounds alone.
+#[derive(Clone, Debug, Default)]
+pub struct RouteIndex {
+    rows: Vec<(i32, [f32; 4])>,
+    /// Whether every route's nodes lie in its bounds, so that a route whose
+    /// bounds are past a distance has no node within it.
+    holds: bool,
+}
+
+/// The distances [`RouteIndex::select`] starts its best at, one after
+/// another, and the share of one a metric must lie under to be the answer
+/// (the bounds are compared in `f32`).
+const NEAR_STARTS: [f32; 2] = [100.0, 400.0];
+const NEAR_SHARE: f32 = 0.999;
+
+impl RouteIndex {
+    pub fn new(network: &Network, order: &[i32]) -> RouteIndex {
+        let mut index = RouteIndex {
+            rows: Vec::with_capacity(order.len()),
+            holds: true,
+        };
+        for id in order {
+            let Some(segment) = network.get(id) else {
+                continue;
+            };
+            let bounds = crate::ai_route::bounds(segment);
+            let [x0, y0, x1, y1] = bounds;
+            index.holds &= segment
+                .nodes
+                .iter()
+                .all(|n| x0 <= n.xy[0] && n.xy[0] <= x1 && y0 <= n.xy[1] && n.xy[1] <= y1);
+            index.rows.push((*id, bounds));
+        }
+        index
+    }
+
+    /// [`select`] with no walls, the same answer: the best started near and
+    /// widened until something is found under it. The answer is the first
+    /// route of the least metric whatever the best starts at, as long as it
+    /// starts over that metric: a route's own search keeps its nearest node
+    /// under any start over it, and a metric is never less than the distance
+    /// (`race_metric`), so a route left out by its bounds could not have won.
+    pub fn select(
+        &self,
+        network: &Network,
+        position: [f32; 3],
+        coord: f32,
+        flags: u32,
+        race: &Race,
+    ) -> Option<(i32, usize)> {
+        let full = if flags & SELECT_NEAR != 0 {
+            NEAR_BEST
+        } else {
+            crate::car_reset::SEARCH_BEST
+        };
+        for start in NEAR_STARTS {
+            if !self.holds || start >= full {
+                break;
+            }
+            let found = self.under(network, position, coord, flags, race, start);
+            if let Some((node, _)) = found.filter(|(_, metric)| *metric < start * NEAR_SHARE) {
+                return Some(node);
+            }
+        }
+        self.under(network, position, coord, flags, race, full)
+            .map(|(node, _)| node)
+    }
+
+    fn under(
+        &self,
+        network: &Network,
+        position: [f32; 3],
+        coord: f32,
+        flags: u32,
+        race: &Race,
+        start: f32,
+    ) -> Option<((i32, usize), f32)> {
+        let mut near = NearestRoute::new(position, coord, flags, race, start);
+        for (id, bounds) in &self.rows {
+            if crate::ai_route::in_bounds(bounds, position, near.best) {
+                if let Some(segment) = network.get(id) {
+                    near.offer(*id, segment, None);
+                }
+            }
+        }
+        near.chosen.map(|node| (node, near.best))
+    }
 }
 
 /// `0x411490`'s held node: refined to its own route's nearest node within
@@ -893,8 +1021,11 @@ impl Tracker {
             } else {
                 ACQUIRE_BASE | SELECT_INSIDE
             };
-            let select = |flags: u32| {
-                select(
+            let select = |flags: u32| match world.index {
+                Some(index) => {
+                    index.select(world.network, car.position, car.coord, flags, &world.race)
+                }
+                None => select(
                     world.network,
                     world.order,
                     car.position,
@@ -902,7 +1033,7 @@ impl Tracker {
                     flags,
                     &world.race,
                     None,
-                )
+                ),
             };
             self.route.node = select(base | ACQUIRE_STRICT)
                 .or_else(|| select(base))
@@ -1481,6 +1612,7 @@ mod tests {
         TrackerWorld {
             network,
             order,
+            index: None,
             intersections: &[],
             endpoints: &[],
             stacks: &[],
@@ -1648,6 +1780,124 @@ mod tests {
         let mut tracker = Tracker::default();
         tracker.acquire(&world, &car(34.0, 7.0, 0.0), false);
         assert_eq!(tracker.node(), None);
+    }
+
+    /// The index's search (ours) gives the node the whole search gives, on
+    /// free roam's roads and a race's, on the road, beside it and far from
+    /// any, for each of the asks and each of the race's metrics.
+    #[test]
+    fn the_index_finds_the_node_the_whole_search_finds() {
+        let mut seed = 0x2545_F491u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f64::from(seed) / f64::from(u32::MAX)
+        };
+        for (region, name) in [
+            ("A", "RoutesFreeRoam.bin"),
+            ("A", "Routes4001F.bin"),
+            ("A", "Routes4014F.bin"),
+        ] {
+            let Some(file) = route_file(region, name) else {
+                continue;
+            };
+            let network = &file.network;
+            let order: Vec<i32> = network.keys().copied().collect();
+            let index = RouteIndex::new(network, &order);
+            assert!(index.holds, "{name}: a node outside its route's bounds");
+            let nodes: Vec<&Node> = network.values().flat_map(|s| &s.nodes).collect();
+            let races = [
+                Race::default(),
+                Race {
+                    route: true,
+                    looped: None,
+                    backward: false,
+                },
+                Race {
+                    route: true,
+                    looped: Some(3000.0),
+                    backward: true,
+                },
+            ];
+            let (mut whole, mut near) = (0u128, 0u128);
+            let (mut found, mut asks) = (0usize, 0usize);
+            for turn in 0..3000 {
+                let n = nodes[(random() * (nodes.len() - 1) as f64) as usize];
+                let off = [0.0, 6.0, 60.0, 900.0][turn % 4];
+                let mut p = node_position(n);
+                p[0] += ((random() - 0.5) * off) as f32;
+                p[1] += ((random() - 0.5) * off) as f32;
+                p[2] += ((random() - 0.5) * 12.0) as f32;
+                let race = &races[turn % races.len()];
+                let coord = n.coord + ((random() - 0.5) * 400.0) as f32;
+                for flags in [
+                    ACQUIRE_BASE | ACQUIRE_STRICT,
+                    ACQUIRE_BASE,
+                    ACQUIRE_BASE | SELECT_INSIDE,
+                    0,
+                ] {
+                    let started = std::time::Instant::now();
+                    let all = select(network, &order, p, coord, flags, race, None);
+                    whole += started.elapsed().as_nanos();
+                    let started = std::time::Instant::now();
+                    let by_index = index.select(network, p, coord, flags, race);
+                    near += started.elapsed().as_nanos();
+                    assert_eq!(by_index, all, "{name} {p:?} {flags:#x}");
+                    asks += 1;
+                    found += usize::from(all.is_some());
+                }
+            }
+            assert!(found > asks / 2 && found < asks, "{found} of {asks}");
+            eprintln!(
+                "{name}: {} routes, {} nodes; an ask {:.1} us whole, {:.1} us by the index",
+                order.len(),
+                nodes.len(),
+                whole as f64 / asks as f64 / 1000.0,
+                near as f64 / asks as f64 / 1000.0
+            );
+        }
+        // A car beside the roads all along, its node sought every frame:
+        // the whole update with and without the index.
+        let Some(file) = route_file("A", "RoutesFreeRoam.bin") else {
+            return;
+        };
+        let order: Vec<i32> = file.network.keys().copied().collect();
+        let index = RouteIndex::new(&file.network, &order);
+        let tuning = tuning();
+        let world = |index| TrackerWorld {
+            index,
+            intersections: &file.intersections,
+            endpoints: &file.endpoints,
+            stacks: &file.stacks,
+            ..world(&file.network, &order, &tuning)
+        };
+        let (plain, indexed) = (world(None), world(Some(&index)));
+        let at = |k: usize| car(300.0 + k as f32 * 0.7, -900.0 + k as f32 * 0.4, 20.0);
+        let mut trackers = [Tracker::new(&plain, &at(0)), Tracker::new(&indexed, &at(0))];
+        let mut took = [0u128; 2];
+        let mut sought = 0usize;
+        for k in 1..1500 {
+            let mut changes = Vec::new();
+            for (tracker, (world, took)) in trackers
+                .iter_mut()
+                .zip([&plain, &indexed].into_iter().zip(&mut took))
+            {
+                let started = std::time::Instant::now();
+                changes.push(tracker.update(world, &at(k), 1.0 / 30.0));
+                *took += started.elapsed().as_nanos();
+            }
+            assert_eq!(trackers[0].node(), trackers[1].node(), "{k}");
+            assert_eq!(trackers[0].forward(), trackers[1].forward(), "{k}");
+            assert_eq!(trackers[0].path(), trackers[1].path(), "{k}");
+            sought += usize::from(changes[0].sought);
+        }
+        assert!(sought > 100, "{sought}");
+        eprintln!(
+            "an update {:.1} us whole, {:.1} us by the index, {sought} of 1499 sought",
+            took[0] as f64 / 1499.0e3,
+            took[1] as f64 / 1499.0e3
+        );
     }
 
     /// `0x40F180`'s `0x800` (`0x40F1C5`): the best starts at 100 m
@@ -1948,6 +2198,7 @@ mod tests {
         let world = TrackerWorld {
             network,
             order: &order,
+            index: None,
             intersections: &file.intersections,
             endpoints: &file.endpoints,
             stacks: &file.stacks,
@@ -2030,6 +2281,7 @@ mod tests {
         let world = TrackerWorld {
             network,
             order: &order,
+            index: None,
             intersections: &file.intersections,
             endpoints: &file.endpoints,
             stacks: &file.stacks,
@@ -2098,6 +2350,7 @@ mod tests {
             let world = TrackerWorld {
                 network,
                 order: &order,
+                index: None,
                 intersections: &file.intersections,
                 endpoints: &file.endpoints,
                 stacks: &alone,
@@ -2161,7 +2414,7 @@ mod tests {
         let Some(roam) = route_file("A", "RoutesFreeRoam.bin") else {
             return;
         };
-        assert!(roam.stacks.iter().all(|s| s.coord == 0.0));
+        assert!(roam.stacks.is_empty());
     }
 
     /// The player's row (`racer_others`) from the switch ([`follow`]): with

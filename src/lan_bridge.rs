@@ -9,9 +9,13 @@
 //! `net_session::MODE_*`: 0 Circuit, 1 Sprint, 2 Drag, 3 Drift, 4 URL, 8
 //! Outrun, 10 Street X).
 
-use crate::lan_screens::{text, Ask, Event, GameSetup, LobbyGame, LobbyView, RoomPlayer, RoomView};
+use crate::lan_screens::{
+    text, Ask, CarLook, Event, GameOptions, GameSetup, LobbyGame, LobbyView, RoomPlayer, RoomView,
+    Typing, UNRATED_CLASS,
+};
 use crate::net_session::{GameView, Phase, Session, SessionEvent, Snapshot};
 use crate::net_wire::{GameSettings, Notice};
+use crate::savegame::CarSave;
 
 /// Two players at the least: the session's start rule (ours, `0x4D1EA0`'s
 /// unread, the plan's parked ruling).
@@ -30,6 +34,7 @@ pub fn lobby_view(snapshot: &Snapshot) -> LobbyView {
             .games
             .iter()
             .map(|game| LobbyGame {
+                id: game.id,
                 name: game.settings.name.clone(),
                 kind: u32::from(game.settings.mode),
                 track: game.settings.track as u16,
@@ -37,6 +42,10 @@ pub fn lobby_view(snapshot: &Snapshot) -> LobbyView {
                 max_players: game.settings.max_players,
                 ping_ms: ping,
                 password: game.locked,
+                started: game.started,
+                collisions: game.settings.collisions,
+                race_breaker: game.settings.race_breaker,
+                class: game.settings.class.checked_sub(1),
             })
             .collect(),
         players_online: snapshot
@@ -48,13 +57,25 @@ pub fn lobby_view(snapshot: &Snapshot) -> LobbyView {
     }
 }
 
+/// A member's car as the room shows it: its shown name, its class
+/// (`0x5B5330`, 0 the best), none where it cannot be rated, and what View
+/// Car shows of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoomCar {
+    pub name: String,
+    pub class: Option<u8>,
+    pub look: CarLook,
+}
+
 /// The room from the game this player is in: the host first, then by
-/// slot; a member's car its description's text (the car's handle).
+/// slot. A member's Challenge is its car's class less this player's own
+/// (`0x4BBA20`: `(3 - own) - (3 - theirs)`), "--" on one's own row.
 pub fn room_view(
     game: &GameView,
-    cars: impl Fn(u8) -> Option<String>,
+    cars: impl Fn(u8) -> Option<RoomCar>,
     starting_ms: Option<u32>,
 ) -> RoomView {
+    let own = cars(game.you).and_then(|car| car.class);
     let mut members = game.members.clone();
     members.sort_by_key(|member| member.slot);
     let me = members
@@ -65,12 +86,25 @@ pub fn room_view(
         host: game.is_host,
         players: members
             .iter()
-            .map(|member| RoomPlayer {
-                name: member.name.clone(),
-                ready: member.ready,
-                ping_ms: Some(u32::from(member.ping_ms)),
-                car: cars(member.slot).unwrap_or_default(),
-                challenge: None,
+            .map(|member| {
+                let car = cars(member.slot);
+                let theirs = car
+                    .as_ref()
+                    .and_then(|car| car.class)
+                    .filter(|_| member.slot != game.you);
+                let (name, look) =
+                    car.map_or((String::new(), None), |car| (car.name, Some(car.look)));
+                RoomPlayer {
+                    slot: member.slot,
+                    name: member.name.clone(),
+                    ready: member.ready,
+                    ping_ms: Some(u32::from(member.ping_ms)),
+                    car: name,
+                    look,
+                    challenge: own
+                        .zip(theirs)
+                        .map(|(own, theirs)| theirs as i8 - own as i8),
+                }
             })
             .collect(),
         me,
@@ -100,10 +134,13 @@ pub fn settings_of(setup: &GameSetup, host: &str) -> GameSettings {
         mode: setup.kind as u8,
         max_players: options.max_players,
         collisions: options.collisions,
-        // The wire's 0 None, 1 Evenly Matched; the screens' "None" is
-        // `any_class` (both read `0x85008C`, their senses differ: no race
-        // effect either way).
-        class: u8::from(!options.any_class),
+        // The wire's 0 None, else Evenly Matched, one past the host's
+        // car's class (the original's search flags name it, `0x5904C0`).
+        class: if options.any_class {
+            0
+        } else {
+            1 + setup.class.unwrap_or(UNRATED_CLASS).min(UNRATED_CLASS)
+        },
         race_breaker: options.race_breaker,
         laps: setup.laps.min(u16::from(u8::MAX)) as u8,
         password: if options.passworded {
@@ -124,13 +161,14 @@ pub fn carry(ask: Ask, session: &mut Session, snapshot: &Snapshot, host: &str) -
     match ask {
         // The server sends its games whenever they change.
         Ask::Games => None,
-        Ask::Join { game, password } => match snapshot.games.get(game) {
-            Some(listing) => {
-                session.join_game(listing.id, password.as_deref().unwrap_or(""));
+        Ask::Join { game, password } => {
+            if snapshot.games.iter().any(|listing| listing.id == game) {
+                session.join_game(game, password.as_deref().unwrap_or(""));
                 None
+            } else {
+                Some(Event::Refused(text::CANNOT_JOIN))
             }
-            None => Some(Event::Refused(text::CANNOT_JOIN)),
-        },
+        }
         Ask::Create(setup) => {
             session.set_car(setup.car.as_bytes());
             session.create_game(settings_of(&setup, host));
@@ -170,6 +208,46 @@ pub fn carry(ask: Ask, session: &mut Session, snapshot: &Snapshot, host: &str) -
             None
         }
     }
+}
+
+fn characters(text: &str) -> String {
+    format!("{} characters", text.chars().count())
+}
+
+/// A screen's ask for the run log, which its player may hand on: passwords
+/// and chat by their length alone (ours).
+pub fn ask_line(ask: &Ask) -> String {
+    match ask {
+        Ask::Join { game, password } => format!(
+            "Join {{ game: {game}, password: {} }}",
+            password.as_deref().map_or("none".to_string(), characters)
+        ),
+        Ask::Create(setup) => {
+            let mut shown = setup.clone();
+            for typed in [&mut shown.options.password, &mut shown.options.confirm] {
+                *typed = characters(typed);
+            }
+            format!("{:?}", Ask::Create(shown))
+        }
+        Ask::Chat { to, text } => format!("Chat {{ to: {to:?}, {} }}", characters(text)),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The LAN keyboard's answer for the run log: `typing` is the box it was
+/// for, `None` the server name's, whose address is given in part.
+pub fn typed_line(typing: Option<Typing>, answer: Option<&str>) -> String {
+    let what = match typing {
+        None => "name",
+        Some(Typing::Chat | Typing::Private(_)) => "chat",
+        Some(Typing::Join(_) | Typing::Password | Typing::Confirm) => "password",
+    };
+    let how = match (typing, answer) {
+        (_, None) => "cancelled".to_string(),
+        (None, Some(text)) => format!("typed {}", crate::net_node::logged_typed(text)),
+        (Some(_), Some(text)) => format!("typed {}", characters(text)),
+    };
+    format!("the {what} box {how}")
 }
 
 /// A room row's player's slot: the members by slot, as the room lists them.
@@ -244,6 +322,152 @@ pub fn car_of_text(text: &str) -> Option<(String, Vec<u32>)> {
         }
     }
     model.map(|model| (model, parts))
+}
+
+/// How a round trip rates, by the room's circles (`0x4BBA20`): to 50 ms
+/// good, to 150 fair, past it bad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Connection {
+    #[default]
+    Good,
+    Fair,
+    Bad,
+}
+
+/// A LAN race's connection beside the frame rate (ours, the Author's ask):
+/// "HOST" on the console holding the server, a joiner's round trip to it,
+/// "-- ms" before one is measured. Written only when it changes, so a frame
+/// that shows it makes nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionMark {
+    shown: Option<(bool, Option<u32>)>,
+    pub text: String,
+    pub connection: Connection,
+}
+
+impl ConnectionMark {
+    pub fn update(&mut self, hosting: bool, rtt_ms: Option<f64>) {
+        let rtt = rtt_ms
+            .filter(|rtt| !hosting && rtt.is_finite())
+            .map(|rtt| rtt.round().clamp(0.0, 9999.0) as u32);
+        if self.shown == Some((hosting, rtt)) {
+            return;
+        }
+        self.shown = Some((hosting, rtt));
+        self.text = match rtt {
+            _ if hosting => "HOST".to_string(),
+            Some(rtt) => format!("{rtt} ms"),
+            None => "-- ms".to_string(),
+        };
+        self.connection = match rtt {
+            Some(151..) => Connection::Bad,
+            Some(51..) => Connection::Fair,
+            _ => Connection::Good,
+        };
+    }
+}
+
+/// The car slots a car's look has (`career_dday::Preset`'s hashes).
+const CAR_SLOTS: usize = 170;
+/// A slot left at its stock part, among a preset's hashes
+/// (`racer_dress::Dresser::preset`).
+const STOCK_PART: u32 = 1;
+
+/// [`car_text`] of a car as the garage keeps it: its parts by car slot, as
+/// a preset's, and its performance (`perf`, the levels; `fitted`, the
+/// parts' ids where they are not the levels' packages) for View Car's
+/// bars and the room's Challenge.
+pub fn save_text(car: &CarSave) -> String {
+    let mut parts = [STOCK_PART; CAR_SLOTS];
+    let body = car
+        .parts
+        .iter()
+        .map(|&(slot, hash)| (slot.car_slot() as usize, hash));
+    let custom = car
+        .custom
+        .iter()
+        .map(|&(slot, hash)| (usize::from(slot), hash));
+    for (slot, hash) in body.chain(custom) {
+        if let Some(part) = parts.get_mut(slot) {
+            *part = hash;
+        }
+    }
+    let end = parts
+        .iter()
+        .rposition(|&hash| hash != STOCK_PART)
+        .map_or(0, |last| last + 1);
+    car_text(&car.model, &parts[..end]) + &performance_text(car)
+}
+
+/// The performance lines of a car's text.
+pub fn performance_text(car: &CarSave) -> String {
+    let list = |bytes: &[u8]| {
+        let bytes: Vec<String> = bytes.iter().map(u8::to_string).collect();
+        bytes.join(",")
+    };
+    let mut text = format!("perf={}\n", list(&car.performance));
+    if let Some(ids) = &car.perf_parts {
+        text += &format!("fitted={}\n", list(ids));
+    }
+    text
+}
+
+/// A car's text as a car to show: its parts fitted as a preset's, its
+/// performance as sent, stock where it was not; none without a model. The
+/// text is another console's: a value out of range is dropped, and the
+/// caller takes only a model it knows.
+pub fn save_of_text(text: &str) -> Option<CarSave> {
+    let (model, mut parts) = car_of_text(text)?;
+    parts.truncate(CAR_SLOTS);
+    for hash in &mut parts {
+        if *hash == STOCK_PART {
+            *hash = 0;
+        }
+    }
+    let mut car = crate::career_dday::preset_car(&crate::career_dday::Preset {
+        model,
+        name: String::new(),
+        hash: 0,
+        performance_level: 0,
+        parts,
+        performance: Vec::new(),
+    });
+    let list = |line: &str| -> Vec<u8> {
+        line.split(',')
+            .filter_map(|n| n.trim().parse().ok())
+            .collect()
+    };
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("perf", levels)) => {
+                for (level, sent) in car.performance.iter_mut().zip(list(levels)) {
+                    *level = sent.min(3);
+                }
+            }
+            Some(("fitted", ids)) => {
+                let mut ids = list(ids);
+                ids.retain(|&id| usize::from(id) < crate::car_upgrades::PART_COUNT);
+                ids.truncate(crate::car_upgrades::PART_COUNT);
+                car.perf_parts = Some(ids);
+            }
+            _ => {}
+        }
+    }
+    Some(car)
+}
+
+/// This player's online settings back from a race, which the original
+/// keeps and the port's race, a run of its own, drops: the game's own, as
+/// its host set them and a join copied them (`0x58B070`), the restriction
+/// the host's alone.
+pub fn options_back(settings: &GameSettings, hosting: bool) -> GameOptions {
+    GameOptions {
+        kind: u32::from(settings.mode),
+        collisions: settings.collisions,
+        race_breaker: settings.race_breaker,
+        any_class: !hosting || settings.class == 0,
+        ..GameOptions::default()
+    }
 }
 
 /// The race a room's game names, as Quick Race runs it for the network:
@@ -336,8 +560,27 @@ pub fn axes_of_quat(q: [f32; 4]) -> [[f32; 3]; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lan_screens::GameOptions;
     use crate::net_wire::{Listing, RoomMember};
+
+    /// Every mode the lobby offers loads a race of its own kind, with nobody
+    /// the computer drives.
+    #[test]
+    fn every_mode_offered_loads_its_race() {
+        use crate::net_session as net;
+        for (mode, race_type) in [
+            (net::MODE_CIRCUIT, 0),
+            (net::MODE_SPRINT, 1),
+            (net::MODE_DRAG, 4),
+            (net::MODE_DRIFT, 5),
+            (net::MODE_URL, 0),
+            (net::MODE_OUTRUN, 0),
+            (net::MODE_STREET_X, 2),
+        ] {
+            let setup = race_setup(&GameSettings { mode, ..settings() });
+            assert_eq!(setup.race_type(), Some(race_type), "{mode}");
+            assert_eq!((setup.opponents, setup.traffic), (0, 0));
+        }
+    }
 
     fn settings() -> GameSettings {
         GameSettings {
@@ -387,6 +630,8 @@ mod tests {
         );
         assert_eq!((game.ping_ms, game.password), (Some(62), true));
         assert_eq!(game.name, "Vita 3");
+        assert_eq!((game.id, game.started, game.class), (7, false, None));
+        assert!(game.collisions && !game.race_breaker);
     }
 
     #[test]
@@ -416,10 +661,22 @@ mod tests {
             members: vec![member(1, "Vita 3", true), member(0, "PC", false)],
             results: Vec::new(),
         };
-        let view = room_view(&game, |slot| Some(format!("car {slot}")), None);
+        let car = |slot| {
+            Some(RoomCar {
+                name: format!("car {slot}"),
+                class: Some(2 * slot),
+                look: CarLook::default(),
+            })
+        };
+        let view = room_view(&game, car, None);
         assert_eq!(view.players[0].name, "PC");
         assert_eq!(view.me, 1);
         assert_eq!(view.players[1].car, "car 1");
+        // The host's class 0 against this player's own 2, and one's own row.
+        assert_eq!(view.players[0].challenge, Some(-2));
+        assert_eq!(view.players[1].challenge, None);
+        let unrated = room_view(&game, |_| None, None);
+        assert_eq!(unrated.players[0].challenge, None);
         assert_eq!(view.countdown(), Some(8));
         assert!(!view.countdown_done());
         assert_eq!(view.starting_ms, None);
@@ -443,6 +700,7 @@ mod tests {
             laps: 1,
             options,
             car: "SUPRA".into(),
+            class: Some(2),
         };
         let record = settings_of(&setup, "Vita 3");
         assert_eq!(
@@ -451,6 +709,48 @@ mod tests {
         );
         assert_eq!((record.password.as_str(), record.class), ("", 0));
         assert_eq!(record.name, "Vita 3");
+        // Evenly Matched goes as the host's class after 0, none; a car not
+        // rated as the lowest.
+        let mut setup = setup;
+        setup.options.any_class = false;
+        assert_eq!(settings_of(&setup, "Vita 3").class, 3);
+        setup.class = None;
+        assert_eq!(settings_of(&setup, "Vita 3").class, 4);
+        let mut listed = settings();
+        listed.class = 3;
+        let back = |hosting| {
+            let options = options_back(&listed, hosting);
+            assert!(options.collisions && !options.race_breaker);
+            (options.kind, options.any_class)
+        };
+        assert_eq!((back(true), back(false)), ((1, false), (1, true)));
+        let view = lobby_view(&snapshot(vec![Listing {
+            id: 1,
+            settings: listed,
+            locked: false,
+            started: false,
+            players: 1,
+        }]));
+        assert_eq!(view.games[0].class, Some(2));
+        // An Outrun as Create Game makes it, on another player's lobby: the
+        // filter on Outrun lists it, on a circuit it does not.
+        setup.kind = crate::quick_race::kind::OUTRUN;
+        setup.options.any_class = true;
+        let view = lobby_view(&snapshot(vec![Listing {
+            id: 1,
+            settings: settings_of(&setup, "Vita 3"),
+            locked: false,
+            started: false,
+            players: 1,
+        }]));
+        let filter = |kind| GameOptions {
+            kind,
+            ..setup.options.clone()
+        };
+        let outrun = crate::quick_race::kind::OUTRUN;
+        assert!(crate::lan_screens::FILTER_MODES.contains(&outrun));
+        assert!(filter(outrun).admits(&view.games[0], 0));
+        assert!(!filter(0).admits(&view.games[0], 0));
     }
 
     #[test]
@@ -476,6 +776,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_connection_mark_names_the_host_or_the_round_trip() {
+        let mut mark = ConnectionMark::default();
+        assert_eq!(mark.text, "");
+        let mut shows = |hosting, rtt| {
+            mark.update(hosting, rtt);
+            (mark.text.clone(), mark.connection)
+        };
+        assert_eq!(shows(false, None), ("-- ms".into(), Connection::Good));
+        assert_eq!(shows(false, Some(23.4)), ("23 ms".into(), Connection::Good));
+        assert_eq!(shows(false, Some(50.6)), ("51 ms".into(), Connection::Fair));
+        assert_eq!(
+            shows(false, Some(400.0)),
+            ("400 ms".into(), Connection::Bad)
+        );
+        assert_eq!(
+            shows(false, Some(f64::NAN)),
+            ("-- ms".into(), Connection::Good)
+        );
+        assert_eq!(shows(true, Some(400.0)), ("HOST".into(), Connection::Good));
+    }
+
+    #[test]
+    fn a_garage_car_goes_by_its_slots_with_its_performance() {
+        use crate::car_body::BodySlot;
+        let mut car = CarSave::stock("SUPRA");
+        let slot = BodySlot::ALL[3];
+        car.parts = vec![(slot, 0x0123_ABCD)];
+        car.custom = vec![(63, 0xFFFF_0000), (153, 0x55)];
+        car.performance[2] = 3;
+        let text = save_text(&car);
+        assert!(text.len() < crate::net_wire::DESCRIPTION_MAX);
+        // A racer is dressed by the slots; the rest stay stock.
+        let (model, parts) = car_of_text(&text).unwrap();
+        assert_eq!(model, "SUPRA");
+        assert_eq!(parts.len(), 154);
+        assert_eq!(parts[slot.car_slot() as usize], 0x0123_ABCD);
+        assert_eq!((parts[63], parts[64], parts[153]), (0xFFFF_0000, 1, 0x55));
+        assert_eq!(save_of_text(&text), Some(car.clone()));
+        // Its fitted parts by id, and what another console may not send.
+        car.perf_parts = Some(vec![4, 67]);
+        assert_eq!(save_of_text(&save_text(&car)), Some(car));
+        let odd = save_of_text("model=RX8\nparts=\nperf=9,x,1\nfitted=2,68,300\n").unwrap();
+        assert_eq!(odd.performance[..3], [3, 1, 0]);
+        assert_eq!(odd.perf_parts, Some(vec![2]));
+        // An older console's text has no performance.
+        assert_eq!(
+            save_of_text("model=RX8\nparts=\n"),
+            Some(CarSave::stock("RX8"))
+        );
+        assert_eq!(save_of_text("stock:SUPRA"), None);
     }
 
     #[test]
@@ -530,5 +883,57 @@ mod tests {
             event_of(&SessionEvent::JoinedGame { id: 7 }, false),
             Some(Event::InRoom)
         );
+    }
+
+    /// Nothing typed as a password, and no chat, in the run log's lines.
+    #[test]
+    fn passwords_and_chat_stay_out_of_the_run_log() {
+        let options = GameOptions {
+            passworded: true,
+            password: "hunter2".into(),
+            confirm: "hunter2".into(),
+            ..GameOptions::default()
+        };
+        let setup = GameSetup {
+            kind: 1,
+            track: 1402,
+            reverse: false,
+            laps: 1,
+            options,
+            car: "SUPRA".into(),
+            class: None,
+        };
+        let asks = [
+            Ask::Create(setup),
+            Ask::Join {
+                game: 2,
+                password: Some("hunter2".into()),
+            },
+            Ask::Chat {
+                to: Some(1),
+                text: "hunter2".into(),
+            },
+        ];
+        for ask in &asks {
+            let line = ask_line(ask);
+            assert!(!line.contains("hunter2"), "{line}");
+            assert!(line.contains("7 characters"), "{line}");
+        }
+        assert_eq!(ask_line(&Ask::Start), "Start");
+        for typing in [
+            Typing::Join(0),
+            Typing::Password,
+            Typing::Confirm,
+            Typing::Chat,
+            Typing::Private(1),
+        ] {
+            let line = typed_line(Some(typing), Some("hunter2"));
+            assert!(line.ends_with("box typed 7 characters"), "{line}");
+        }
+        assert_eq!(
+            typed_line(None, Some("81.2.3.4:9900")),
+            "the name box typed 81.2.x.x:9900"
+        );
+        assert_eq!(typed_line(None, None), "the name box cancelled");
     }
 }

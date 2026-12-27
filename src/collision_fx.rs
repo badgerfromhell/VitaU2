@@ -23,6 +23,13 @@
 //! effect at the car's attachment (`0x615CC0`; the definition's `+0x5C`, 2
 //! the rear axle's middle).
 //!
+//! **A prop's own** ([`PropBursts`]; `0x5ADF90`, `0x5A8D50`, `0x48BC50`,
+//! `0x5A8C80`): a barrel's water, a greenhouse door's glass. A prop model's
+//! record names two groups, fired once a body: `+0x88`'s at its first real
+//! strike, running on from the moving body, and `+0x84`'s when its anchor
+//! gives, from where it stood. Each emitter runs its definition's own time
+//! (`+0x24`), unless the body goes first.
+//!
 //! Ours: the frame hold sheds these with the car's other effects (they run
 //! in `main.rs`'s `car_fx`, whose retention is the hold's smoke share), and
 //! Particle System stops their births, as the original's `+0x21` does.
@@ -232,6 +239,141 @@ pub fn births(rate: f32, share: f32, t: f32, random: &mut dyn FnMut() -> f32) ->
     count
 }
 
+/// The most of a prop's emitters running at once: two for each loose prop.
+const PROP_BURSTS: usize = 2 * crate::props::POOL;
+
+/// One emitter fired by a prop, while it runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PropBurst {
+    record: usize,
+    prop: usize,
+    emitter: usize,
+    /// The first strike's, which rides the body; else where it stood.
+    rides: bool,
+    rate: [f32; 2],
+    left: f32,
+    next_in: f32,
+    /// What a torn anchor's births carry: the body's velocity at the first
+    /// frame after (`0x5A8CF5`, `+0x504` from 1 to 2).
+    carried: Option<[f32; 3]>,
+}
+
+/// The births of one frame of a prop's emitter, for the particles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PropBirths {
+    pub emitter: usize,
+    pub frame: [[f32; 4]; 4],
+    pub count: usize,
+    pub carried: [f32; 3],
+}
+
+/// The effects struck props run (`0x5ADF90`, `0x5A8D50`).
+#[derive(Clone, Debug)]
+pub struct PropBursts {
+    running: Vec<PropBurst>,
+    random: u32,
+}
+
+impl Default for PropBursts {
+    fn default() -> Self {
+        PropBursts {
+            running: Vec::with_capacity(PROP_BURSTS),
+            random: 0x2545_F491,
+        }
+    }
+}
+
+impl PropBursts {
+    /// `0x7F3940`'s draw, 0 to 1.
+    fn draw(random: &mut u32) -> f32 {
+        *random ^= *random << 17;
+        *random ^= *random >> 13;
+        *random ^= *random << 5;
+        (*random & 0x7FFF_FFFF) as f32 * 4.656_613e-10
+    }
+
+    /// `0x48BC50`: `emitter` running from now for `duration[0] (1 - share)`
+    /// and up to its `share` more, its first birth at once.
+    pub fn fire(
+        &mut self,
+        (record, prop): (usize, usize),
+        emitter: usize,
+        duration: [f32; 2],
+        rate: [f32; 2],
+        rides: bool,
+    ) {
+        if self.running.len() >= PROP_BURSTS {
+            return;
+        }
+        let varied = duration[0] * duration[1];
+        self.running.push(PropBurst {
+            record,
+            prop,
+            emitter,
+            rides,
+            rate,
+            left: duration[0] - varied + Self::draw(&mut self.random) * varied,
+            next_in: 0.0,
+            carried: None,
+        });
+    }
+
+    /// One frame of `dt` seconds (`0x5A8C80`, `0x491E50`): each emitter's
+    /// births handed to `born`, from `seat`, its body's; none is left of a
+    /// body that has gone (`0x48BD70`) or of a time run out.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        seat: impl Fn(usize, usize) -> Option<crate::props::Seat>,
+        mut born: impl FnMut(PropBirths),
+    ) {
+        let random = &mut self.random;
+        self.running.retain_mut(|burst| {
+            let Some(seat) = seat(burst.record, burst.prop) else {
+                return false;
+            };
+            let torn = *burst.carried.get_or_insert(seat.velocity);
+            let (frame, carried) = if burst.rides {
+                (seat.now, seat.velocity)
+            } else {
+                (seat.stood, torn)
+            };
+            let mut budget = dt.min(burst.left).max(0.0);
+            burst.left -= dt;
+            let mut count = 0;
+            while burst.next_in <= budget && count < 4096 {
+                budget -= burst.next_in;
+                count += 1;
+                let rate = burst.rate[0] * (1.0 - Self::draw(random) * burst.rate[1]);
+                burst.next_in = if rate > 0.0 {
+                    (1.0 / rate).min(LONGEST_INTERVAL)
+                } else {
+                    IDLE_INTERVAL
+                };
+            }
+            burst.next_in -= budget;
+            if count > 0 {
+                born(PropBirths {
+                    emitter: burst.emitter,
+                    frame,
+                    count,
+                    carried,
+                });
+            }
+            burst.left > 0.0
+        });
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.running.is_empty()
+    }
+
+    /// The world made anew or a replay's snapshot put back.
+    pub fn clear(&mut self) {
+        self.running.clear();
+    }
+}
+
 /// The frame a contact's burst is born in (`0x5DC4C0`, `0x43C780`): no
 /// turn, at the point.
 pub fn contact_frame(point: [f32; 3]) -> [[f32; 4]; 4] {
@@ -289,6 +431,127 @@ mod tests {
             [(Kind::Scrape, 1.0), (Kind::Hit, 1.0)]
         );
         assert!(contact(CAR, WALL, 20.0, 60.0, 50.0).is_empty());
+    }
+
+    /// A barrel's water (`BARREL_WATERA`: 0.5 s less up to 0.3 of it, 125 a
+    /// second) rides it and stops on time; a torn one's stays where it stood
+    /// with the first frame's velocity; a door's glass goes with the door
+    /// (`0x48BD70`); the pool of them never grows on the heap.
+    #[test]
+    fn a_props_emitters_run_their_time() {
+        let at = |x: f32| {
+            let mut frame = contact_frame([x, 0.0, 1.0]);
+            frame[0][0] = 0.5;
+            frame
+        };
+        let mut fx = PropBursts::default();
+        let room = fx.running.capacity();
+        for _ in 0..PROP_BURSTS + 8 {
+            fx.fire((1, 0), 7, [0.5, 0.3], [125.0, 0.0], true);
+        }
+        assert_eq!(fx.running.len(), PROP_BURSTS);
+        assert_eq!(fx.running.capacity(), room);
+        assert!(fx.running.iter().all(|b| (0.35..=0.5).contains(&b.left)));
+        fx.clear();
+        fx.fire((1, 0), 7, [0.5, 0.3], [125.0, 0.0], true);
+        fx.fire((1, 1), 8, [0.5, 0.0], [30.0, 0.0], false);
+        let mut born = [0usize; 2];
+        let mut lasted = [0usize; 2];
+        for frame in 0..60 {
+            let x = frame as f32;
+            fx.step(
+                1.0 / 60.0,
+                |record, _| {
+                    assert_eq!(record, 1);
+                    Some(crate::props::Seat {
+                        now: at(x),
+                        stood: at(-1.0),
+                        velocity: [x + 1.0, 0.0, 0.0],
+                    })
+                },
+                |births| {
+                    let which = births.emitter - 7;
+                    born[which] += births.count;
+                    lasted[which] = frame + 1;
+                    let (place, carried) = [(x, x + 1.0), (-1.0, 1.0)][which];
+                    assert_eq!(births.frame, at(place));
+                    assert_eq!(births.carried, [carried, 0.0, 0.0]);
+                },
+            );
+        }
+        assert!(fx.is_empty());
+        assert!((44..=63).contains(&born[0]), "{born:?}");
+        assert!((21..=31).contains(&lasted[0]), "{lasted:?}");
+        assert!((15..=16).contains(&born[1]), "{born:?}");
+        // The door gone at its 0.1 s: no more of its glass.
+        fx.fire((2, 0), 9, [0.5, 0.0], [30.0, 0.0], true);
+        let mut glass = 0;
+        for frame in 0..30 {
+            fx.step(
+                1.0 / 60.0,
+                |_, _| {
+                    (frame < 6).then_some(crate::props::Seat {
+                        now: at(0.0),
+                        stood: at(0.0),
+                        velocity: [0.0; 3],
+                    })
+                },
+                |births| glass += births.count,
+            );
+        }
+        assert!((3..=4).contains(&glass), "{glass}");
+        assert!(fx.is_empty());
+    }
+
+    /// The two groups as `GLOBALB.BUN` has them, and the props that name
+    /// them in `L4RA.BUN`.
+    #[test]
+    fn the_props_effects_are_the_originals() {
+        let (Ok(globalb), Ok(l4ra)) = (
+            std::fs::read("../nfsu2/GLOBAL/GLOBALB.BUN"),
+            std::fs::read("../nfsu2/TRACKS/L4RA.BUN"),
+        ) else {
+            return;
+        };
+        let models = crate::smokeables::parse_models(&l4ra).unwrap();
+        let of = |name: &str| {
+            let model = models.iter().find(|model| model.name == name).unwrap();
+            (model.torn_effect, model.struck_effect)
+        };
+        let hash = crate::car_materials::bstring_hash;
+        let (water, glass) = (hash("BARREL_WATERA"), hash("GLASSWALLA"));
+        assert_eq!(of("ZCS_Barrel_A"), (0, water));
+        assert_eq!(of("ZCS_WaterBarrel").0, water);
+        assert_eq!(of("ZCS_XO_GreenHDoor_00"), (0, glass));
+        assert_eq!(of("ZCS_GarbageCanD"), (0, 0));
+        let definitions = crate::world_effects::parse_definitions(&globalb);
+        let emitter = |group: u32| {
+            let mut found = definitions.iter().filter(|d| d.group_hash == group);
+            let definition = found.next().expect("defined");
+            assert!(found.next().is_none());
+            (
+                definition.texture_name.clone(),
+                crate::world_effects::Emitter::from_definition(definition),
+            )
+        };
+        let (texture, spray) = emitter(water);
+        assert_eq!(texture, "DUSTA_CS");
+        assert_eq!((spray.duration, spray.rate[0]), ([0.5, 0.3], 125.0));
+        assert_eq!(
+            (spray.life[0], spray.speed[0], spray.gravity),
+            (2.0, 8.0, 10.0)
+        );
+        assert!(!spray.always, "Particle System Off stops it");
+        let (texture, panes) = emitter(glass);
+        assert_eq!(texture, "XETT_GLASSB");
+        assert_eq!((panes.duration[0], panes.rate[0]), (0.5, 30.0));
+        let (packs, _) = crate::region_cook::load_global_texture_packs("../nfsu2");
+        for name in ["DUSTA_CS", "XETT_GLASSB"] {
+            assert!(
+                crate::world_texture_decode::find_in_packs(&packs, hash(name)).is_some(),
+                "{name}"
+            );
+        }
     }
 
     /// Two cars: smoke and sparks on a hard hit, nothing on a scrape (the

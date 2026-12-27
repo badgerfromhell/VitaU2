@@ -111,6 +111,13 @@ pub struct WorldTextureEntry {
     /// `+0x55`: 1 turns on the alpha test at 95/255 (`0x5BCC30`).
     pub alpha_test: u8,
 
+    /// `+0x51`, signed, and `+0x54`: where in the frame the original draws
+    /// the texture's faces. `0x5CEB30` queues them under the layer, in the
+    /// second of two arrays while `+0x54` is set, and `0x5CF420` draws the
+    /// first array's layers upward, then the second's.
+    pub layer: i8,
+    pub late: bool,
+
     /// `+0x52`: how the texture's UVs scroll, 0 not at all
     /// (`texture_scroll`, item 59).
     pub scroll_kind: u8,
@@ -399,6 +406,10 @@ fn parse_one_container(data: &[u8], tpk: Chunk) -> Result<WorldTpk> {
 
         let alpha_test = need(data, ip + 0x55, 1)?[0];
 
+        let layer = need(data, ip + 0x51, 1)?[0] as i8;
+
+        let late = need(data, ip + 0x54, 1)?[0] != 0;
+
         let scroll_kind = need(data, ip + 0x52, 1)?[0];
 
         let scroll_bytes = need(data, ip + 0x58, 10)?;
@@ -467,6 +478,9 @@ fn parse_one_container(data: &[u8], tpk: Chunk) -> Result<WorldTpk> {
 
             blend,
             alpha_test,
+
+            layer,
+            late,
 
             scroll_kind,
             scroll,

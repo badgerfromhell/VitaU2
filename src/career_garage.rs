@@ -144,7 +144,7 @@ pub fn trade(
 /// walked by `0x5162D0(4)`, its car's record's `+0x88A` set. The car in
 /// use is not asked first; any owned slot's SUV answers. `is_suv` reads a
 /// model's record.
-pub fn suv_owned(garage: &[CarSave], is_suv: impl Fn(&str) -> bool) -> bool {
+pub fn suv_owned(garage: &[CarSave], mut is_suv: impl FnMut(&str) -> bool) -> bool {
     garage.iter().any(|car| is_suv(&car.model))
 }
 

@@ -17,7 +17,7 @@
 //! open planter it had dropped into (`region_cook::step_is_passable`), not
 //! these levers.
 
-use crate::region_geometry::{self, DriveSurfaceGrid, PhysicsTri};
+use crate::region_geometry::{self, DriveSurfaceGrid, PhysicsTri, Triangles};
 use crate::surface_height;
 use crate::vita_vehicle::{VehicleConfig, VehicleState};
 
@@ -122,25 +122,13 @@ pub fn vertical_levers(point: [f32; 3], pitch: f32, roll: f32) -> (f32, f32) {
 /// The height of the drive surface at `position` nearest `reference_height`,
 /// within [`SUSPENSION_TRAVEL_UP`] above and [`SUSPENSION_TRAVEL_DOWN`] below.
 pub fn surface_height_near(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     position: [f32; 2],
     reference_height: f32,
 ) -> Option<f32> {
-    let cell = region_geometry::fine_cell(position);
-
-    let local = grid.cells.get(&cell).map(Vec::as_slice).unwrap_or(&[]);
-    let coarse_cell = region_geometry::coarse_cell(position);
-    let coarse = grid
-        .coarse_cells
-        .get(&coarse_cell)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    local
-        .iter()
-        .chain(coarse.iter())
-        .chain(grid.global_triangles.iter())
-        .filter_map(|index| surface_height::triangle_height_at_xy(&triangles[*index].p, position))
+    grid.at(position)
+        .filter_map(|index| surface_height::triangle_height_at_xy(&triangles[index].p, position))
         .filter(|height| {
             *height <= reference_height + SUSPENSION_TRAVEL_UP
                 && *height >= reference_height - SUSPENSION_TRAVEL_DOWN
@@ -158,26 +146,13 @@ pub fn surface_height_near(
 /// at -15.0 over a road at 45.0, 4708's at 0 over 42.4), and the original
 /// drops its car on the ground there (item 80).
 pub fn surface_height_any(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     position: [f32; 2],
     reference_height: f32,
 ) -> Option<f32> {
-    let local = grid
-        .cells
-        .get(&region_geometry::fine_cell(position))
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let coarse = grid
-        .coarse_cells
-        .get(&region_geometry::coarse_cell(position))
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    local
-        .iter()
-        .chain(coarse.iter())
-        .chain(grid.global_triangles.iter())
-        .filter_map(|index| surface_height::triangle_height_at_xy(&triangles[*index].p, position))
+    grid.at(position)
+        .filter_map(|index| surface_height::triangle_height_at_xy(&triangles[index].p, position))
         .min_by(|a, b| {
             (a - reference_height)
                 .abs()
@@ -193,13 +168,13 @@ pub fn surface_height_any(
 /// `ForwardStartLine` at -1682.3 -1957.1) has the original's floor at 43.25
 /// and no drawn one (runs 0301 and 0303). The original drops its car on its
 /// collision.
-pub fn original_height_any(
-    triangles: &[PhysicsTri],
+pub fn original_height_any<'a>(
+    triangles: impl IntoIterator<Item = &'a PhysicsTri>,
     position: [f32; 2],
     reference_height: f32,
 ) -> Option<f32> {
     triangles
-        .iter()
+        .into_iter()
         .filter(|triangle| region_geometry::is_original_ground(triangle))
         .filter_map(|triangle| surface_height::triangle_height_at_xy(&triangle.p, position))
         .min_by(|a, b| {
@@ -213,7 +188,7 @@ pub fn original_height_any(
 /// car or it is pitched or rolled past 0.35 rad: returns how many of its
 /// points touched.
 pub fn resolve_chassis_ground_contact(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     drive_surface_grid: &DriveSurfaceGrid,
     position: [f32; 2],
     previous_position: [f32; 2],

@@ -275,6 +275,24 @@ pub struct Stream {
     halted: AtomicBool,
     /// No port drains the sound ([`Stream::unheard`]).
     deaf: AtomicBool,
+    /// One of the decode's threads panicked ([`StopOnPanic`]).
+    panicked: AtomicBool,
+}
+
+/// Held by each of the decode's threads (ours): a panic stops the stream,
+/// so that the movie ends there. The threads are joined before a panic goes
+/// on, and until the first picture nothing drains the sound: the reader
+/// waited on its full ring, the join on the reader and the screen on the
+/// join, for ever.
+struct StopOnPanic<'a>(&'a Stream);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.panicked.store(true, Ordering::Release);
+            self.0.stop();
+        }
+    }
 }
 
 impl Stream {
@@ -302,6 +320,7 @@ impl Stream {
             lead_min: AtomicUsize::new(usize::MAX),
             halted: AtomicBool::new(false),
             deaf: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
         }
     }
 
@@ -435,6 +454,11 @@ impl Stream {
         self.lock().stop
     }
 
+    /// Whether a panic of one of the decode's threads ended the movie.
+    pub fn panicked(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
+    }
+
     fn halted(&self) -> bool {
         self.halted.load(Ordering::Acquire)
     }
@@ -558,10 +582,12 @@ impl Stream {
         let (to_parse, pictures) = mpsc::channel::<Vec<u8>>();
         let (parsed_back, returned) = mpsc::channel::<Vec<u8>>();
         std::thread::scope(|scope| {
+            let _guard = StopOnPanic(self);
             let builder = std::thread::Builder::new()
                 .name("movie-build".to_string())
                 .stack_size(256 * 1024)
                 .spawn_scoped(scope, move || {
+                    let _guard = StopOnPanic(self);
                     place(Half::Build);
                     self.build(jobs, give_back, &mut write);
                 });
@@ -570,6 +596,7 @@ impl Stream {
                     .name("movie-read".to_string())
                     .stack_size(128 * 1024)
                     .spawn_scoped(scope, move || {
+                        let _guard = StopOnPanic(self);
                         place(Half::Read);
                         self.read(chunks, to_parse, returned);
                     })
@@ -847,10 +874,12 @@ impl Stream {
         place(Half::Build);
         let (to_decode, units) = mpsc::sync_channel::<(bool, Vec<u8>)>(COOKED_AHEAD);
         std::thread::scope(|scope| {
+            let _guard = StopOnPanic(self);
             let reader = std::thread::Builder::new()
                 .name("movie-read".to_string())
                 .stack_size(128 * 1024)
                 .spawn_scoped(scope, move || {
+                    let _guard = StopOnPanic(self);
                     place(Half::Read);
                     self.read_cooked(chunks, priming, audio, to_decode);
                 });
@@ -1365,6 +1394,57 @@ mod tests {
         );
         assert!(y[480 * 640..].iter().all(|&b| b == 7));
         assert!(u[240 * 320..].iter().all(|&b| b == 7));
+    }
+
+    /// What the screen gets of a movie whose decode panics: the first take's
+    /// answer, waited for no longer than a minute.
+    fn first_take(stream: Stream, decode: impl FnOnce(&Stream) + Send + 'static) -> Option<Frame> {
+        let stream = Arc::new(stream);
+        let thread = {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || decode(&stream))
+        };
+        let (send, taken) = mpsc::channel();
+        let screen = Arc::clone(&stream);
+        std::thread::spawn(move || send.send(screen.take(false)));
+        let first = taken
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the screen is answered");
+        assert!(thread.join().is_err(), "the panic goes on to the thread");
+        assert!(stream.panicked() && stream.stopped());
+        first
+    }
+
+    /// A panic in the decode ends the movie, before its first picture too,
+    /// where nothing drains the sound yet and the reader waits on its full
+    /// ring: a cook's decoder's, and the VP6's third thread's.
+    #[test]
+    fn a_panic_ends_the_movie() {
+        struct Panics;
+        impl AuDecoder for Panics {
+            fn decode(&mut self, _slot: usize, _unit: &[u8]) -> Result<(), i32> {
+                panic!("a decoder's fault")
+            }
+        }
+        // Ten seconds of sound, over what the ring holds.
+        let (stream, _, chunks) = cooked_stream(250, None);
+        assert!(250 * 2 * 1024 > stream.ring.as_ref().unwrap().capacity());
+        let first = first_take(stream, |stream| {
+            stream.decode_cooked(chunks, 0, Panics, Tones, &|_| {})
+        });
+        assert!(first.is_none());
+
+        let Ok(file) = std::fs::read(format!("{MOVIES}/Scene16.vp6")) else {
+            return;
+        };
+        let audio = ea_movie::parse(&file).expect("Scene16").audio;
+        assert!(audio.is_some());
+        let mut chunks = Chunks::new(std::io::Cursor::new(file));
+        chunks.next_chunk();
+        let first = first_take(Stream::new(3, audio), |stream| {
+            stream.decode(chunks, |_, _| panic!("a picture's fault"))
+        });
+        assert!(first.is_none());
     }
 
     /// A seek: the thread passes predicted frames undecoded while the

@@ -31,7 +31,7 @@ use crate::pause_menu::{Key, Kind, Page};
 /// Every row of the original's Audio, Gameplay, Player and Display pages
 /// the port shows, by its label (`OPT_*`; Feedback the PC's
 /// `MU_PAUSE_VIBRATION_PC`, Save `SAVELOAD_SAVEPOINT`).
-pub const ROW_LABELS: [(Key, &str); 39] = [
+pub const ROW_LABELS: [(Key, &str); 43] = [
     // Audio (`0x4C3370`, `0x4B6E60`).
     (Key::MasterVolume, "OPT_AUDIO_MASTER_VOL"),
     (Key::MenuMusicVolume, "OPT_AUDIO_FE_MUSIC_VOL"),
@@ -61,16 +61,21 @@ pub const ROW_LABELS: [(Key, &str); 39] = [
     (Key::Leaderboard, "OPT_GAMEPLAY_LEADERBOARD"),
     (Key::Score, "OPT_PLAYER_SCORE"),
     (Key::AskForTransmission, "OPT_PLAYER_PROMPT_FOR_TRANNY"),
+    // LAN Options (`0x4B81A0`).
+    (Key::ShowPlayerNames, "OPT_ONLINE_SHOW_NAMES"),
+    (Key::BadConnectionWarning, "OL_OP_BADCONWARNING"),
     // Display's Customize Display Settings (`0x4B6510`).
     (Key::CarShadow, "OPT_CAR_SHADOW"),
     (Key::CarHeadlight, "OPT_CAR_HEADLIGHT"),
     (Key::Crowd, "OPT_SHOW_CROWD"),
     (Key::WorldDetail, "OPT_WORLD_DETAIL"),
+    (Key::LightTrails, "OPT_LIGHT_TRAILS"),
     (Key::LampGlow, "OPT_LIGHT_GLOW"),
     (Key::ParticleSystem, "OPT_PARTICLE_SYSTEM"),
     (Key::MotionBlur, "OPT_MOTION_BLUR"),
     (Key::DepthOfField, "OPT_DEPTH_OF_FIELD"),
     (Key::RainTint, "OPT_TINTING"),
+    (Key::HorizonFog, "OPT_HORIZON_FOG"),
     (Key::OverBright, "OPT_OVER_BRIGHT"),
     (Key::EnhancedContrast, "OPT_BLEACH_BY_PASS"),
     (Key::RainSplatter, "OPT_RAIN"),

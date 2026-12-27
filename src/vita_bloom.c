@@ -8,7 +8,10 @@
  * B and down into A, twice; A less C at `subtract`; S, the glow kept from
  * frame to frame, faded and A added at `strength` (nfsu2_bloom_run). The
  * display's scene begins again with its depth loaded, the coronas are drawn
- * as before, and S is added over the frame (nfsu2_bloom_composite).
+ * as before, and S is added over the frame (nfsu2_bloom_composite). With
+ * Light Trails on (item 215; src/light_trails.rs) the coronas are drawn into
+ * S instead, after its fade and before the glow, whether or not Over Bright
+ * is on (nfsu2_trails_run).
  *
  * The four targets are 480 x 272 A8B8G8R8, one block and one render target
  * with no depth. The display's scenes are begun on a render target of this
@@ -33,6 +36,9 @@ extern const SceGxmProgram texture_tint_f_gxp_start;
 extern const SceGxmProgram clear_v_gxp_start;
 extern const SceGxmProgram clear_f_gxp_start;
 extern SceGxmMultisampleMode nfsu2_msaa_mode(void);
+/* The frame's coronas for S (vita_texture_bridge.c). */
+extern int nfsu2_trails_staged(void);
+extern int nfsu2_trails_draw(const SceGxmTexture *frame);
 extern const SceGxmRenderTarget *nfsu2_mirror_render_target(void);
 extern const SceGxmRenderTarget *nfsu2_envmap_render_target(void);
 extern const SceGxmRenderTarget *nfsu2_drops_render_target(void);
@@ -631,6 +637,18 @@ static int draw_fade(const float *colour)
         SCE_GXM_INDEX_FORMAT_U16, vita2d_get_linear_indices(), 4);
 }
 
+/* The staged coronas into S, S faded: their codes read out of the display
+ * surface's own alpha, point sampled (shaders/trail_f.cg). */
+static int draw_trails(void)
+{
+    SceGxmTexture codes;
+
+    init_texture(&codes, display_data, FRAME_WIDTH, FRAME_HEIGHT);
+    sceGxmTextureSetMinFilter(&codes, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMagFilter(&codes, SCE_GXM_TEXTURE_FILTER_POINT);
+    return nfsu2_trails_draw(&codes);
+}
+
 static int begin(unsigned int target)
 {
     int result = sceGxmBeginScene(_vita2d_context, 0, bloom_target, NULL, NULL, NULL,
@@ -733,7 +751,7 @@ static int draw_final(const float *taps, const float *mix)
 /* The chain in five scenes (above). */
 static int run_five(const float *params, const float *fade)
 {
-    const float mix[4] = { params[0], params[1], 0.0f, 0.0f };
+    const float mix[4] = { params[0], params[1], params[2], params[3] };
     int first = 0;
     int result;
 
@@ -742,7 +760,7 @@ static int run_five(const float *params, const float *fade)
     if (result < 0) {
         return result;
     }
-    KEEP(draw_bright(&frame_texture, params[5]));
+    KEEP(draw_bright(&frame_texture, params[7]));
     KEEP(sceGxmEndScene(_vita2d_context, NULL, NULL));
 
     for (int pass = 0; pass < BLOOM_PASSES; ++pass) {
@@ -770,6 +788,9 @@ static int run_five(const float *params, const float *fade)
         return result;
     }
     KEEP(draw_fade(fade));
+    if (nfsu2_trails_staged()) {
+        KEEP(draw_trails());
+    }
     KEEP(draw_final(down, mix));
     KEEP(sceGxmEndScene(_vita2d_context, NULL, NULL));
     return first;
@@ -783,13 +804,13 @@ int nfsu2_bloom_five_active(void)
 
 /* The chain over the frame the world's scene left in the display surface,
  * outside any scene: `params` is src/bloom.rs's Params, the subtraction, the
- * strength, the fade's red, green and blue and the bright pass's offset. 0, or the first refusal;
- * every scene begun is ended either way. */
+ * strength's red, green and blue, the fade's, and the bright pass's offset.
+ * 0, or the first refusal; every scene begun is ended either way. */
 int nfsu2_bloom_run(const float *params)
 {
     const float subtract[4] = { params[0], params[0], params[0], params[0] };
-    const float strength[4] = { params[1], params[1], params[1], params[1] };
-    const float fade[4] = { params[2], params[3], params[4], 1.0f };
+    const float strength[4] = { params[1], params[2], params[3], params[1] };
+    const float fade[4] = { params[4], params[5], params[6], 1.0f };
     int first = 0;
     int result;
 
@@ -816,7 +837,7 @@ int nfsu2_bloom_run(const float *params)
     if (result < 0) {
         return result;
     }
-    KEEP(draw_bright(&bloom_textures[BLOOM_C], params[5]));
+    KEEP(draw_bright(&bloom_textures[BLOOM_C], params[7]));
     KEEP(sceGxmEndScene(_vita2d_context, NULL, NULL));
 
     for (int pass = 0; pass < BLOOM_PASSES; ++pass) {
@@ -844,7 +865,35 @@ int nfsu2_bloom_run(const float *params)
         return result;
     }
     KEEP(draw_fade(fade));
+    if (nfsu2_trails_staged()) {
+        KEEP(draw_trails());
+    }
     KEEP(draw(add_program, &bloom_textures[BLOOM_A], strength, NULL));
+    KEEP(sceGxmEndScene(_vita2d_context, NULL, NULL));
+    return first;
+}
+
+/* Light Trails without Over Bright (item 215): S faded and the staged
+ * coronas drawn into it, one scene, outside any other; `params` as
+ * nfsu2_bloom_run's, of which it takes the fade. S is then added over the
+ * frame as the glow is (nfsu2_bloom_composite). */
+int nfsu2_trails_run(const float *params)
+{
+    const float fade[4] = { params[4], params[5], params[6], 1.0f };
+    int first = 0;
+    int result;
+
+    if (!nfsu2_bloom_ready() || !display_data) {
+        return -1;
+    }
+    result = begin(BLOOM_S);
+    if (result < 0) {
+        return result;
+    }
+    KEEP(draw_fade(fade));
+    if (nfsu2_trails_staged()) {
+        KEEP(draw_trails());
+    }
     KEEP(sceGxmEndScene(_vita2d_context, NULL, NULL));
     return first;
 }

@@ -37,13 +37,15 @@
 //! the loader's thread and uploaded by the runtime
 //! ([`Director::take_actor_textures`]).
 //!
-//! Not built: the screen flash, the hydraulics and the world messages
-//! (stored and counted, `nis_actions`), the camera's constraints against
-//! the world and the cars; of the actors, the view gates (`0x61D150`:
-//! every actor draws), the velocity, the CHARACTERSHADOW quads, the flag
-//! girls' flares, the
-//! worldbone effect's harmonic light (the actors draw at the texel), and
-//! the admission's two-player gate.
+//! With them the view gate (`0x61D150`), the `CHARACTERSHADOW` quads and
+//! the flag girls' hand flares; the screen flash is `screen_fx`'s and the
+//! cars' hydraulics `car_hydraulics`', from what `nis_actions` hands out.
+//!
+//! Not built: the world messages (counted, `nis_actions`); of the actors,
+//! the velocity, the admission's two-player gate and, by a ruling, the
+//! worldbone effect's harmonic light (they draw at the texel). No key of a
+//! race intro's camera asks for a constraint against the world or the cars
+//! (they are the instant replay's, `replay_shots`).
 
 use crate::nis_actions::{self, Actions};
 use crate::nis_actor_mesh::{self, ActorMesh};

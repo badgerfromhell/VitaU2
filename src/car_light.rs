@@ -368,24 +368,32 @@ pub fn car_harmonic_keys(
             .map(|channel| channel * light.intensity * scales.key);
         harmonic.add_light(direction, [rgb[0], rgb[1], rgb[2], luminance(rgb)]);
     }
-    let mut reaching = lamps
-        .iter()
-        .filter_map(|lamp| {
-            let weight = lamp.weight(car_position);
-            (weight > 0.0).then_some((weight, lamp))
-        })
-        .map(|(weight, lamp)| {
-            let offset = [
-                lamp.position[0] - car_position[0],
-                lamp.position[1] - car_position[1],
-                lamp.position[2] - car_position[2],
-            ];
-            (dot(offset, offset), weight, lamp, offset)
-        })
-        .collect::<Vec<_>>();
-    reaching.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, weight, lamp, offset) in reaching.into_iter().take(MAX_LAMPS) {
-        let Some(direction) = normalised(car.to_local(offset)) else {
+    // The nearest ten that reach it, nearest first and equals in the list's
+    // order, on the stack: this runs in the frame loop (traffic, the racers'
+    // one colour).
+    let mut reaching = [(0.0f32, 0.0f32, 0usize); MAX_LAMPS];
+    let mut count = 0;
+    for (index, lamp) in lamps.iter().enumerate() {
+        let weight = lamp.weight(car_position);
+        if !(weight > 0.0) {
+            continue;
+        }
+        let offset = lamp_offset(lamp, car_position);
+        let squared = dot(offset, offset);
+        let mut at = count;
+        while at > 0 && squared < reaching[at - 1].0 {
+            at -= 1;
+        }
+        if at == MAX_LAMPS {
+            continue;
+        }
+        count = (count + 1).min(MAX_LAMPS);
+        reaching.copy_within(at..count - 1, at + 1);
+        reaching[at] = (squared, weight, index);
+    }
+    for &(_, weight, index) in &reaching[..count] {
+        let lamp = &lamps[index];
+        let Some(direction) = normalised(car.to_local(lamp_offset(lamp, car_position))) else {
             continue;
         };
         let rgb = lamp
@@ -395,6 +403,11 @@ pub fn car_harmonic_keys(
     }
     harmonic.normalise_luminance();
     harmonic
+}
+
+/// From the car to a lamp.
+fn lamp_offset(lamp: &Lamp, car_position: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|axis| lamp.position[axis] - car_position[axis])
 }
 
 /// How one vertex is lit.
@@ -407,6 +420,69 @@ pub enum LightMode {
     /// with the roll nor differs between the sides, each lit as the lit
     /// side is.
     Axle,
+}
+
+/// Where a standing wheel's mesh is in its car's space: lit there by its
+/// own normals, as the original lights every wheel, for the front end's
+/// cars, whose wheels stand still. On the road a wheel keeps
+/// [`LightMode::Axle`] (ours: one set of colours for its whole turn).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stand {
+    /// The mesh's x, y and z in the car's space, square to each other, with
+    /// its scale.
+    axes: [[f32; 3]; 3],
+    /// The same, of unit length.
+    units: [[f32; 3]; 3],
+    pub origin: [f32; 3],
+}
+
+impl Stand {
+    /// The part at `part` on the car at `car`, both model matrices, the
+    /// car's a turn and a place alone. `None` for a part with no size.
+    pub fn of(car: &[f32; 16], part: &[f32; 16]) -> Option<Self> {
+        let into = |v: [f32; 3]| -> [f32; 3] {
+            std::array::from_fn(|k| dot(v, [car[4 * k], car[4 * k + 1], car[4 * k + 2]]))
+        };
+        let axes: [[f32; 3]; 3] =
+            std::array::from_fn(|k| into([part[4 * k], part[4 * k + 1], part[4 * k + 2]]));
+        let mut units = [[0.0; 3]; 3];
+        for (unit, axis) in units.iter_mut().zip(axes) {
+            *unit = normalised(axis)?;
+        }
+        Some(Self {
+            axes,
+            units,
+            origin: into(std::array::from_fn(|k| part[12 + k] - car[12 + k])),
+        })
+    }
+
+    fn place(&self, point: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|k| {
+            self.origin[k]
+                + (0..3)
+                    .map(|axis| point[axis] * self.axes[axis][k])
+                    .sum::<f32>()
+        })
+    }
+
+    /// A normal of the mesh in the car's space: across the scale, so by the
+    /// axes over their length squared.
+    fn normal(&self, normal: [f32; 3]) -> [f32; 3] {
+        let scaled: [f32; 3] =
+            std::array::from_fn(|axis| normal[axis] / dot(self.axes[axis], self.units[axis]));
+        let turned = std::array::from_fn(|k| {
+            (0..3)
+                .map(|axis| scaled[axis] * self.units[axis][k])
+                .sum::<f32>()
+        });
+        normalised(turned).unwrap_or(normal)
+    }
+
+    /// A direction of the car's space along the mesh's unit axes, which the
+    /// environment pass turns back (`car_envmap::turn`).
+    fn along(&self, direction: [f32; 3]) -> [f32; 3] {
+        self.units.map(|unit| dot(direction, unit))
+    }
 }
 
 /// What a surface is made of, for the light: the material's shader, the
@@ -751,7 +827,7 @@ pub fn shade_split(
     mode: LightMode,
     specular_scale: f32,
 ) -> ([f32; 3], [f32; 3], f32) {
-    let terms = shade_terms(
+    shade_reflecting(
         harmonic,
         surface,
         normal,
@@ -759,6 +835,28 @@ pub fn shade_split(
         mode,
         specular_scale,
         None,
+    )
+}
+
+/// [`shade_split`] with the reflection of `environment` in its second term,
+/// on a surface that binds the map.
+pub fn shade_reflecting(
+    harmonic: &Harmonic,
+    surface: &Surface,
+    normal: [f32; 3],
+    to_eye: [f32; 3],
+    mode: LightMode,
+    specular_scale: f32,
+    environment: Option<&EnvLookup>,
+) -> ([f32; 3], [f32; 3], f32) {
+    let terms = shade_terms(
+        harmonic,
+        surface,
+        normal,
+        to_eye,
+        mode,
+        specular_scale,
+        environment,
         false,
     );
     (terms.diffuse, terms.added, terms.alpha)
@@ -1040,6 +1138,7 @@ impl LitMesh {
             specular_scale,
             None,
             None,
+            None,
             range,
         );
     }
@@ -1047,6 +1146,8 @@ impl LitMesh {
     /// [`Self::light_scaled`] with the environment's term (item 14): sampled
     /// here from `environment`, or, for a vertex `per_pixel` marks, left to
     /// the per-pixel pass ([`Self::env_weights`], [`Self::env_vectors`]).
+    /// With `stand` the mesh is lit where it stands on its car, `harmonic`,
+    /// `eye` and `environment` the car's, by its own normals.
     #[allow(clippy::too_many_arguments)]
     pub fn light_with(
         &mut self,
@@ -1057,11 +1158,17 @@ impl LitMesh {
         specular_scale: f32,
         environment: Option<&EnvLookup>,
         per_pixel: Option<&[bool]>,
+        stand: Option<&Stand>,
         range: std::ops::Range<usize>,
     ) {
         let end = range.end.min(self.vertices.len());
         for index in range.start.min(end)..end {
-            let vertex = self.vertices[index];
+            let mut vertex = self.vertices[index];
+            if let Some(stand) = stand {
+                vertex.position = stand.place(vertex.position);
+                vertex.normal = stand.normal(vertex.normal);
+                vertex.mode = LightMode::Full;
+            }
             let Some(surface) = surfaces.get(usize::from(vertex.surface)) else {
                 continue;
             };
@@ -1107,7 +1214,7 @@ impl LitMesh {
             (self.env_weights[index], self.env_vectors[index]) = match pixel_term {
                 Some((weight, r)) => (
                     rgba8(weight.map(|channel| channel / ENV_WEIGHT_SCALE), 1.0),
-                    pack_vector(r),
+                    pack_vector(stand.map_or(r, |stand| stand.along(r))),
                 ),
                 None => (0, 0),
             };
@@ -1187,53 +1294,50 @@ impl LitMesh {
     }
 }
 
-/// One colour for a whole car (ours: the opponents' cheaper light, S10 of
-/// `tools/research-opponents/OPPONENTS.md`; wanted nearer the
-/// player's car without its per-vertex cost): the harmonic's irradiance
-/// toward the eye, `to_eye` in the car's space, through the paint's diffuse
-/// at a facing of 0.75 (a side seen at an angle), at most 2 as the shader's.
-pub fn car_tint(harmonic: &Harmonic, to_eye: [f32; 3], paint: &CarShader) -> [f32; 3] {
-    const FACING: f32 = 0.75;
-    let e = harmonic.eval(to_eye);
-    std::array::from_fn(|i| {
-        (e[i] * (paint.diffuse_min[i] + paint.diffuse_range[i] * FACING)).clamp(0.0, 2.0)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One colour a car: dark with no light, the paint's diffuse at the
-    /// facing under the key lights, and never past 2.
-    #[test]
-    fn a_cars_one_colour_follows_its_light_and_paint() {
-        let paint = CarShader {
-            diffuse_min: [0.2; 4],
-            diffuse_range: [0.8; 4],
-            ..crate::car_materials::MISSING_SHADER
-        };
-        assert_eq!(
-            car_tint(&Harmonic::default(), [1.0, 0.0, 0.0], &paint),
-            [0.0; 3]
-        );
-        let camera = Frame {
-            forward: [1.0, 0.0, 0.0],
-            left: [0.0, 1.0, 0.0],
-            up: [0.0, 0.0, 1.0],
-        };
-        let car = Frame {
-            forward: [-1.0, 0.0, 0.0],
-            left: [0.0, -1.0, 0.0],
-            up: [0.0, 0.0, 1.0],
-        };
-        let lit = car_harmonic(&camera, &car, [0.0; 3], &[]);
-        let tint = car_tint(&lit, [1.0, 0.0, 0.0], &paint);
-        assert!(tint.iter().all(|&c| c > 0.0 && c <= 2.0), "{tint:?}");
-    }
-
     const UP: [f32; 3] = [0.0, 0.0, 1.0];
     const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+    /// Of the lamps that reach a car only the nearest ten light it, whatever
+    /// their order in the list; one out of reach takes no place.
+    #[test]
+    fn the_ten_nearest_lamps_light_a_car() {
+        let frame = Frame {
+            forward: [1.0, 0.0, 0.0],
+            left: [0.0, 1.0, 0.0],
+            up: UP,
+        };
+        // 23 lamps round the car at 23 distances, shuffled; every fourth
+        // reaches less than its distance.
+        let lamps: Vec<Lamp> = (0..23usize)
+            .map(|k| {
+                let place = k * 7 % 23;
+                let distance = 2.0 + place as f32;
+                let around = place as f32 * 1.3;
+                Lamp {
+                    position: [distance * around.cos(), distance * around.sin(), 3.0],
+                    colour: [200, (place * 11) as u8, 40],
+                    inner: 1.0,
+                    outer: if place % 4 == 0 { 1.5 } else { 60.0 },
+                }
+            })
+            .collect();
+        let mut nearest: Vec<Lamp> = lamps
+            .iter()
+            .copied()
+            .filter(|lamp| lamp.weight([0.0; 3]) > 0.0)
+            .collect();
+        nearest.sort_by(|a, b| dot(a.position, a.position).total_cmp(&dot(b.position, b.position)));
+        assert_eq!(nearest.len(), 17);
+        nearest.truncate(MAX_LAMPS);
+        let all = car_harmonic(&frame, &frame, [0.0; 3], &lamps);
+        assert_eq!(all, car_harmonic(&frame, &frame, [0.0; 3], &nearest));
+        nearest.truncate(MAX_LAMPS - 1);
+        assert_ne!(all, car_harmonic(&frame, &frame, [0.0; 3], &nearest));
+    }
 
     fn close(a: f32, b: f32, tolerance: f32) -> bool {
         (a - b).abs() <= tolerance
@@ -1768,6 +1872,7 @@ mod tests {
             1.0,
             Some(&lookup),
             Some(&[true, false]),
+            None,
             0..2,
         );
         let (weight, vector) = mesh.slot_env(0);

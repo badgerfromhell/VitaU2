@@ -50,10 +50,9 @@
 //!   (`settings_store::migrate`).
 //!
 //! Ours: the flow state is in-game (`0x8900D8` neither 1, 5 nor 7); no speech, NIS-stream or movie flags; the Jump
-//! Camera's camera state word is taken as its kind, 7. The port has no source for the spark chatter's bank
-//! feedback, traffic's horn and own woosh,
-//! the collision source's kind (`+0x124`) or the opponents' and planes'
-//! positions: those lanes and places keep their constructor zero.
+//! Camera's camera state word is taken as its kind, 7. The port has no
+//! source for the spark chatter's bank feedback or the planes' positions:
+//! those lanes and places keep their constructor zero.
 
 use crate::mix_map::{self, Attachment, Bound, Instance, MixMap, Place};
 use crate::mix_sources::{
@@ -109,7 +108,11 @@ pub mod object {
     pub const BOTTOM: u32 = 0x1_00B0;
     pub const DRIVE_BY: u32 = 0x1_00C0;
     pub const TRAFFIC_ENGINE: u32 = 0x3_0000;
+    /// A traffic car's own woosh (`CARSFX_TrafficWoosh`, `0x40030010`).
+    pub const TRAFFIC_WOOSH: u32 = 0x3_0010;
     pub const TRAFFIC_HORN: u32 = 0x3_0020;
+    /// Its landings (`CARSFX_TrafficBottomOut`, `0x40030040`).
+    pub const TRAFFIC_BOTTOM: u32 = 0x3_0040;
     /// A traffic car's stereo (`CARSFX_TrafficStereo`, `0x40030030`).
     pub const TRAFFIC_STEREO: u32 = 0x3_0030;
     pub const FOUNTAIN: u32 = 0x4_0000;
@@ -120,8 +123,12 @@ pub mod object {
     /// 8): the NIS streams read it, at the channel for the request's kind
     /// (`nis_audio::channel`, `0x45AC20`).
     pub const NIS: u32 = 0x0050;
-    /// SFXObj_FEHUD (record `0x7ED514`, `0x40000060`, master 9). No sound
-    /// of the port reads it; N35's vector (its channel 3, 6,157) is its.
+    /// SFXObj_Common (`0x40000040`): the photo shoot's camera reads its
+    /// channel 0 (`0x45E5F3`).
+    pub const COMMON: u32 = 0x0040;
+    /// SFXObj_FEHUD (record `0x7ED514`, `0x40000060`, master 9): a part
+    /// opened in a photo shoot reads its channel 4 (`0x4815B0`); N35's
+    /// vector (its channel 3, 6,157) is its.
     pub const FEHUD: u32 = 0x0060;
     /// SFXObj_Music (`0x7ED4C4`) and SFXObj_Ambience (`0x7ED4D4`): their
     /// channels 0 (the front end's) and 1 (the game's) carry the
@@ -334,6 +341,48 @@ pub fn collision_bind(active: &mut [bool], cached: Option<usize>) -> (Option<usi
         }
         None => (None, false),
     }
+}
+
+/// `0x4818C8`: the hits by their claim to a place: those with a player's car
+/// in their own order, then the others by their distance, of two as far the
+/// earlier.
+pub fn ranked(rows: &[(bool, f32)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    let key = |k: usize| (!rows[k].0, if rows[k].0 { 0.0 } else { rows[k].1 });
+    order.sort_by(|&a, &b| {
+        let ((a, near), (b, far)) = (key(a), key(b));
+        a.cmp(&b).then(near.total_cmp(&far))
+    });
+    order
+}
+
+/// `0x481850`: which of the hits waiting start, by their place in `waiting`,
+/// and which of those `playing` each stops, `count` patterns playing already.
+/// While all fit in `limit` every one starts. Else only those that take a
+/// place: the waiting from the front of their ranking ([`ranked`], each
+/// entry a player's car in its pair and its distance from one) against the
+/// playing from the back of theirs, one with the player's car over one
+/// without, else the strictly nearer; the first that takes none ends it
+/// unless one already has.
+pub fn schedule(
+    waiting: &[(bool, f32)],
+    playing: &[(bool, f32)],
+    count: usize,
+    limit: usize,
+) -> Vec<(usize, Option<usize>)> {
+    if waiting.len() + count <= limit {
+        return (0..waiting.len()).map(|k| (k, None)).collect();
+    }
+    let mut out = Vec::new();
+    for (&new, &old) in ranked(waiting).iter().zip(ranked(playing).iter().rev()) {
+        let ((ours, near), (theirs, far)) = (waiting[new], playing[old]);
+        if ours != theirs && ours || !ours && !theirs && near < far {
+            out.push((new, Some(old)));
+        } else if theirs && !ours || out.is_empty() {
+            break;
+        }
+    }
+    out
 }
 
 /// `0x4814C0` to `0x480E60`: a race's cleanup, in order: the guard, the
@@ -703,9 +752,15 @@ pub struct Frame {
     /// Each collision receiver's source, none while unbound.
     pub collision_sources: Vec<Option<CollisionSource>>,
     pub wooshes: Vec<Option<WooshSource>>,
+    /// Each traffic receiver's own woosh started (`0x475F7E`).
+    pub traffic_wooshes: Vec<bool>,
     pub train: Vec<Option<[f32; 3]>>,
     /// A career line plays (`career_speech`, SFXObj_Speech's lanes).
     pub speech: bool,
+    /// A race's scene before the start plays, the race object's stage 2
+    /// (`0x475464`..`0x475494`): the maps lower the other cars' engines and
+    /// stereos, the rain, the wind and the music under it.
+    pub intro: bool,
     /// The Ambience object's exports 2 and 3, the music delegate's
     /// (`0x47B260`, `music_runtime::Director::ambience_exports`): lane 2
     /// is what the global external 1 watches to fade the bed's channel.
@@ -731,6 +786,7 @@ pub struct Wiring {
     held_bottom: [bool; 2],
     held_drive_by: bool,
     held_wooshes: Vec<bool>,
+    held_traffic_wooshes: Vec<bool>,
     /// Accepted ticks so far.
     pub ticks: u64,
     controls: Vec<(i32, i32)>,
@@ -756,6 +812,7 @@ impl Wiring {
             held_bottom: [false; 2],
             held_drive_by: false,
             held_wooshes: Vec::new(),
+            held_traffic_wooshes: Vec::new(),
             ticks: 0,
             controls: Vec::new(),
             externals: Vec::new(),
@@ -784,6 +841,7 @@ impl Wiring {
         self.holes = counts.iter().map(|&n| vec![false; n]).collect();
         self.lifetimes = counts.iter().map(|&n| Lifetime::new(n)).collect();
         self.held_wooshes = vec![false; counts[family::WOOSH]];
+        self.held_traffic_wooshes = vec![false; counts[family::TRAFFIC]];
         self.bind();
     }
 
@@ -915,6 +973,13 @@ impl Wiring {
         for (held, woosh) in self.held_wooshes.iter_mut().zip(&frame.wooshes) {
             *held |= woosh.is_some_and(|w| w.created);
         }
+        for (held, &started) in self
+            .held_traffic_wooshes
+            .iter_mut()
+            .zip(&frame.traffic_wooshes)
+        {
+            *held |= started;
+        }
         self.elapsed_ms += frame.wall_ms;
         if !(self.elapsed_ms > TICK_MS) {
             return false;
@@ -952,7 +1017,7 @@ impl Wiring {
                 }
             }
             if let Some(lanes) = global.lanes_mut(OBJECT, 5) {
-                sources::nis(lanes, false, 0, false, 0);
+                sources::nis(lanes, frame.intro, 2, false, 0);
             }
             // The music delegate's (`0x47B260`: `+0xD0`'s `+0xC`, `+0x10`).
             if let Some(lanes) = global.lanes_mut(OBJECT, 2) {
@@ -1020,6 +1085,11 @@ impl Wiring {
             if let Some(lanes) = receiver.lanes_mut(OBJECT, 0) {
                 sources::traffic_engine(lanes, volume);
             }
+            if let Some(lanes) = receiver.lanes_mut(OBJECT, 1) {
+                if self.held_traffic_wooshes.get(i) == Some(&true) {
+                    lanes[2] = 1;
+                }
+            }
             if let Some(lanes) = receiver.lanes_mut(OBJECT, 2) {
                 sources::traffic_horn(lanes, frame.horns.get(i).copied().unwrap_or(false));
             }
@@ -1044,14 +1114,13 @@ impl Wiring {
         }
         each(&mut self.receivers[family::PLANE], &[], 0);
         each(&mut self.receivers[family::TRAIN], &frame.train, 0);
-        let held_wooshes = self.held_wooshes.clone();
         for (i, receiver) in self.receivers[family::WOOSH].iter_mut().enumerate() {
             let source = frame.wooshes.get(i).copied().flatten();
             if let Some(lanes) = receiver.lanes_mut(CONTROLLER, 0) {
                 position(lanes, source.map(|w| w.at));
             }
             if let Some(lanes) = receiver.lanes_mut(OBJECT, 0) {
-                if held_wooshes.get(i).copied().unwrap_or(false) {
+                if self.held_wooshes.get(i) == Some(&true) {
                     lanes[6] = 1;
                     lanes[7] = source.map_or(lanes[7], |w| w.level);
                 }
@@ -1102,7 +1171,7 @@ impl Wiring {
     }
 
     /// The writers' clears after the mix (`0x47F100`, `0x47E0D0`,
-    /// `0x47E2C0`).
+    /// `0x47E2C0`, `0x47E8D0`).
     fn clear_pulses(&mut self) {
         if let Some(player) = self.receivers[family::PLAYER].first_mut() {
             if let Some(lanes) = player.lanes_mut(OBJECT, 0xB) {
@@ -1117,9 +1186,17 @@ impl Wiring {
                 sources::clear_exports(lanes, sources::Pulse::Woosh);
             }
         }
+        for receiver in &mut self.receivers[family::TRAFFIC] {
+            if let Some(lanes) = receiver.lanes_mut(OBJECT, 1) {
+                sources::clear_exports(lanes, sources::Pulse::TrafficWoosh);
+            }
+        }
         self.held_bottom = [false; 2];
         self.held_drive_by = false;
         self.held_wooshes.iter_mut().for_each(|held| *held = false);
+        self.held_traffic_wooshes
+            .iter_mut()
+            .for_each(|held| *held = false);
     }
 
     /// An object's channels as its getters read them: each channel's
@@ -1231,9 +1308,7 @@ impl Wiring {
 
 /// What the port has no source for, held at the constructor's zero.
 pub const HELD_AT_ZERO: &str = "the spark chatter's bank feedback (0x45F760), \
-     the speech (0x4751A0), the NIS stream's and the movies' flags, \
-     traffic's horn and own woosh, the collision source's kind (+0x124), the opponents' and the \
-     planes' places";
+     the movies' flag, the planes' places";
 
 #[cfg(test)]
 mod tests {
@@ -1335,6 +1410,87 @@ mod tests {
                 wiring.tick(&frame);
             }
             assert_eq!(gain(&wiring), full, "map {index}");
+        }
+    }
+
+    /// The weather wind's channel 0 (`CARSFX_WindWeather`) is the game
+    /// music's to hold down, 3 dB lower in the drift's and the U.R.L.'s
+    /// maps, and the two sounds of a photo shoot have theirs: FEHUD's 4 for
+    /// a part opened and the common object's 0 for the camera.
+    #[test]
+    fn the_wind_lies_under_the_music_and_a_shoot_is_heard() {
+        let Some(maps) = maps() else {
+            return;
+        };
+        for (index, map) in maps.into_iter().enumerate() {
+            let quiet = index == 1 || index == 3;
+            let levels = if quiet {
+                [1_525, 766, 145]
+            } else {
+                [2_154, 1_082, 205]
+            };
+            for (music, wanted) in [0.0, 0.55, 1.0].into_iter().zip(levels) {
+                let mut wiring = Wiring::new(map.clone(), index, [1, 1, 0, 0, 0, 0, 0, 0, 0]);
+                let mut volumes = DEFAULT_VOLUMES;
+                volumes[3] = music;
+                let frame = Frame {
+                    wall_ms: 16.7,
+                    dt: 1.0 / 60.0,
+                    volume: Some(volumes),
+                    ..Frame::default()
+                };
+                for _ in 0..200 {
+                    wiring.tick(&frame);
+                }
+                let wind = wiring.channels(family::PLAYER, 0, 0x1_00A0).gain(0);
+                assert_eq!(wind, wanted, "map {index} music {music}");
+                let opening = wiring.channels(family::GLOBAL, 0, object::FEHUD).gain(4);
+                let camera = wiring.channels(family::GLOBAL, 0, object::COMMON).gain(0);
+                assert_eq!((opening, camera), (6_522, 10_349), "map {index}");
+            }
+        }
+    }
+
+    /// `0x475330`'s lane 5, the race's scene before the start: all four
+    /// maps lower the opponents' engines 9 dB under it and the game's music
+    /// 7 dB, and silence the traffic's stereos; with the scene over they
+    /// come back.
+    #[test]
+    fn a_race_intro_lowers_the_cars_and_the_music() {
+        let Some(maps) = maps() else {
+            return;
+        };
+        for (index, map) in maps.into_iter().enumerate() {
+            let mut wiring = Wiring::new(map, index, [1, 1, 1, 1, 0, 0, 0, 0, 0]);
+            let mut frame = Frame {
+                wall_ms: 16.7,
+                dt: 1.0 / 60.0,
+                volume: Some(DEFAULT_VOLUMES),
+                opponents: vec![Some([5.0, 0.0, 0.0])],
+                traffic: vec![Some([5.0, 0.0, 0.0])],
+                ..Frame::default()
+            };
+            let mut settled = |intro: bool| {
+                frame.intro = intro;
+                for _ in 0..300 {
+                    wiring.tick(&frame);
+                }
+                [
+                    wiring
+                        .channels(family::OPPONENT, 0, object::AI_ENGINE)
+                        .gain(0),
+                    wiring
+                        .channels(family::TRAFFIC, 0, object::TRAFFIC_STEREO)
+                        .gain(0),
+                    wiring.channels(family::GLOBAL, 0, object::MUSIC).gain(1),
+                ]
+            };
+            let driving = settled(false);
+            let scene = settled(true);
+            let stereo = if index == 2 { 750 } else { 1_060 };
+            assert_eq!(driving, [7_102, stereo, 11_585], "map {index}");
+            assert_eq!(scene, [2_525, 0, 5_068], "map {index}");
+            assert_eq!(settled(false), driving, "map {index}");
         }
     }
 
@@ -1933,5 +2089,33 @@ mod tests {
             }
         }
         assert_eq!(crate::fe_screen_sounds::MOTOR_LEVEL, 0x7FFF * 3_085 / 6_157);
+    }
+
+    /// The shop's purge's level (`shop_purge::LEVEL`): FEHUD's channel 5,
+    /// which `0x4794FD` gives it, the same way.
+    #[test]
+    fn the_shop_s_purge_is_fehud_s_channel_5() {
+        let Some(maps) = maps() else {
+            return;
+        };
+        for (index, map) in maps.into_iter().enumerate() {
+            let mut wiring = Wiring::new(map, index, [1, 1, 0, 0, 0, 0, 0, 0, 0]);
+            let frame = Frame {
+                wall_ms: 16.7,
+                dt: 1.0 / 60.0,
+                volume: Some(DEFAULT_VOLUMES),
+                ..Frame::default()
+            };
+            for _ in 0..30 {
+                wiring.tick(&frame);
+            }
+            let fehud = wiring.channels(family::GLOBAL, 0, object::FEHUD);
+            assert_eq!(
+                [fehud.gain(1), fehud.gain(5)],
+                [6_157, 4_486],
+                "map {index}"
+            );
+        }
+        assert_eq!(crate::shop_purge::LEVEL, 0x7FFF * 4_486 / 6_157);
     }
 }

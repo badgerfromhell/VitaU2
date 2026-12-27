@@ -250,6 +250,7 @@ fn light_error(triangles: &[SourceTri], policy: &BatchPolicy) -> (f64, usize) {
         let bands = if triangle.backdrop
             || triangle.prop.is_some()
             || triangle.alpha_mode == world_semantics::WorldAlphaMode::Blend as u8
+            || region_cook::is_world_cutout(triangle)
         {
             1
         } else {

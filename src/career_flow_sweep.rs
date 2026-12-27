@@ -129,9 +129,10 @@
 //! - **movies**: a round's intro (`+0x02`) at the engage's start alone
 //!   (`0x499B50`, the queue `0x53D630`'s one caller; Next Race `0x4BEC90`
 //!   none), and Return to Explore's outro after the post (`0x54C9D0` ->
-//!   `0x513A50`): none on a race won before, the event's `+0x04` once done,
-//!   Scene07 when the post left the career at 2 off the event's stage, the
-//!   final race's Scene15 or Scene16;
+//!   `0x513A50`): none after a race started from the crib's World Map
+//!   (`+0xD27`), the event's `+0x04` once done, Scene07 when the post left
+//!   the career at 2 off the event's stage, the final race's Scene15 or
+//!   Scene16;
 //! - **races entered**: one more at each engage (`0x541160`, `+0x872C`);
 //! - **save**: the text written reads back equal, and passes the load's
 //!   check.
@@ -150,6 +151,10 @@ use crate::savegame::{self, SaveGame};
 use crate::sms_data::{MessageData, MessageDef};
 
 const ROOT: &str = "..";
+
+#[path = "career_many_sweep.rs"]
+mod many;
+use many::Policy;
 
 /// A difference from the original's rule.
 struct Finding {
@@ -453,6 +458,12 @@ struct Play<'a> {
     relaunched: bool,
     /// The stage-5 magazine opened and left for after the final.
     deferred: Option<crate::career_shoots::Shoot>,
+    /// The player's choices; the default's are the first sweep's.
+    policy: Policy,
+    /// Each block's `+0xE4` as the original counts it: a first win paid
+    /// (`0x541420` calls `0x513430` only with `+0xD26` set and `+0xD27`
+    /// clear), D-Day's two not.
+    canon_races: [u32; crate::career_progress::BLOCKS],
 }
 
 /// The visual parts' shops as the sweep's player buys from them (ours:
@@ -468,6 +479,11 @@ struct Looks<'a> {
     cheats: Vec<crate::cheat_flow::Row>,
     zones: Vec<crate::shops::Zone>,
     shoots: Vec<crate::career_shoots::Shoot>,
+    /// The save's names and the cars in `CARS`, as the load's check knows
+    /// them; which of the cars' records are SUVs (`+0x88A`).
+    names: crate::save_names::Names,
+    models: Vec<String>,
+    suvs: Vec<bool>,
 }
 
 /// `0x500190`: the `0x34A18` row whose stage byte is `stage`, its `+4`
@@ -718,9 +734,9 @@ impl Play<'_> {
 
     /// The car's rating raised to `target` as a player raises it (ours):
     /// the best part the bank pays for ([`Self::best_look`]) bought and
-    /// fitted, the Body shop's in its slot of `parts`, the rest in `custom`
-    /// (a rim on both wheels), owned; an outrun won when the bank pays for
-    /// none that helps.
+    /// fitted ([`Self::fit`]); an outrun won when the bank pays for none
+    /// that helps, and with none left to win, more races first
+    /// (`Policy::short`).
     fn buy_looks(&mut self, target: f32) {
         let start = self.rating();
         // The shops driven to (`0x512FF0`: a door entered at its stage marks
@@ -732,10 +748,15 @@ impl Play<'_> {
         let (mut bought, mut spent, mut outruns) = (0, 0u32, 0);
         while self.rating() < target {
             let Some((slot, hash, price, _)) = self.best_look(true) else {
-                if self.best_look(false).is_some() && outruns < 1000 {
-                    self.outrun();
-                    outruns += 1;
-                    continue;
+                if self.best_look(false).is_some() {
+                    if self.outrun_offered() {
+                        self.outrun();
+                        outruns += 1;
+                        continue;
+                    }
+                    // The bank short and no outrun left: more races first.
+                    self.policy.short = true;
+                    break;
                 }
                 self.find(
                     "rating",
@@ -747,34 +768,7 @@ impl Play<'_> {
                 );
                 break;
             };
-            let at = self.save.garage_car.unwrap_or(0);
-            let Some(car) = self.save.garage.get_mut(at) else {
-                break;
-            };
-            match crate::car_body::BodySlot::ALL
-                .iter()
-                .find(|body| body.car_slot() as usize == slot)
-            {
-                Some(&body) => {
-                    car.parts.retain(|(each, _)| *each != body);
-                    car.parts.push((body, hash));
-                }
-                None => {
-                    let slots: &[u16] = if slot == 29 {
-                        &[29, 30]
-                    } else {
-                        &[slot as u16]
-                    };
-                    for &each in slots {
-                        car.custom.retain(|(held, _)| *held != each);
-                        car.custom.push((each, hash));
-                    }
-                }
-            }
-            // Kept in order, as the save's text reads it back.
-            if let Err(at) = car.owned.binary_search(&hash) {
-                car.owned.insert(at, hash);
-            }
+            self.fit(slot, hash);
             self.bank -= price;
             self.save.bank = Some(self.bank);
             bought += 1;
@@ -804,8 +798,10 @@ impl Play<'_> {
             self.cat,
             &ListInput {
                 stage: self.stage(),
-                suv: false,
-                owned_suv: false,
+                suv: self.in_an_suv(),
+                owned_suv: crate::career_garage::suv_owned(&self.save.garage, |model| {
+                    self.is_suv(model)
+                }),
                 won: &self.save.won,
                 progress: self.progress.as_ref(),
                 dday: None,
@@ -837,6 +833,17 @@ impl Play<'_> {
         )
     }
 
+    /// The final race is the one listed at stage 5 (`0x527D30`'s own
+    /// return): its `+0x10` done and itself not.
+    fn final_alone(&self) -> bool {
+        let done = |hash: u32| self.save.won.contains(&hash);
+        self.stage() == 5
+            && self
+                .cat
+                .event_by_hash(FINAL_EVENT)
+                .is_some_and(|e| done(e.packed) && !done(e.hash))
+    }
+
     /// The special places the original lists now (`0x527D30` -> `0x527970`
     /// with the current stage's block): none at stage 5 while the final
     /// race (`0x4CCE3E1`) is listed alone, its `+0x10` done and itself not
@@ -844,17 +851,14 @@ impl Play<'_> {
     /// (block 5's config, `+0x78EC`, `+0x28`); else each place of the
     /// stage (`+0x04`) not done whose count,
     /// by its kind (`+0x06`: the 35 wins, the ten, `+0xDC`, the four),
-    /// reaches its threshold (`+0x07`). The SUV's place is not offered to
-    /// an SUV, and the harness's cars are none.
+    /// reaches its threshold (`+0x07`). `STAGE_5_VISUAL_5` is not offered
+    /// to an SUV.
     fn canon_places(&self) -> Vec<usize> {
         let stage = self.stage();
         let done = |hash: u32| self.save.won.contains(&hash);
-        let final_alone = self
-            .cat
-            .event_by_hash(FINAL_EVENT)
-            .is_some_and(|e| done(e.packed) && !done(e.hash));
+        let final_alone = self.final_alone();
         let end5 = self.cat.stage(5).map_or(0, |c| c.end_hash);
-        if (stage == 5 && final_alone) || (end5 != 0 && done(end5)) {
+        if final_alone || (end5 != 0 && done(end5)) {
             return Vec::new();
         }
         let block = self
@@ -873,6 +877,7 @@ impl Play<'_> {
             .iter()
             .enumerate()
             .filter(|(_, p)| i32::from(p.stage) == stage && !self.save.won.contains(&p.hash))
+            .filter(|(_, p)| p.name != "STAGE_5_VISUAL_5" || !self.in_an_suv())
             .filter(|(_, p)| {
                 let value = match p.kind {
                     0 => count(&block.wins),
@@ -1118,7 +1123,10 @@ impl Play<'_> {
             ..Globals::default()
         };
         for _ in 0..QUEUE_ROWS {
-            messages.objectives.step(AREA_DELAY as u32, &free);
+            let step = messages.objectives.step(AREA_DELAY as u32, &free);
+            if step.delivered.is_some_and(|d| d.opening_pending) {
+                self.save.opening_pending = Some(true);
+            }
         }
         let objectives = &messages.objectives;
         (
@@ -1456,7 +1464,7 @@ impl Play<'_> {
                 }
             }
         }
-        if self.stage() >= 6 {
+        if self.stage() >= 6 && !self.policy.late {
             let shut_cars = unlocks
                 .iter()
                 .filter(|r| !self.cars_open.contains(&r.car))
@@ -1510,15 +1518,16 @@ impl Play<'_> {
     }
 
     /// The movie Return to Explore plays after the post, as `main.rs` asks
-    /// it (a race won before resumes with none; else
-    /// `movie_queue::post_outro` on the stage the next boot reads,
-    /// `career_flow::boot_stage`), against `0x54C9D0` -> `0x513A50`: none
-    /// on a race won before (`+0xD27`); the event's outro (`+0x04`) once it
-    /// is done (`0x500B80`); Scene07 when the post left the career
-    /// (`+0x7AF8`) at 2, off the event's authored stage (`+0x37`); the
-    /// final race's Scene15 done, Scene16 not; else none.
-    fn check_outro(&mut self, event: &Event, won: bool, won_before: bool) {
-        let port = (!won_before)
+    /// it (`career_race::plays_outro`, then `movie_queue::post_outro` on the
+    /// stage the next boot reads, `career_flow::boot_stage`), against
+    /// `0x54C9D0` -> `0x513A50`: none after a race started from the crib's
+    /// World Map (`+0xD27`, `from_map`), whether it was won before or not;
+    /// the event's outro (`+0x04`) once it is done (`0x500B80`); Scene07
+    /// when the post left the career (`+0x7AF8`) at 2, off the event's
+    /// authored stage (`+0x37`); the final race's Scene15 done, Scene16 not;
+    /// else none.
+    fn check_outro(&mut self, event: &Event, won: bool, from_map: bool) {
+        let port = crate::career_race::plays_outro(from_map)
             .then(|| {
                 crate::movie_queue::post_outro(
                     &event.outro_movie,
@@ -1533,7 +1542,7 @@ impl Play<'_> {
             .map(|queue| queue.slots[0].to_ascii_uppercase());
         let done = self.save.won.contains(&event.hash);
         let after = self.stage();
-        let canon = if won_before {
+        let canon = if from_map {
             None
         } else if !event.outro_movie.is_empty() && done {
             Some(event.outro_movie.to_ascii_uppercase())
@@ -1812,6 +1821,9 @@ impl Play<'_> {
             );
         }
         self.save.started = Some(true);
+        if self.policy.opening {
+            self.opening();
+        }
         let won = self.save.won.clone();
         let mut day = DDay::restore(true, &|h| won.contains(&h));
         for _ in 0..2 {
@@ -1889,7 +1901,13 @@ impl Play<'_> {
                     self.cat,
                     &|h| won.contains(&h),
                 );
-                match lot.first() {
+                // Any of them, where the player buys cars about.
+                let car = if self.policy.cars && !lot.is_empty() {
+                    lot.get(self.policy.draw(lot.len()))
+                } else {
+                    lot.first()
+                };
+                match car {
                     Some(car) => {
                         self.save.garage.push(savegame::CarSave::stock(&car.name));
                         self.save.garage_car = Some(0);
@@ -2000,6 +2018,10 @@ impl Play<'_> {
             return false;
         }
         let target = due.iter().map(|row| row.threshold).fold(0.0f32, f32::max);
+        if self.policy.ratings && self.policy.rated != stage {
+            self.policy.rated = stage;
+            self.every_car_reaches(stage, target);
+        }
         if self.looks.is_some() && self.rating() < target {
             self.buy_looks(target);
             self.free_roam("the shops' exit", false);
@@ -2013,6 +2035,9 @@ impl Play<'_> {
         let mut any = false;
         for row in &due {
             if !open.contains(&row.hash) {
+                if self.policy.short {
+                    continue;
+                }
                 self.find(
                     "shoots",
                     format!("stage {stage}: {} shut at rating {rating:.2}", row.name),
@@ -2234,7 +2259,13 @@ impl Play<'_> {
     /// One race won, engage to post; `false` when nothing is left to win.
     fn step(&mut self) -> bool {
         if std::mem::take(&mut self.relaunched) {
+            if self.policy.relaunch {
+                self.reboot("a relaunch");
+            }
             self.free_roam("free roam's entry", true);
+            if self.policy.cars {
+                self.visit_the_lot();
+            }
         }
         let stage = self.stage();
         // An outrun won while a unique part's place of the stage waits on
@@ -2249,7 +2280,7 @@ impl Play<'_> {
                         .copied()
                         .unwrap_or(0)
         });
-        if waiting {
+        if waiting && self.policy.outruns && self.outrun_offered() {
             self.outrun();
         }
         let (listed, mut places, slots) = self.listed();
@@ -2267,13 +2298,15 @@ impl Play<'_> {
                 ),
             );
         }
-        self.take_places(&places);
+        if self.policy.places {
+            self.take_places(&places);
+        }
         // The last list's open events stay (`0x527D30` copies `+0x71C8`
         // and re-appends each of the current stage, not an SUV's, not
-        // done, before any draw).
+        // done, before any draw); the final alone drops them all.
         let hashes: Vec<u32> = listed.iter().map(|&i| self.cat.events[i].hash).collect();
         if let Some((last_stage, last)) = self.last.take() {
-            if last_stage == stage {
+            if last_stage == stage && !self.final_alone() {
                 let dropped: Vec<String> = last
                     .iter()
                     .filter(|h| !self.save.won.contains(h) && !hashes.contains(h))
@@ -2302,6 +2335,7 @@ impl Play<'_> {
             .copied()
             .unwrap_or(0);
         if signed != 0
+            && !self.final_alone()
             && sponsor_race_due(self.cat, signed, stage, &self.save.won)
             && !listed.iter().any(|&i| events[i].category == 1)
         {
@@ -2319,7 +2353,7 @@ impl Play<'_> {
             .copied()
             .filter(|&i| !self.save.won.contains(&events[i].hash))
             .collect();
-        let pick = open
+        let first = open
             .iter()
             .copied()
             .find(|&i| events[i].hash != end && events[i].hash != FINAL_EVENT)
@@ -2329,11 +2363,15 @@ impl Play<'_> {
                     .copied()
                     .find(|&i| events[i].hash == FINAL_EVENT)
             });
+        let pick = self.choose(first, &open, end);
         // Nothing left to race: the stage's mandatory shoots, which the
         // car's rating opens (`0x5331C0`), then the list again.
         let Some(index) = pick else {
-            return self.shoots(stage);
+            return self.shoots(stage) || self.more_first(!open.is_empty());
         };
+        if self.turn(index) {
+            return true;
+        }
         if self.cat.events[index].hash == end && self.shoots(stage) {
             return true;
         }
@@ -2344,6 +2382,7 @@ impl Play<'_> {
 
     fn race(&mut self, event: &Event) {
         // A loss first, each fifth race and each stage's first.
+        let score = self.policy.margin();
         if self.played % 5 == 0
             || self.log.last().is_some_and(|l| l.contains(" to "))
             || event.hash == FINAL_EVENT
@@ -2371,8 +2410,8 @@ impl Play<'_> {
         let reward = crate::career_race::Race::of_round(self.cat, self.globalb, event.index, 0)
             .map(|race| race.with_sponsor(signed))
             .map_or(event.cash.max(0), |race| race.reward(1));
-        // The results (`main.rs`): a win registered, its reputation by a 2%
-        // margin, the post held to the menu's exit.
+        // The results (`main.rs`): a win registered, its reputation by the
+        // margin (2% by default), the post held to the menu's exit.
         let won_before = self.save.won.contains(&event.hash);
         career_flow::register_win(
             &mut self.save,
@@ -2384,7 +2423,7 @@ impl Play<'_> {
             event.category,
             event.suv == 1,
             event.race_type,
-            2.0,
+            score,
         );
         let post = Post {
             hash: event.hash,
@@ -2393,36 +2432,11 @@ impl Play<'_> {
             reward: i64::from(reward.max(0)),
             won_now: !won_before,
             won_before,
-            reputation: (reputation > 0 && !won_before && !DDAY.contains(&event.hash))
+            reputation: (!won_before && !DDAY.contains(&event.hash))
                 .then_some((at(i32::from(event.stage)), reputation as f32)),
             quick: false,
         };
-        // The sponsor offer at the results (`main.rs`: the career replayed
-        // with this win registered, the save's reputation).
-        let offer_career = Career::replay(self.cat, &self.save.won)
-            .0
-            .with_reputation(&self.save.reputation)
-            .with_registered(self.cat, &self.save.registered)
-            .held_at(self.progress.as_ref().map(|c| c.stage));
-        let offer_stage = offer_career.stage;
-        let selected = self
-            .save
-            .sponsors
-            .get(at(offer_stage))
-            .copied()
-            .unwrap_or(0);
-        let offer = crate::sponsor_pages::offer(self.cat, &offer_career, offer_stage, selected);
-        let expected_offer = canon_offer(self.cat, &offer_career, offer_stage, selected);
-        if offer.is_some() != expected_offer {
-            self.find(
-                "sponsor offer",
-                format!(
-                    "{} at stage {offer_stage}: offered {} against the original's {expected_offer}",
-                    event.name,
-                    offer.is_some()
-                ),
-            );
-        }
+        let offer = self.offer_due(event);
         // The canon's expectations before the post.
         let canon_cash = if event.category == 1 && signed_now(self, stage) != 0 {
             self.cat
@@ -2458,7 +2472,10 @@ impl Play<'_> {
             self.canon_post_messages(event.hash);
         }
         self.compare_messages(&event.name);
-        self.check_outro(event, true, won_before);
+        // The sweep's races are engaged in the world; the same race from
+        // the crib's World Map has none.
+        self.check_outro(event, true, false);
+        self.check_outro(event, true, true);
         let paid = i64::from(self.bank) - bank_before;
         if paid != canon_cash && !won_before {
             self.find(
@@ -2473,6 +2490,7 @@ impl Play<'_> {
             .and_then(|c| c.block(authored).copied())
             .unwrap_or_default();
         if !DDAY.contains(&event.hash) && !won_before {
+            self.canon_races[at(authored)] += 1;
             if block.races != block_before.races + 1 {
                 self.find(
                     "reputation",
@@ -2549,40 +2567,9 @@ impl Play<'_> {
                 ""
             }
         ));
-        // Yes on the offer's first row (`0x532CF0`), as `main.rs` signs.
+        // The offer answered (`0x532CF0`), as `main.rs` signs.
         if let Some(offer) = offer {
-            if let Some(row) = offer.rows.first() {
-                let stage_at = at(offer.stage);
-                let selected = self.save.sponsors.get(stage_at).copied().unwrap_or(0);
-                let signing = crate::sponsor_pages::sign(row, selected, self.bank);
-                if self.save.sponsors.len() <= stage_at {
-                    self.save.sponsors.resize(stage_at + 1, 0);
-                }
-                self.save.sponsors[stage_at] = signing.selected;
-                let before = i64::from(self.bank);
-                if signing.paid {
-                    self.bank = signing.bank;
-                    self.save.bank = Some(self.bank);
-                }
-                let canon = self
-                    .cat
-                    .sponsors
-                    .iter()
-                    .find(|s| s.hash == signing.selected)
-                    .map_or(0, |s| i64::from(s.signing));
-                if i64::from(self.bank) - before != canon {
-                    self.find(
-                        "cash",
-                        format!(
-                            "signing {:08X}: paid {}, the original {canon}",
-                            signing.selected,
-                            i64::from(self.bank) - before
-                        ),
-                    );
-                }
-                self.log
-                    .push(format!("stage {}: signed {}", offer.stage, row.name));
-            }
+            self.answer(&offer);
         }
         // The post ends a tournament (`0x54C940`, `0x513950`).
         self.save.tournament = None;
@@ -2600,6 +2587,46 @@ fn signed_now(play: &Play, stage: i32) -> u32 {
         .unwrap_or(0)
 }
 
+/// The shops' tables, the zones and the save's names ([`Looks`]).
+fn looks<'a>(
+    globalb: &'a [u8],
+    db: Option<&'a crate::car_parts_db::PartsDatabase>,
+    owners: Option<&'a crate::car_parts_db::OwnerTable>,
+) -> Option<Looks<'a>> {
+    let (db, owners) = (db?, owners?);
+    let points = crate::car_rating::Points::parse(globalb)?;
+    let prices = crate::shop_prices::Prices::parse(globalb)?;
+    let shop = crate::car_upgrades::Shop::parse(globalb);
+    let models: Vec<String> = std::fs::read_dir(format!("{ROOT}/nfsu2/CARS"))
+        .map(|dir| {
+            dir.flatten()
+                .filter(|entry| entry.path().join("GEOMETRY.BIN").is_file())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::shop_access::Catalog::new(db, owners, globalb).map(|catalog| Looks {
+        catalog,
+        db,
+        index: crate::car_rating::PartIndex::build(db),
+        points,
+        prices,
+        rows: crate::career_locks::price_rows(globalb),
+        groups: shop
+            .as_ref()
+            .map(crate::shop_access::groups)
+            .unwrap_or_default(),
+        cheats: crate::cheat_flow::rows(false),
+        zones: std::fs::read(format!("{ROOT}/nfsu2/TRACKS/ROUTESL4RA/PathsFreeRoam.bin"))
+            .map(|paths| crate::shops::parse_zones(&paths))
+            .unwrap_or_default(),
+        shoots: crate::career_shoots::rows(globalb),
+        names: crate::save_names::Names::from_globalb_with_cars(globalb, &models),
+        models,
+        suvs: crate::ai_opponent_car::roster_suv(globalb).unwrap_or_default(),
+    })
+}
+
 /// The harness. `#[ignore]`d: it reads the test profiles and GLOBALB.
 #[test]
 #[ignore]
@@ -2610,34 +2637,7 @@ fn career_flow_sweep() {
     let cat = Catalogue::parse(&globalb).expect("the career's tables");
     let db = crate::car_parts_db::PartsDatabase::parse(&globalb);
     let owners = crate::car_parts_db::OwnerTable::parse(&globalb);
-    let shop = crate::car_upgrades::Shop::parse(&globalb);
-    let looks = match (
-        db.as_ref(),
-        owners.as_ref(),
-        crate::car_rating::Points::parse(&globalb),
-        crate::shop_prices::Prices::parse(&globalb),
-    ) {
-        (Some(db), Some(owners), Some(points), Some(prices)) => {
-            crate::shop_access::Catalog::new(db, owners, &globalb).map(|catalog| Looks {
-                catalog,
-                db,
-                index: crate::car_rating::PartIndex::build(db),
-                points,
-                prices,
-                rows: crate::career_locks::price_rows(&globalb),
-                groups: shop
-                    .as_ref()
-                    .map(crate::shop_access::groups)
-                    .unwrap_or_default(),
-                cheats: crate::cheat_flow::rows(false),
-                zones: std::fs::read(format!("{ROOT}/nfsu2/TRACKS/ROUTESL4RA/PathsFreeRoam.bin"))
-                    .map(|paths| crate::shops::parse_zones(&paths))
-                    .unwrap_or_default(),
-                shoots: crate::career_shoots::rows(&globalb),
-            })
-        }
-        _ => None,
-    };
+    let looks = looks(&globalb, db.as_ref(), owners.as_ref());
     let races: usize = std::env::var("FLOW_RACES")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -2651,9 +2651,13 @@ fn career_flow_sweep() {
             Career::replay(&cat, &save.won)
                 .0
                 .with_reputation(&save.reputation)
+                .with_uncounted(&save.reputation_uncounted)
                 .with_registered(&cat, &save.registered)
                 .held_at(save.career_stage),
         );
+        let canon_races = progress
+            .as_ref()
+            .map_or_else(Default::default, |career| career.blocks.map(|b| b.races));
         // The career's messages as its load restores them (`0x514E80`).
         let messages = CareerMessages::from_globalb(&globalb).map(|mut messages| {
             messages.restore(&save);
@@ -2684,6 +2688,8 @@ fn career_flow_sweep() {
             canon_dvd: Vec::new(),
             relaunched: true,
             deferred: None,
+            policy: Policy::default(),
+            canon_races,
         };
         // The original's DVD rows the save holds: a done DVD's (made when
         // its threshold was first met). The profiles were played with no

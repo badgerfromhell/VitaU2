@@ -262,18 +262,18 @@ pub fn part_figures(
 /// The Results' peaks' formats (`0x54A970`): `TUNING_MAX_TORQUE_FORMAT`
 /// (`0x54AD30`) and `TUNING_MAX_HP_FORMAT` (`0x54AE7A`), both
 /// "%$3.1f %s^@%$d rpm", the `^` a line break.
-pub const TORQUE_FORMAT: (u32, &str) = (0x76F2_BC60, "%$3.1f %s^@%$d rpm");
-pub const POWER_FORMAT: (u32, &str) = (0x43AE_EF78, "%$3.1f %s^@%$d rpm");
+pub const TORQUE_FORMAT: u32 = 0x76F2_BC60;
+pub const POWER_FORMAT: u32 = 0x43AE_EF78;
 /// A time's row, `%s %s` (`0x794FD8`): the time and its unit.
 pub const TIME_FORMAT: &str = "%s %s";
 /// The top speed's, `%$3.1f %s` (`0x7951F0`).
 pub const SPEED_FORMAT: &str = "%$3.1f %s";
 /// What a row with nothing to show reads (`0x54AA6E` and the rows'
 /// like it): `DISCOUNT_NOT_APPLICABLE`, "n/a".
-pub const NOT_APPLICABLE: (u32, &str) = (0xA4C0_2484, "n/a");
+pub const NOT_APPLICABLE: u32 = 0xA4C0_2484;
 
 /// One of the Results' values as `0x54A970` prints it, in the language
-/// `word` reads (a hash and its English): the times `%s %s`
+/// `word` reads a key in: the times `%s %s`
 /// (`0x577240`'s flags 0 and `HUD_SECONDS_ABBREVIATION`), the top speed
 /// `%$3.1f %s`, the peaks their format with the unit and the rpm rounded
 /// (`0x784260`'s 0.5 added, `0x75BED4`); "n/a" where the run has none (a
@@ -282,7 +282,7 @@ pub fn result_text(
     results: &Results,
     row: usize,
     metric: bool,
-    word: &dyn Fn((u32, &str)) -> String,
+    word: &dyn Fn(u32) -> String,
 ) -> String {
     use crate::test_panel::{printf, Arg};
     let not_applicable = || word(NOT_APPLICABLE);
@@ -296,11 +296,11 @@ pub fn result_text(
             TIME_FORMAT,
             &[
                 Arg::Text(crate::race_hud::time_text(ticks, 0)),
-                Arg::Text(word((SECONDS_UNIT, "Sec."))),
+                Arg::Text(word(SECONDS_UNIT)),
             ],
         )
     };
-    let peak = |format: (u32, &str), value: f64, unit: (u32, &str), rpm: f64| {
+    let peak = |format: u32, value: f64, unit: u32, rpm: f64| {
         if value <= 0.0 {
             return not_applicable();
         }
@@ -320,45 +320,23 @@ pub fn result_text(
             if results.top_speed <= 0.0 {
                 return not_applicable();
             }
-            let (speed, english) = if metric {
-                (results.top_speed * 3.6, "KM/H")
-            } else {
-                (results.top_speed * 2.237, "MPH")
-            };
+            let speed = results.top_speed * if metric { 3.6 } else { 2.237 };
             printf(
                 SPEED_FORMAT,
                 &[
                     Arg::Float(speed as f32),
-                    Arg::Text(word((speed_unit(metric), english))),
+                    Arg::Text(word(speed_unit(metric))),
                 ],
             )
         }
         3 => {
             let nm = results.peak_torque * 1000.0;
-            let (value, english) = if metric {
-                (nm, "Nm")
-            } else {
-                (nm * 0.737_562, "ft-lbs")
-            };
-            peak(
-                TORQUE_FORMAT,
-                value,
-                (torque_unit, english),
-                results.peak_torque_rpm,
-            )
+            let value = if metric { nm } else { nm * 0.737_562 };
+            peak(TORQUE_FORMAT, value, torque_unit, results.peak_torque_rpm)
         }
         _ => {
-            let (value, english) = if metric {
-                (results.peak_power, "kW")
-            } else {
-                (results.peak_power * 1.341_022, "bhp")
-            };
-            peak(
-                POWER_FORMAT,
-                value,
-                (power_unit, english),
-                results.peak_power_rpm,
-            )
+            let value = results.peak_power * if metric { 1.0 } else { 1.341_022 };
+            peak(POWER_FORMAT, value, power_unit, results.peak_power_rpm)
         }
     }
 }
@@ -646,7 +624,21 @@ mod tests {
             peak_power_rpm: 0.0,
             ..Results::default()
         };
-        let english = |(_, text): (u32, &str)| text.to_string();
+        const PEAK: &str = "%$3.1f %s^@%$d rpm";
+        let english = |key: u32| {
+            [
+                (SECONDS_UNIT, "Sec."),
+                (NOT_APPLICABLE, "n/a"),
+                (TORQUE_FORMAT, PEAK),
+                (POWER_FORMAT, PEAK),
+                (speed_unit(true), "KM/H"),
+                (caption_units(true).0, "Nm"),
+                (caption_units(false).0, "ft-lbs"),
+            ]
+            .iter()
+            .find(|(own, _)| *own == key)
+            .map_or_else(String::new, |(_, text)| text.to_string())
+        };
         let rows: Vec<String> = (0..5)
             .map(|row| result_text(&r, row, true, &english))
             .collect();
@@ -665,9 +657,9 @@ mod tests {
             "335.2 ft-lbs^@6,950 rpm"
         );
         let bstring = crate::car_materials::bstring_hash;
-        assert_eq!(bstring("TUNING_MAX_TORQUE_FORMAT"), TORQUE_FORMAT.0);
-        assert_eq!(bstring("TUNING_MAX_HP_FORMAT"), POWER_FORMAT.0);
-        assert_eq!(bstring("DISCOUNT_NOT_APPLICABLE"), NOT_APPLICABLE.0);
+        assert_eq!(bstring("TUNING_MAX_TORQUE_FORMAT"), TORQUE_FORMAT);
+        assert_eq!(bstring("TUNING_MAX_HP_FORMAT"), POWER_FORMAT);
+        assert_eq!(bstring("DISCOUNT_NOT_APPLICABLE"), NOT_APPLICABLE);
         for (name, language) in [
             ("English", crate::language::Language::English),
             ("German", crate::language::Language::German),
@@ -677,11 +669,11 @@ mod tests {
             };
             let strings = crate::language::Strings::parse_wide(&bytes);
             if language == crate::language::Language::English {
-                assert_eq!(strings.get(TORQUE_FORMAT.0), Some(TORQUE_FORMAT.1));
-                assert_eq!(strings.get(POWER_FORMAT.0), Some(POWER_FORMAT.1));
-                assert_eq!(strings.get(NOT_APPLICABLE.0), Some(NOT_APPLICABLE.1));
+                assert_eq!(strings.get(TORQUE_FORMAT), Some(PEAK));
+                assert_eq!(strings.get(POWER_FORMAT), Some(PEAK));
+                assert_eq!(strings.get(NOT_APPLICABLE), Some("n/a"));
             }
-            for key in [TORQUE_FORMAT.0, POWER_FORMAT.0, NOT_APPLICABLE.0] {
+            for key in [TORQUE_FORMAT, POWER_FORMAT, NOT_APPLICABLE] {
                 assert!(
                     strings.get(key).is_some_and(|text| !text.is_empty()),
                     "{name}"

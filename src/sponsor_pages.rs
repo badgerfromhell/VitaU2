@@ -15,10 +15,10 @@
 //! cash (`0x500A40`) in `0x7D8E1791`, the required races (`SPONSOR_INFO_<name>`)
 //! in `0xF13CEF3F`, and the terms (`SPONSOR_DETAILS_<name>`, its `^` line
 //! breaks kept) wrapped to the width of `TERMS_1` across `TERMS_1..10`
-//! (`0x5446F0`). X asks "Want to sign on with %s?" (`0x4C14C0`, the generic
-//! dialog `IG_GenericDialog_SMALL.fng`; the port draws its own box with the
-//! original's strings); Yes signs (`0x532CF0`, [`crate::career_sponsor::sign`])
-//! and the queue moves on, No leaves the contract up.
+//! (`0x5446F0`). X asks "Want to sign on with %s?" (`0x4C14C0`, on the
+//! generic dialog it names, [`DIALOG`]); Yes signs (`0x532CF0`,
+//! [`crate::career_sponsor::sign`]) and the queue moves on, No leaves the
+//! contract up.
 
 use crate::career::{Catalogue, Event, Sponsor};
 use crate::career_progress::Career;
@@ -29,6 +29,8 @@ use crate::language::Strings;
 /// The intro and the contract, in `GLOBAL/InGameRace.bun`.
 pub const INTRO: &str = "UI_SponsorPopup.fng";
 pub const CONTRACT: &str = "UI_Sponsorship_new.fng";
+/// The contract's question, in `GLOBAL/InGameCommon.bun`.
+pub const DIALOG: &str = "IG_GenericDialog_SMALL.fng";
 
 /// The contract's objects the code writes (`0x4A5300`), by name hash.
 pub const NAME: u32 = 0xF13F_76B4;
@@ -101,9 +103,17 @@ pub struct Offer {
 }
 
 /// `0x4A4610` for a career with `selected` the sponsor the stage has signed
-/// (0 for none): the rows `0x4C1530` lists, none when nothing is offered. A
-/// race of a single round (the port runs no other) in the career's session.
-pub fn offer(catalogue: &Catalogue, career: &Career, stage: i32, selected: u32) -> Option<Offer> {
+/// (0 for none), after a race of `rounds` rounds in the career's session: the
+/// rows `0x4C1530` lists, none when nothing is offered. A tournament's round
+/// offers none, its last one too (the event `0x863470` still runs, its round
+/// count `0x85EF4C` past 1).
+pub fn offer(
+    catalogue: &Catalogue,
+    career: &Career,
+    stage: i32,
+    selected: u32,
+    rounds: usize,
+) -> Option<Offer> {
     let config = catalogue.stage(stage)?;
     let wins = career.block(stage).map_or(0, |block| block.progress().wins);
     let (total, races) = career
@@ -112,7 +122,7 @@ pub fn offer(catalogue: &Catalogue, career: &Career, stage: i32, selected: u32) 
     let average = career_sponsor::average(total, races);
     let flow = career_sponsor::Flow {
         mode: 1,
-        multi_round: false,
+        multi_round: rounds > 1,
     };
     if !career_sponsor::popup(
         Some(config),
@@ -246,14 +256,16 @@ pub fn question(strings: &Strings, row: &Row) -> String {
     crate::sms_data::format_one(strings.resolve(QUESTION), &row.display(strings))
 }
 
-/// The dialog's answers' texts, its two buttons' labels (`0x54C3D0`,
-/// `0x512570`): `None` where a file lacks one, which the original leaves to
-/// the package's own text. No English is typed in its place.
-pub fn answers(strings: &Strings) -> (Option<String>, Option<String>) {
-    (
-        strings.get(YES).map(str::to_string),
-        strings.get(NO).map(str::to_string),
-    )
+/// The question's changes (`0x54C3D0`): its body, Yes and No with `yes` or
+/// No focused and `pulse_ms` into its pulse.
+pub fn question_changes(strings: &Strings, row: &Row, yes: bool, pulse_ms: f32) -> Changes {
+    use crate::generic_dialog::{changes, Buttons, Dialog, Words};
+    let dialog = Dialog {
+        buttons: Buttons::Two(Words::Key(YES), Words::Key(NO)),
+        focus: usize::from(!yes),
+    };
+    let word = |key: u32| strings.get(key).map(str::to_string);
+    changes(&dialog, &question(strings, row), &word, pulse_ms)
 }
 
 /// Where the logos' row rests with row `at` selected, for the slide.
@@ -339,6 +351,29 @@ mod tests {
             .into_iter()
             .find(|(each, _)| each.eq_ignore_ascii_case(name))
             .map(|(_, body)| Package::parse(&body))
+    }
+
+    /// The offer stands after a race of one round and after no round of a
+    /// tournament (`0x4A4610`): stage 2's, on the last of the wins it asks
+    /// for.
+    #[test]
+    fn a_tournament_s_rounds_offer_no_sponsor() {
+        let Ok(globalb) = std::fs::read(GLOBALB) else {
+            return;
+        };
+        let cat = Catalogue::parse(&globalb).expect("the career's tables");
+        let won: Vec<u32> = cat
+            .events
+            .iter()
+            .filter(|event| event.stage < 2 || (event.stage == 2 && event.category == 3))
+            .map(|event| event.hash)
+            .collect();
+        let career = Career::replay(&cat, &won).0;
+        assert_eq!(career.stage, 2);
+        assert!(offer(&cat, &career, 2, 0, 1).is_some());
+        for rounds in [2, 4] {
+            assert_eq!(offer(&cat, &career, 2, 0, rounds), None);
+        }
     }
 
     /// The contract on the real package: the first sponsor selected shows

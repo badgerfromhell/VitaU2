@@ -54,10 +54,12 @@ quickrace.txt, records.txt, profile.txt, My Cars) ends with the line
 Keep it: a file that has lost it reads as a write that was cut short. The
 game writes each save to <file>.new first and renames it into place, then
 copies it to <file>.bak. When a save is loaded and the file is missing, has
-no end line, or (career.txt and savegame.txt) fails the check below, the
-game loads <file>.new or <file>.bak instead, whichever is whole and passes,
-puts the file it passed over aside as <file>.refused, and says so on a
-save_backup line in the runlog. So to start a career over by hand, delete
+no end line, fails the check below (career.txt and savegame.txt) or is not
+UTF-8 text (the others), the game loads <file>.new or <file>.bak instead,
+whichever is whole and passes, puts the file it passed over aside as
+<file>.refused, and says so on a save_backup line in the runlog. With no
+good copy, a settings.txt that does not read is kept as settings.txt.unread
+and the game starts from its defaults. So to start a career over by hand, delete
 both career.txt and career.txt.bak (Start New Career in the game writes
 over both).
 
@@ -120,6 +122,9 @@ arrived=...      shoots whose dialog has opened by itself at their first
 listed=...       the races on the map at the last look, in their slots; each
                  stays there until won. Delete the line to draw them afresh.
 reputation=0,1200,200   reputation earned at each stage, stage 0 first.
+reputation_uncounted=0,2   races first won from the crib's World Map at each
+                 stage, stage 0 first: they pay no reputation and do not
+                 count in the stage's average.
 outruns=0,1      outruns won at each stage, stage 0 first.
 sponsors=none,none,EUROLITE   the sponsor signed at each stage, stage 0
                  first; none for a stage with none.
@@ -131,6 +136,11 @@ tournament=...   a U.R.L. tournament under way: its rounds' places. Delete
                  the line to drop the tournament.
 pickups=00,07,04 cash pickups collected, by number (hex). Delete one to
                  collect it again.
+map_hidden=drag,garage   what the World Map's legend has crossed out of the
+                 maps: circuit, drag, street_x, drift, sprint, url, suv,
+                 graphics_shop, body_shop, performance_shop, car_lot,
+                 car_specialties, garage, special_events. Absent when all
+                 show.
 outrun_sms_purged=1   the game's own repair marker; leave it.
 
 
@@ -294,12 +304,14 @@ mod tests {
             "arrived=",
             "listed=",
             "reputation=",
+            "reputation_uncounted=",
             "outruns=",
             "sponsors=",
             "shops_seen=",
             "shops_found=",
             "tournament=",
             "pickups=",
+            "map_hidden=",
             "outrun_sms_purged=",
             "resume=",
             "messages_pending=",
@@ -330,6 +342,7 @@ mod tests {
             .chain(crate::savegame::PERFORMANCE_KEYS.iter())
             .chain(crate::savegame::MESSAGE_FLAGS.iter())
             .chain(crate::savegame::MESSAGE_OVERRIDES.iter())
+            .chain(crate::savegame::MAP_CATEGORIES.iter())
         {
             assert!(TEXT.contains(word), "{word}");
         }

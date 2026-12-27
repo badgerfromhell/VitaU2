@@ -985,7 +985,9 @@ pub fn changes(
         changes.object(head).hidden = Some(kind.drag || kind.no_laps);
     }
     // The arrows last: `0x552780` hid them with the handle, `0x4A4480`
-    // sets them.
+    // sets them. The PC's mouse presses them as LEFT and RIGHT
+    // (`0x4FBE20`).
+    crate::fe_touch::lay_out_arrows(package, &[LEFT_ARROW], &[RIGHT_ARROW]);
     let state = arrows(records.len(), index, track, pressed_right);
     for (hash, shown, script) in [
         (LEFT_ARROW, state.left, state.scripts.map(|s| s.0)),
@@ -2041,5 +2043,43 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The page's arrows under a finger, LEFT and RIGHT as the PC's mouse
+    /// presses them (`0x4FBE20`): the first racer's page has no left one.
+    #[test]
+    fn the_arrows_take_their_taps() {
+        use crate::fe_touch::{capture, key_at, take_frame, tap, Step};
+        use crate::feng::rest_check::{fonts_and_strings, package};
+        use crate::pad_bindings::{CTRL_LEFT, CTRL_RIGHT};
+        let Some((fonts, strings)) = fonts_and_strings() else {
+            return;
+        };
+        let package = package("GLOBAL/InGameRace.bun", PACKAGE).expect(PACKAGE);
+        let records = sample(SPRINT);
+        assert!(records.len() > 2);
+        let drawn = |index: usize| {
+            let _ = take_frame();
+            let changes = changes(
+                &package, &records, index, SPRINT, 0, 0, false, false, &strings,
+            );
+            capture(
+                &package,
+                &crate::feng::quads(&package, &changes, &fonts, &strings),
+            );
+            take_frame()
+        };
+        let first = drawn(0);
+        assert_eq!(key_at(&first, CTRL_LEFT), None, "{first:?}");
+        let middle = drawn(1);
+        for (rows, bits) in [
+            (&first, CTRL_RIGHT),
+            (&middle, CTRL_LEFT),
+            (&middle, CTRL_RIGHT),
+        ] {
+            let at = key_at(rows, bits).expect("the arrow drawn");
+            let (_, steps) = tap(rows, at).expect("a tap on it");
+            assert_eq!(steps, vec![Step::Key(bits)]);
+        }
     }
 }

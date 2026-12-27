@@ -179,7 +179,8 @@ pub fn grip_gated(split: f32, throttle: f32, index: usize) -> bool {
 /// The car's setup for a step on the rollers (`0x5A4D80`, `0x5A49A0`): an
 /// undriven axle's grips none at full throttle, the aero's lanes none (its
 /// scale 0 takes drag and downforce alike; the preload's share of a force
-/// that is none is none).
+/// that is none is none), and no speed limiter (the body's `+0x204` at 0:
+/// the rollers' speed is the car's own).
 pub fn roller_config(
     config: &crate::vita_vehicle::VehicleConfig,
     throttle: f32,
@@ -198,6 +199,9 @@ pub fn roller_config(
         rear: 0.0,
         preload: config.aero.map_or(0.0, |aero| aero.preload),
     });
+    if let Some(chassis) = out.chassis.as_mut() {
+        chassis.governor = 0.0;
+    }
     out
 }
 

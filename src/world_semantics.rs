@@ -374,10 +374,11 @@ impl PackBlend {
 /// cutout pass, writing depth since item 172 for the true cutouts, did not,
 /// so a translucent panel hid the additive layers behind it (item 198: a
 /// race barrier's chevrons). Every region's, by `alphacensus`'s
-/// TRANSLUCENT list (2026-11-08), and the race barriers' panel out of
-/// `InGameCommon.bun`, sorted for the search; the cooked batches do not
+/// TRANSLUCENT list (2026-11-08), and out of `InGameCommon.bun`, which the
+/// census does not walk, the race barriers' two panels and the start line's
+/// paint (`worldsweep textures`, 2026-12-26), sorted for the search; the cooked batches do not
 /// keep the byte, so the table stands in for a recook.
-pub const TRANSLUCENT_TEXTURES: [u32; 54] = [
+pub const TRANSLUCENT_TEXTURES: [u32; 56] = [
     0x0DE3_9984, // SFX_SMOKE_B_CS (GLOBAL/InGameCommon.bun, the race barriers' panel; item 198)
     0x0FEF_89A3, // SGN_THEREGALLE
     0x1B9B_7380, // ARC_GLASSBLUEWIN_B_ALPH
@@ -410,6 +411,8 @@ pub const TRANSLUCENT_TEXTURES: [u32; 54] = [
     0x8BC3_1482, // ARC_CLOCK_03
     0x8EA0_D217, // SGN_OBSERVATORY_B_AP
     0x924F_3BF4, // TRN_CITYGRIDC
+    0x944F_4C9C, // OBJ_TRACKBARRIERB_B_BC (GLOBAL/InGameCommon.bun, a race barrier's panel)
+    0x96D3_5495, // STARTLINE (GLOBAL/InGameCommon.bun, the paint on the road)
     0x9881_33FF, // ARC_NEONBASE
     0x9881_630C, // ARC_NEONBLUE
     0x9ACA_63C0, // RDP_AIRPORT_SKIDS_KT
@@ -438,6 +441,15 @@ pub const TRANSLUCENT_TEXTURES: [u32; 54] = [
 /// ([`TRANSLUCENT_TEXTURES`]).
 pub fn translucent_texture(hash: u32) -> bool {
     TRANSLUCENT_TEXTURES.binary_search(&hash).is_ok()
+}
+
+/// The same for a texture with its pack's blend byte at hand: the byte
+/// where the pack gave one, the table for a texture out of the cook, whose
+/// byte is 0. The table alone is the city's: none of the shop sets' thirty
+/// is in it, and `ARC_LI_STWN10_L` is blend 1 in the showroom's pack and
+/// blend 2 in the city's.
+pub fn draws_translucent(hash: u32, blend: u8) -> bool {
+    matches!(blend, 1 | 3 | 4) || translucent_texture(hash)
 }
 
 /// The pass for a material whose texture resolved: its pack's bytes decide,

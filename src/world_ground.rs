@@ -29,7 +29,7 @@ use std::ops::Range;
 
 use crate::drivable_sections::DrivableSections;
 use crate::original_ground::{self, Recent};
-use crate::region_geometry::{self, DriveSurfaceGrid, PhysicsTri};
+use crate::region_geometry::{DriveSurfaceGrid, Triangles};
 
 /// The ground's height and its polygon's upward normal under `point`, the
 /// query made from `point`'s height (`0x5E72E0`), or `None`. `recent` is the
@@ -37,7 +37,7 @@ use crate::region_geometry::{self, DriveSurfaceGrid, PhysicsTri};
 /// `sections` are the region's drivable sections and `span` the triangles
 /// of the record holding a section's collision when it is resident.
 pub fn under(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     recent: &mut Recent,
     sections: Option<&DrivableSections>,
@@ -68,7 +68,7 @@ thread_local! {
 }
 
 fn under_with(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     recent: &mut Recent,
     sections: Option<&DrivableSections>,
@@ -77,16 +77,7 @@ fn under_with(
     candidates: &mut Vec<usize>,
 ) -> Option<(f32, [f32; 3])> {
     let at = [point[0], point[1]];
-    candidates.clear();
-    if let Some(indices) = grid.cells.get(&region_geometry::fine_cell(at)) {
-        candidates.extend_from_slice(indices);
-    }
-    if let Some(indices) = grid.coarse_cells.get(&region_geometry::coarse_cell(at)) {
-        candidates.extend_from_slice(indices);
-    }
-    candidates.extend_from_slice(&grid.global_triangles);
-    candidates.sort_unstable();
-    candidates.dedup();
+    grid.gather_at(at, candidates);
     let within = sections
         .and_then(|sections| {
             sections
@@ -141,7 +132,7 @@ fn under_with(
 ///
 /// [`no_ground::ANY_HEIGHT`]: crate::no_ground::ANY_HEIGHT
 pub fn off_every_polygon(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     recent: &mut Recent,
     sections: Option<&DrivableSections>,
@@ -164,7 +155,7 @@ pub fn off_every_polygon(
 /// [`off_every_polygon`] attaches it, whether a ground polygon of it holds
 /// the place at any height. False with no grid attached.
 pub fn polygon_at(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     recent: &mut Recent,
     sections: Option<&DrivableSections>,
@@ -185,7 +176,7 @@ pub fn polygon_at(
 /// The section's grid attached at `at` and `test` given whether it is and
 /// `0x5E7E80` in it.
 fn probing(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     recent: &mut Recent,
     sections: Option<&DrivableSections>,
@@ -204,16 +195,7 @@ fn probing(
         .try_with(|kept| std::mem::take(&mut *kept.borrow_mut()))
         .unwrap_or_default();
     let mut found = |probe: [f32; 2]| {
-        candidates.clear();
-        if let Some(indices) = grid.cells.get(&region_geometry::fine_cell(probe)) {
-            candidates.extend_from_slice(indices);
-        }
-        if let Some(indices) = grid.coarse_cells.get(&region_geometry::coarse_cell(probe)) {
-            candidates.extend_from_slice(indices);
-        }
-        candidates.extend_from_slice(&grid.global_triangles);
-        candidates.sort_unstable();
-        candidates.dedup();
+        grid.gather_at(probe, &mut candidates);
         original_ground::choose_within(
             recent,
             triangles,
@@ -237,7 +219,7 @@ fn probing(
 /// found; no fallback is searched (the resident records' polygons and the
 /// drawn surfaces [`under`] takes are ours).
 pub fn original_height(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     grid: &DriveSurfaceGrid,
     recent: &mut Recent,
     sections: Option<&DrivableSections>,
@@ -254,16 +236,7 @@ pub fn original_height(
     let mut candidates = CANDIDATES
         .try_with(|kept| std::mem::take(&mut *kept.borrow_mut()))
         .unwrap_or_default();
-    candidates.clear();
-    if let Some(indices) = grid.cells.get(&region_geometry::fine_cell(at)) {
-        candidates.extend_from_slice(indices);
-    }
-    if let Some(indices) = grid.coarse_cells.get(&region_geometry::coarse_cell(at)) {
-        candidates.extend_from_slice(indices);
-    }
-    candidates.extend_from_slice(&grid.global_triangles);
-    candidates.sort_unstable();
-    candidates.dedup();
+    grid.gather_at(at, &mut candidates);
     let found = original_ground::choose_within(recent, triangles, &candidates, point, Some(within))
         .map(|ground| ground.height);
     let _ = CANDIDATES.try_with(|kept| *kept.borrow_mut() = candidates);
@@ -299,6 +272,7 @@ pub fn loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::region_geometry::PhysicsTri;
 
     /// A square, counter-clockwise from above, at height `z`, as the cook's
     /// two triangles with the polygon's flags.

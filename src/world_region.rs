@@ -64,6 +64,11 @@ pub struct RegionSection {
     /// `preculler_index` names (item 155). See `preculler`.
     pub precull_masks: Vec<u8>,
 
+    /// Its distant aggregates (`world_semantics::is_distant_lod_aggregate`)
+    /// are drawn: a far row's own record alone, which the original draws
+    /// where a visible list names it (`record_cook::cook_held`).
+    pub distant_aggregates: bool,
+
     // Maps this section's material texture hashes
     // to decoded textures in WorldRegion::textures.
     //
@@ -296,6 +301,8 @@ fn build_section(
         objects,
 
         precull_masks: section.precull_masks.clone(),
+
+        distant_aggregates: false,
 
         texture_bindings: Vec::new(),
     })

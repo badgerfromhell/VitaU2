@@ -298,6 +298,76 @@ fn walk_headers(bytes: &[u8], start: usize, end: usize, depth: u32, out: &mut Ve
     }
 }
 
+/// The components a car's solids are named for, `<CAR>_<KIT>_<COMPONENT>_A`,
+/// down to `_D`: every one the 29 player cars' geometry holds but the decal
+/// layouts'.
+const COMPONENTS: [&str; 33] = [
+    "BODY",
+    "BRAKELIGHT",
+    "BRAKELIGHT_TRUNK",
+    "DOOR_LEFT",
+    "DOOR_PANEL_LEFT",
+    "DOOR_PANEL_RIGHT",
+    "DOOR_RIGHT",
+    "DOOR_SILL_LEFT",
+    "DOOR_SILL_RIGHT",
+    "ENGINE",
+    "ENGINE_UNLIT",
+    "EXHAUST",
+    "FRONT_BRAKE",
+    "FRONT_BUMPER",
+    "FRONT_WHEEL",
+    "FULLROOF",
+    "HEADLIGHT_LEFT",
+    "HEADLIGHT_RIGHT",
+    "HOOD",
+    "HOOD_LEFT",
+    "HOOD_RIGHT",
+    "HOOD_UNDER",
+    "HOOD_UNDER_LEFT",
+    "HOOD_UNDER_RIGHT",
+    "LEFT_SIDE_MIRROR",
+    "REAR_BRAKE",
+    "REAR_BUMPER",
+    "RIGHT_SIDE_MIRROR",
+    "SPOILER_SIDE",
+    "TRUNK",
+    "TRUNK_AUDIO",
+    "TRUNK_AUDIO_UNLIT",
+    "TRUNK_UNDER",
+];
+
+/// The whole name of a car's solid whose header keeps it clipped to 27
+/// letters: `LANCEREVO8_KIT00_TRUNK_AUDI` is `..._TRUNK_AUDIO_A`. The one of
+/// [`COMPONENTS`] the clipped name starts whose name has the header's hash,
+/// which is of the whole name; `None` for a name that is whole already, or
+/// that no component finishes.
+pub fn full_name(clipped: &str, hash: u32) -> Option<String> {
+    if clipped.len() < HEADER_NAME_LEN - 1 || marker_hash(clipped) == hash {
+        return None;
+    }
+    let seps = clipped.match_indices('_').map(|(at, _)| at + 1);
+    for start in seps {
+        let tail = &clipped[start..];
+        for component in COMPONENTS {
+            for level in ["_A", "_B", "_C", "_D"] {
+                // The clipped tail is all of the component, or its start.
+                let whole = component.bytes().chain(level.bytes());
+                if tail.len() > component.len() + level.len()
+                    || !tail.bytes().eq(whole.take(tail.len()))
+                {
+                    continue;
+                }
+                let name = format!("{}{component}{level}", &clipped[..start]);
+                if marker_hash(&name) == hash {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// A solid's material runs (`0x00134B02`): the trailing `n x 60` bytes of
 /// the chunk, one entry a run in the order `gizmo_nfs` reads them.
 pub const CHUNK_MATERIAL_RUNS: u32 = 0x0013_4B02;
@@ -308,11 +378,11 @@ const RUN_FLAGS_AT: usize = 56;
 /// The flag that binds the environment map to a run (item 14).
 pub const RUN_ENVMAP: u32 = 0x100;
 
-/// Every solid's run flags in a `GEOMETRY.BIN`, by the solid's name as its
-/// header keeps it (clipped, as `gizmo_nfs` reads it), each run's in file
+/// Every solid's run flags in a `GEOMETRY.BIN`, by the solid's header, whose
+/// hash tells a clipped name's levels apart, each run's in file
 /// order (item 14: which runs take the car's environment term). The solids
 /// come in file order, as `gizmo_nfs::parse_geometry`'s parts do.
-pub fn run_flags(geometry: &[u8]) -> Vec<(String, Vec<u32>)> {
+pub fn run_flags(geometry: &[u8]) -> Vec<(SolidHeader, Vec<u32>)> {
     let mut out = Vec::new();
     walk_runs(geometry, 0, geometry.len(), 0, &mut None, &mut out);
     out
@@ -323,8 +393,8 @@ fn walk_runs(
     start: usize,
     end: usize,
     depth: u32,
-    solid: &mut Option<String>,
-    out: &mut Vec<(String, Vec<u32>)>,
+    solid: &mut Option<SolidHeader>,
+    out: &mut Vec<(SolidHeader, Vec<u32>)>,
 ) {
     if depth > 6 {
         return;
@@ -344,16 +414,19 @@ fn walk_runs(
                 .get(payload + HEADER_NAME_AT..payload + HEADER_NAME_AT + HEADER_NAME_LEN)
                 .map(|raw| {
                     let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-                    String::from_utf8_lossy(&raw[..len]).into_owned()
+                    SolidHeader {
+                        hash: le_u32(bytes, payload + HEADER_HASH_AT).unwrap_or(0),
+                        name: String::from_utf8_lossy(&raw[..len]).into_owned(),
+                    }
                 });
         } else if id == CHUNK_MATERIAL_RUNS {
-            if let Some(name) = solid.clone() {
+            if let Some(header) = solid.clone() {
                 let count = size / RUN_ENTRY;
                 let first = payload + size - count * RUN_ENTRY;
                 let flags = (0..count)
                     .filter_map(|run| le_u32(bytes, first + run * RUN_ENTRY + RUN_FLAGS_AT))
                     .collect();
-                out.push((name, flags));
+                out.push((header, flags));
             }
         }
         if id & 0x8000_0000 != 0 && size != 0 {
@@ -402,14 +475,16 @@ pub fn exhaust_frame(marker: &Marker) -> Matrix {
 }
 
 /// The marker called `name` on the solid called `solid`, if there is one.
-/// `solid` is the full name; the header keeps it clipped to 27 characters,
-/// so it is compared clipped.
+/// `solid` is the full name; a header keeps it clipped to 27 characters, so
+/// both are compared clipped.
 pub fn find<'a>(markers: &'a [Marker], solid: &str, name: &str) -> Option<&'a Marker> {
     let hash = marker_hash(name);
-    let clipped = solid.get(..HEADER_NAME_LEN - 1).unwrap_or(solid);
+    fn clip(name: &str) -> &str {
+        name.get(..HEADER_NAME_LEN - 1).unwrap_or(name)
+    }
     markers
         .iter()
-        .find(|marker| marker.hash == hash && marker.solid.eq_ignore_ascii_case(clipped))
+        .find(|marker| marker.hash == hash && clip(&marker.solid).eq_ignore_ascii_case(clip(solid)))
 }
 
 /// Every exhaust tip's seat on the shown parts (`0x638190`): each marker
@@ -747,13 +822,51 @@ mod tests {
         let flags = run_flags(&bytes);
         let parts = gizmo_nfs::parse_geometry(&bytes).expect("parts");
         assert_eq!(flags.len(), parts.len());
-        for (part, (name, runs)) in parts.iter().zip(&flags) {
-            assert_eq!(&part.name, name);
-            assert_eq!(part.materials.len(), runs.len(), "{name}");
+        for (part, (header, runs)) in parts.iter().zip(&flags) {
+            assert_eq!(part.name, header.name);
+            assert_eq!(part.materials.len(), runs.len(), "{}", header.name);
         }
         let (_, base) = &flags[0];
-        assert_eq!(flags[0].0, "240SX_BASE_A");
+        assert_eq!(flags[0].0.name, "240SX_BASE_A");
         assert!(base.iter().any(|run| run & RUN_ENVMAP != 0));
         assert!(base.iter().any(|run| run & RUN_ENVMAP == 0));
+    }
+
+    /// Every clipped solid of the 29 cars has its whole name but the decal
+    /// layouts, which are found by hash.
+    #[test]
+    fn a_clipped_solid_has_its_whole_name() {
+        assert_eq!(
+            full_name(
+                "LANCEREVO8_KIT00_TRUNK_AUDI",
+                marker_hash("LANCEREVO8_KIT00_TRUNK_AUDIO_UNLIT_A")
+            )
+            .as_deref(),
+            Some("LANCEREVO8_KIT00_TRUNK_AUDIO_UNLIT_A")
+        );
+        assert_eq!(
+            full_name("240SX_KIT00_BODY_A", marker_hash("240SX_KIT00_BODY_A")),
+            None
+        );
+        let mut clipped = 0;
+        for car in crate::car_body::UG1_CARS
+            .iter()
+            .chain(&crate::car_body::UG2_CARS)
+            .chain(&crate::car_body::SUV_CARS)
+        {
+            // Two of the names are cars the disc does not hold.
+            let Ok(bytes) = std::fs::read(format!("../nfsu2/CARS/{car}/GEOMETRY.BIN")) else {
+                continue;
+            };
+            for header in solid_headers(&bytes) {
+                if marker_hash(&header.name) == header.hash || header.name.contains("_DECAL") {
+                    continue;
+                }
+                let name = full_name(&header.name, header.hash);
+                assert!(name.is_some(), "{}", header.name);
+                clipped += 1;
+            }
+        }
+        assert!(clipped == 0 || clipped > 1000, "{clipped}");
     }
 }

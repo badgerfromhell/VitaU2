@@ -60,14 +60,14 @@ pub const LEADER_OFF: &str = "LeaderOff";
 /// `LeaderBoardGroup`'s place with Lap Info off (`0x795C3C`): 25 up, into
 /// the lap box's room; `LapInfoOn` is the package's own.
 pub const LAP_INFO_OFF: &str = "LapInfoOff";
-/// `Leader_bottom` (`0x795C68`), the rounded foot under the board and the
-/// time box, which only `HUD_Drift` holds (shown, flags `0x40000000`).
-/// `0x4CA090` shows and hides it by Lap Info outside a drift (`0x89E7D9`,
-/// `0x890104`), where no package has it, and in a drift leaves it shown
-/// whatever the options, placed by Lap Info as the board is
-/// ([`LAP_INFO_OFF`], 24 up); the board's own feature (`0x4F6130`) hides
-/// only its rows.
-pub const LEADER_BOTTOM: u32 = 0xB91E_1000;
+/// `Leader_bottom` (`0x795C68`), a rounded foot under the board and the
+/// time box, which only `HUD_Drift` holds, is never drawn: the HUD's build
+/// (`0x4F8BF0`) hides every object of its package (`0x52CFC0`, but a
+/// drag's), each feature shows its own list again (`0x4C6690`) and no list
+/// holds this one. `0x4CA090` shows it by Lap Info outside a drift, where
+/// no package has it, and in a drift only runs its scripts.
+#[cfg(test)]
+const LEADER_BOTTOM: u32 = 0xB91E_1000;
 
 /// The events `0x4AA1B0` gives the "Completed" box whatever their laps
 /// (`0x89E7A0` from `0x104E` to `0x1053`): tracks 4174 to 4179, the six
@@ -94,9 +94,21 @@ pub fn completed_text(progress: f32) -> String {
 }
 
 /// The live stats panel (`0x4F89D0`, feature `0x800`), unnamed in
-/// `HUD_SingleRace` and `HUD_Short_Track`: "Circuit Stats" over Best Lap,
+/// `HUD_SingleRace` and `HUD_Short_Track`: the mode's name over Best Lap,
 /// Current G's, Maximum G's and Time (`r3_hud_*.tsv`, research note N3).
 pub const STATS_GROUP: u32 = 0xD292_009B;
+/// The panel's heading, whose label its build sets by the mode
+/// (`0x4DB57E`), and the two a lap's panel takes: "Circuit" and
+/// "Street X". The package's own words, "Circuit Stats", never show.
+pub const STATS_HEADING: u32 = 0x7121_F270;
+pub const CIRCUIT_KEY: u32 = 0x93FD_EE74;
+pub const STREET_X_KEY: u32 = 0x30DA_61E1;
+/// The panel's pieces no list of the feature holds outside a drag
+/// (`0x4F8B01` binds the first in a drag alone), so the build's hiding
+/// stands and they are never drawn: the band under the last row, the
+/// second backing under Time in `HUD_Short_Track` and the foot in
+/// `HUD_Drift`.
+pub const STATS_UNLISTED: [u32; 3] = [0xB275_1131, 0x0F2D_1DB5, 0x79E2_98BB];
 /// Its rows' values: Best Lap, Current G's, Max G's, and Time's.
 pub const STATS_BEST_LAP: u32 = 0xF382_8848;
 pub const STATS_CURRENT_G: u32 = 0xF382_8849;
@@ -106,6 +118,11 @@ pub const STATS_TIME: u32 = 0xE1FA_0DA7;
 /// (`0x4C98B0`, `0x4C98F0`): "Current G's:" and "Max G's:".
 pub const STATS_CURRENT_G_LABEL: u32 = 0xC8D5_0792;
 pub const STATS_MAX_G_LABEL: u32 = 0xC8D5_0793;
+/// The time rows' labels and theirs: "Best Lap:" and "Time:".
+const STATS_BEST_LAP_LABEL: u32 = 0xC8D5_0791;
+const STATS_TIME_LABEL: u32 = 0x4635_CA2C;
+const BEST_LAP_KEY: u32 = 0x7A04_C109;
+const TIME_KEY: u32 = 0x32A2_CD8E;
 pub const CURRENT_G_KEY: u32 = 0x59BF_B401;
 pub const MAX_G_KEY: u32 = 0x2DAB_24E4;
 
@@ -177,6 +194,11 @@ impl Countdown {
     /// The seconds since it began (ours, for the replay's go line).
     pub fn elapsed(&self) -> f32 {
         self.at
+    }
+
+    /// The count's whole length, to the go.
+    pub fn length(&self) -> f32 {
+        3.0 * self.interval
     }
 
     /// `0x5EF2E0`: in the count, the seconds it has left; racing, the
@@ -449,6 +471,8 @@ pub struct Stats {
     /// The G meter's Current and Max (`g_meter`).
     pub current_g: f32,
     pub maximum_g: f32,
+    /// The heading's key: [`CIRCUIT_KEY`] or [`STREET_X_KEY`].
+    pub heading: u32,
 }
 
 /// The boxes at the screen's right: the position, the laps and the time,
@@ -465,7 +489,6 @@ pub fn right(view: &View, strings: &Strings) -> Changes {
         feng_hash("POSITION"),
         feng_hash("POSITIONBACKING"),
         feng_hash("BESTTIMECOUNTER"),
-        LEADER_BOTTOM,
     ]
     .into_iter()
     .collect();
@@ -521,16 +544,8 @@ pub fn right(view: &View, strings: &Strings) -> Changes {
 
 /// Options > Player's cut of [`right`] (`hud_options`, `0x5F33B0`): Race
 /// Position off takes the place's box away (feature `0x200`), Lap Info off
-/// the lap's and the lap time's (feature `0x508`) and moves a drift's
-/// [`LEADER_BOTTOM`] up with the board; a test run's panels stay.
+/// the lap's and the lap time's (feature `0x508`); a test run's panels stay.
 pub fn apply_options(changes: &mut Changes, race_position: bool, lap_info: bool) {
-    if changes.only.is_none() {
-        return;
-    }
-    if !lap_info {
-        changes.by_hash.entry(LEADER_BOTTOM).or_default().script =
-            Some((feng_hash(LAP_INFO_OFF), 0.0));
-    }
     let Some(only) = changes.only.as_mut() else {
         return;
     };
@@ -555,8 +570,8 @@ pub fn apply_options(changes: &mut Changes, race_position: bool, lap_info: bool)
 
 /// The live stats panel (`0x4C9CE0`'s rows): the G rows as N3 reads them
 /// (`0x4C98B0`, `0x4C98F0`, `%$2.2f`); Best Lap and Time in the race's
-/// time format (`0x577240`, flags 4), which their readers are taken to share
-/// (I: not read), the unset time before there is one.
+/// time format (`0x577240`, flags 4): with no best yet its ticks are 0,
+/// which print as zeros, and Time is the unset time before the lap starts.
 fn stats_panel(stats: &Stats, lap_time: Option<f32>, strings: &Strings) -> Changes {
     let mut changes = Changes::default();
     let unset = || {
@@ -570,9 +585,7 @@ fn stats_panel(stats: &Stats, lap_time: Option<f32>, strings: &Strings) -> Chang
     };
     set(
         STATS_BEST_LAP,
-        stats
-            .best_lap
-            .map_or_else(unset, |seconds| time_text(ticks(seconds), 4)),
+        time_text(stats.best_lap.map_or(0, ticks), 4),
     );
     set(STATS_CURRENT_G, crate::g_meter::text(stats.current_g));
     set(STATS_MAX_G, crate::g_meter::text(stats.maximum_g));
@@ -581,15 +594,26 @@ fn stats_panel(stats: &Stats, lap_time: Option<f32>, strings: &Strings) -> Chang
         lap_time.map_or_else(unset, |seconds| time_text(ticks(seconds), 4)),
     );
     for (label, key) in [
+        (STATS_HEADING, stats.heading),
+        (STATS_BEST_LAP_LABEL, BEST_LAP_KEY),
         (STATS_CURRENT_G_LABEL, CURRENT_G_KEY),
         (STATS_MAX_G_LABEL, MAX_G_KEY),
+        (STATS_TIME_LABEL, TIME_KEY),
     ] {
         if let Some(text) = strings.get(key) {
             set(label, text.to_string());
         }
     }
+    hide_unlisted(&mut changes);
     changes.only = Some([STATS_GROUP].into_iter().collect());
     changes
+}
+
+/// Leaves a panel's unlisted pieces out ([`STATS_UNLISTED`]).
+pub fn hide_unlisted(changes: &mut Changes) {
+    for hash in STATS_UNLISTED {
+        changes.by_hash.entry(hash).or_default().hidden = Some(true);
+    }
 }
 
 /// The race-over message's script (`0x4C7F00`): `RACEOVER`, on the message
@@ -609,8 +633,8 @@ pub const RACE_OVER_LABELS: [(u8, u32); 4] = [
 /// The race-over message for a result (`0x4C7F00`), its label
 /// ([`RACE_OVER_LABELS`]: a file lacking it leaves the package's own text),
 /// `seconds` into its `RACEOVER`; the message and its backing, at the
-/// centre. Other results show nothing here (ours: code 1's "Your time:"
-/// line is not built).
+/// centre. Other results show nothing here: code 1, a finish, is
+/// [`finished`]'s.
 pub fn race_over(code: u8, seconds: f32, strings: &Strings) -> Option<Changes> {
     let &(_, key) = RACE_OVER_LABELS.iter().find(|&&(at, _)| at == code)?;
     let mut changes = Changes::default();
@@ -861,6 +885,237 @@ pub fn centre(view: &View, strings: &Strings) -> Changes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame of a race's screens as `main.rs` asks for them, `seconds`
+    /// from the go: the tachometer, the boxes, the centre and the board of a
+    /// circuit; the drag's own HUD by its groups; a drift's points.
+    fn race_frame(
+        [circuit, drag, drift]: [&crate::feng::Package; 3],
+        strings: &Strings,
+        seconds: f32,
+    ) -> [Vec<Changes>; 3] {
+        use crate::feng::hud;
+        let clock = hud::loop_clock(std::time::Duration::from_secs_f32(seconds));
+        // Through the gears: the revs rise and fall, the speed climbs.
+        let gear = 2 + (seconds / 4.0) as usize % 5;
+        let rpm = 2500.0 + 5500.0 * (seconds / 4.0).fract();
+        let speed = 12.0 + 6.0 * gear as f32 + (seconds * 1.3).sin();
+        let nitrous = 1.05 - (seconds * 0.02).min(1.1);
+        let gauges = hud::Gauges {
+            rpm,
+            limiter: 8500.0,
+            redline: 7800.0,
+            speed,
+            kmh: true,
+            gear,
+            clutch_in: (seconds / 4.0).fract() < 0.05,
+            turbo: Some((seconds * 0.7).sin()),
+            nitrous: Some(nitrous),
+            hud_index: 0,
+            tints: [None, Some([200, 40, 10]), None],
+            shift: Some((7000.0, 1)),
+            drift_angle: None,
+            clock,
+        };
+        let mut countdown = Countdown::new();
+        countdown.step(0.1);
+        countdown.step(seconds);
+        let view = View {
+            countdown: Some(countdown).filter(|countdown| countdown.display() != 0),
+            laps: Some((1 + (seconds / 25.0) as u8, 3)),
+            completed: None,
+            leaderboard: true,
+            lap_time: Some(seconds % 25.0),
+            notice: (seconds % 25.0 < 3.0 && seconds > 25.0).then_some((true, 24.5)),
+            position: (1 + (seconds / 9.0) as u32 % 4, 4),
+            stats: None,
+            drift: None,
+        };
+        // The gaps every half second, as the board reads them.
+        let step = (seconds * 2.0).floor();
+        let entries: Vec<crate::race_board::Entry> = (0..4)
+            .map(|racer| crate::race_board::Entry {
+                name: format!("RACER {racer}"),
+                gap: ((step * 0.4 + racer as f32).sin() * 9000.0) as i32,
+                ..Default::default()
+            })
+            .collect();
+        let rows = crate::race_board::ordinary_rows(
+            &entries,
+            view.position.0 as usize,
+            (seconds / 5.0) as u32 % 2 == 0,
+        );
+        let board = Changes {
+            only: Some([feng_hash("LeaderBoardGroup")].into()),
+            ..crate::race_board::changes(&rows, false, circuit, strings)
+        };
+        let race = vec![
+            hud::changes(&gauges, strings),
+            right(&view, strings),
+            centre(&view, strings),
+            board,
+        ];
+        let split = |groups: Vec<Vec<u32>>, changes: Changes| -> Vec<Changes> {
+            groups
+                .into_iter()
+                .map(|objects| Changes {
+                    only: Some(objects.into_iter().collect()),
+                    ..changes.clone()
+                })
+                .collect()
+        };
+        let gauges = hud::DragGauges {
+            rpm,
+            limiter: 8500.0,
+            redline: 7800.0,
+            speed,
+            kmh: false,
+            gear,
+            clutch_in: false,
+            needle: (-43.0, 43.0),
+            turbo: Some(0.4),
+            nitrous: Some(nitrous),
+            pulse: hud::drag_pulse(rpm, 7000.0, 900.0, false, gear)
+                .map(|pulse| (pulse, seconds * 1000.0 % 700.0)),
+            nitrous_height: 256.0,
+            position: Some((2, 4)),
+            race_time: Some(seconds),
+            heat: (seconds * 0.03).min(1.0),
+            heat_height: 256.0,
+            message: (seconds % 4.0 < 1.0).then_some((GO_KEY, seconds % 4.0 * 1000.0)),
+            redline_blink: (rpm > 7800.0).then_some(seconds % 4.0 * 1000.0),
+            clock,
+        };
+        let groups = hud::drag_groups(&gauges).map(|(objects, _)| objects);
+        let strip = split(groups.to_vec(), hud::drag_changes(&gauges, drag, strings));
+        let score = hud::DriftScore {
+            best: 1200,
+            total: (seconds * 40.0) as i32,
+            total_lit: (seconds % 6.0 < 1.0).then_some(seconds % 6.0),
+            multiplier: 1 + (seconds / 7.0) as i32 % 5,
+            multiplier_lit: None,
+            need: Some(4000 - (seconds * 55.0) as i32 % 4000),
+            need_colour: [255, 200, 10, 255],
+            warning: (seconds % 11.0 < 2.0).then_some((true, seconds % 11.0)),
+            comment: (seconds % 8.0 < 1.5).then_some((GO_KEY, seconds % 8.0)),
+            points: (seconds % 5.0 < 3.0).then_some((seconds % 5.0 * 300.0) as i32),
+            points_colour: None,
+            clock,
+        };
+        let groups = hud::drift_score_groups().map(|(objects, _)| objects);
+        let points = split(
+            groups.to_vec(),
+            hud::drift_score_changes(&score, drift, strings),
+        );
+        [race, strip, points]
+    }
+
+    /// The race's packages, the fonts and the English texts, from the
+    /// install.
+    #[allow(clippy::type_complexity)]
+    fn race_packages() -> Option<(
+        [crate::feng::Package; 3],
+        std::collections::HashMap<u32, crate::feng::Font>,
+        Strings,
+    )> {
+        let read = |bundle: &str, name: &str| {
+            let raw = std::fs::read(format!("../nfsu2/GLOBAL/{bundle}")).ok()?;
+            crate::feng::packages(&raw)
+                .into_iter()
+                .find(|(each, _)| each.eq_ignore_ascii_case(name))
+                .map(|(_, body)| crate::feng::Package::parse(&body))
+        };
+        let mut globala = std::fs::read("../nfsu2/GLOBAL/GLOBALA.BUN").ok()?;
+        if globala.starts_with(b"JDLZ") {
+            globala = gizmo_nfs::compression::decompress(&globala).ok()?;
+        }
+        Some((
+            [
+                read("InGameRace.bun", "HUD_SingleRace.fng")?,
+                read("InGameDrag.bun", "HUD_Drag.fng")?,
+                read("InGameDrift.bun", "HUD_Drift.fng")?,
+            ],
+            crate::feng::fonts(&globala),
+            Strings::parse(&std::fs::read("../nfsu2/LANGUAGES/English.bin").ok()?),
+        ))
+    }
+
+    /// Two minutes of a race at 30 frames a second, each screen asked of the
+    /// kept ones (`feng::QuadsCache`) and built whole: the same quads in
+    /// every frame, a circuit's, a drag's and a drift's; and all but a few
+    /// given back or walked again in part (ours, item 62).
+    #[test]
+    fn a_race_s_kept_screens_are_the_ones_built_whole() {
+        let Some((packages, fonts, strings)) = race_packages() else {
+            return;
+        };
+        let mut kept = crate::feng::QuadsCache::default();
+        let (mut asked, mut drawn) = (0u64, 0usize);
+        for frame in 0..3600 {
+            kept.next_frame();
+            let screens = race_frame(packages.each_ref(), &strings, frame as f32 / 30.0);
+            for (package, screens) in packages.iter().zip(&screens) {
+                for (at, changes) in screens.iter().enumerate() {
+                    let given = kept.quads_with(package, changes, &fonts, &strings, false);
+                    let whole = crate::feng::quads(package, changes, &fonts, &strings);
+                    assert!(*given == whole, "{} {at} frame {frame}", package.name);
+                    asked += 1;
+                    drawn += whole.len();
+                }
+            }
+        }
+        let (given, parts) = kept.take_kept();
+        println!("{asked} screens: {given} given back, {parts} in part, {drawn} quads");
+        assert!(drawn > 200_000, "{drawn}");
+        assert!(
+            (given + parts) * 100 > asked * 95,
+            "{given} {parts} {asked}"
+        );
+    }
+
+    /// The same race timed, built whole and kept: `cargo +nightly test
+    /// --release --bin pcdrive a_race_s_screens_timed -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn a_race_s_screens_timed() {
+        let Some((packages, fonts, strings)) = race_packages() else {
+            return;
+        };
+        let mut kept = crate::feng::QuadsCache::default();
+        let mut spent = [[std::time::Duration::ZERO; 2]; 3];
+        let mut asking = std::time::Duration::ZERO;
+        let frames = 3600;
+        for frame in 0..frames {
+            kept.next_frame();
+            let started = std::time::Instant::now();
+            let screens = race_frame(packages.each_ref(), &strings, frame as f32 / 30.0);
+            asking += started.elapsed();
+            for ((package, screens), spent) in packages.iter().zip(&screens).zip(&mut spent) {
+                for changes in screens {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(crate::feng::quads(package, changes, &fonts, &strings));
+                    spent[0] += started.elapsed();
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(
+                        kept.quads_with(package, changes, &fonts, &strings, false),
+                    );
+                    spent[1] += started.elapsed();
+                }
+            }
+        }
+        for (name, [whole, kept]) in ["circuit", "drag", "drift"].iter().zip(spent) {
+            println!(
+                "{name}: {:.1} us a frame built whole, {:.1} kept",
+                whole.as_secs_f64() * 1e6 / f64::from(frames),
+                kept.as_secs_f64() * 1e6 / f64::from(frames)
+            );
+        }
+        println!(
+            "the three's changes made: {:.1} us a frame",
+            asking.as_secs_f64() * 1e6 / f64::from(frames)
+        );
+    }
 
     /// The wrong-way flag out of `HUD_Drift`: fading in for its 1.2 s, then
     /// blinking every 0.8 s while warned; fading out for 0.2 s after, then
@@ -1191,29 +1446,17 @@ mod tests {
         let no_laps = picked(true, false);
         assert!(no_laps.contains(&feng_hash("POSITION")));
         assert!(!no_laps.contains(&LAP_GROUP) && !no_laps.contains(&feng_hash("BESTTIMECOUNTER")));
-        // A drift's foot stays whatever the options (`0x4CA090`'s drift
-        // branch), 24 up with Lap Info off; no other package holds it.
-        assert_eq!(picked(false, false), [LEADER_BOTTOM].into_iter().collect());
-        let mut changes = right(&view, &strings);
-        apply_options(&mut changes, true, true);
-        assert_eq!(
-            changes.by_hash.get(&LEADER_BOTTOM).and_then(|c| c.script),
-            None
-        );
-        apply_options(&mut changes, true, false);
-        assert_eq!(
-            changes.by_hash[&LEADER_BOTTOM].script,
-            Some((feng_hash(LAP_INFO_OFF), 0.0))
-        );
+        // Both off, nothing: a drift's foot is in no feature's list.
+        assert!(picked(false, false).is_empty());
         assert_eq!(feng_hash("Leader_bottom"), LEADER_BOTTOM);
     }
 
-    /// `HUD_Drift`'s board foot: shown, at the board's foot, 24 up with Lap
-    /// Info off; `StylePointsGroup` an empty group with none of the four
-    /// places `0x4CA090` asks of it (`LapInfoOnLeaderOn` and the rest), so
-    /// those calls move nothing.
+    /// `HUD_Drift`'s board foot, in the package yet drawn by nothing the
+    /// race's boxes ask for; `StylePointsGroup` an empty group with none of
+    /// the four places `0x4CA090` asks of it (`LapInfoOnLeaderOn` and the
+    /// rest), so those calls move nothing.
     #[test]
-    fn the_drift_boards_foot_follows_lap_info() {
+    fn the_drift_boards_foot_is_never_drawn() {
         let Ok(raw) = std::fs::read("../nfsu2/GLOBAL/InGameDrift.bun") else {
             return;
         };
@@ -1229,9 +1472,10 @@ mod tests {
             .iter()
             .find(|object| object.hash == LEADER_BOTTOM)
             .expect("HUD_Drift's Leader_bottom");
+        // Shown as the package has it, so only the build's hiding keeps it
+        // out: under none of the picked objects.
         assert_eq!(foot.flags & crate::feng::FLAG_INVISIBLE, 0);
-        let off = foot.script(feng_hash(LAP_INFO_OFF)).expect("LapInfoOff");
-        assert!(!off.tracks.is_empty());
+        assert!(foot.parent.is_none());
         let points = drift
             .objects
             .iter()
@@ -1270,6 +1514,7 @@ mod tests {
                     best_lap: None,
                     current_g: 0.209_999_99,
                     maximum_g: 1.199_999_9,
+                    heading: STREET_X_KEY,
                 }),
                 drift: None,
             },
@@ -1280,8 +1525,73 @@ mod tests {
         assert_eq!(text(STATS_CURRENT_G).as_deref(), Some("0.21"));
         assert_eq!(text(STATS_MAX_G).as_deref(), Some("1.20"));
         assert_eq!(text(STATS_TIME).as_deref(), Some("15.50"));
-        assert_eq!(text(STATS_BEST_LAP).as_deref(), Some("--:--.--"));
+        // No best prints as zeros (`0x577240` of 0 ticks).
+        assert_eq!(text(STATS_BEST_LAP).as_deref(), Some("0.00"));
+        for hash in STATS_UNLISTED {
+            assert_eq!(panel.by_hash[&hash].hidden, Some(true));
+        }
         assert!(!panel.by_hash.contains_key(&feng_hash("LAPNUMBER")));
+    }
+
+    /// The panels as the packages draw them: the mode's name over the rows,
+    /// and nothing of the pieces no list of the original's holds.
+    #[test]
+    fn a_test_runs_panel_draws_its_listed_pieces_alone() {
+        let Some((mut fonts, strings)) = crate::feng::rest_check::fonts_and_strings() else {
+            return;
+        };
+        // The heading's font is the language file's.
+        let english = std::fs::read("../nfsu2/LANGUAGES/English.bin").unwrap();
+        fonts.extend(crate::feng::language_fonts(&english));
+        let laps = |heading: u32| {
+            stats_panel(
+                &Stats {
+                    best_lap: None,
+                    current_g: 0.0,
+                    maximum_g: 0.0,
+                    heading,
+                },
+                None,
+                &strings,
+            )
+        };
+        let drift = crate::test_panel::drift_panel(&[0.0], 0.0, 0.0, &strings);
+        for (bundle, name, changes, heading) in [
+            (
+                "GLOBAL/InGameFreeRoam.bun",
+                "HUD_SingleRace.fng",
+                laps(CIRCUIT_KEY),
+                "Circuit",
+            ),
+            (
+                "GLOBAL/InGameRace.bun",
+                "HUD_Short_Track.fng",
+                laps(STREET_X_KEY),
+                "Street X",
+            ),
+            ("GLOBAL/InGameDrift.bun", "HUD_Drift.fng", drift, "Drift"),
+        ] {
+            let Some(package) = crate::feng::rest_check::package(bundle, name) else {
+                return;
+            };
+            assert_eq!(
+                changes.by_hash[&STATS_HEADING].text.as_deref(),
+                Some(heading),
+                "{name}"
+            );
+            let drawn = crate::feng::quads(&package, &changes, &fonts, &strings);
+            let of = |hash: u32| {
+                drawn
+                    .iter()
+                    .filter(|quad| package.objects[quad.object].hash == hash)
+                    .count()
+            };
+            assert!(of(STATS_HEADING) > 0, "{name}");
+            assert!(of(0xB2D2_E745) > 0, "{name}");
+            for hash in STATS_UNLISTED {
+                assert_eq!(of(hash), 0, "{name} {hash:08X}");
+            }
+        }
     }
 
     /// The names hash to the package's objects (`r3_hud_singlerace.tsv`).
@@ -1350,6 +1660,7 @@ mod tests {
                 best_lap: Some(40.25),
                 current_g: 0.5,
                 maximum_g: 1.2,
+                heading: CIRCUIT_KEY,
             };
             let mut screens = vec![
                 right(&view(None, None), &strings),

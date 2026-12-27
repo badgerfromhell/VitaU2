@@ -404,6 +404,67 @@ impl VitaSupplementIndex {
         margin: f32,
     ) -> Result<Vec<LoadedSupplement>, String> {
         let wanted_bounds = expanded_bounds(target_bounds, margin);
+        self.load_where(directory, stream_path, |_, bounds| {
+            world_semantics::bounds_intersect(wanted_bounds, bounds)
+        })
+    }
+
+    /// The supplements a primary record cooks from: every section with an
+    /// object reaching its rectangle ([`Self::load_for_bounds`]), and every
+    /// one with an object that reaches no record's rectangle and stands
+    /// nearest this one's, which then draws it (`record_cook::stray_owner`).
+    /// Not for a record of far rows alone, whose objects are drawn from it.
+    pub fn load_for_record(
+        &self,
+        directory: &TrackStreamer,
+        stream_path: &str,
+        residency: &crate::vita_residency::VitaResidencyIndex,
+        record: usize,
+        visible: Option<&crate::drivable_sections::DrivableSections>,
+    ) -> Result<Vec<LoadedSupplement>, String> {
+        let rect = residency
+            .section(record)
+            .ok_or_else(|| format!("record {record} has no topology rectangle"))?
+            .bounds();
+        self.load_where(directory, stream_path, |supplement, bounds| {
+            world_semantics::bounds_intersect(rect, bounds)
+                || (!self.is_far_row_alone(supplement, visible)
+                    && residency
+                        .nearest_record(bounds)
+                        .is_some_and(|(nearest, _)| nearest == record))
+        })
+    }
+
+    /// Whether every scene of `record` that places world objects is a far
+    /// row ([`crate::drivable_sections::is_far_row`]).
+    fn is_far_row_alone(
+        &self,
+        record: usize,
+        visible: Option<&crate::drivable_sections::DrivableSections>,
+    ) -> bool {
+        let Some(offset) = visible.map(|visible| visible.offset) else {
+            return false;
+        };
+        self.scenes
+            .iter()
+            .find(|scenes| scenes.record_index == record)
+            .is_some_and(|scenes| {
+                scenes
+                    .scenes
+                    .iter()
+                    .filter(|content| content.local)
+                    .all(|content| crate::drivable_sections::is_far_row(content.scene, offset))
+            })
+    }
+
+    /// Every section with an object `wanted` takes, by its record and its
+    /// bounds in plan, read with its record's bytes.
+    fn load_where(
+        &self,
+        directory: &TrackStreamer,
+        stream_path: &str,
+        wanted: impl Fn(usize, ([f32; 2], [f32; 2])) -> bool,
+    ) -> Result<Vec<LoadedSupplement>, String> {
         let mut loaded = Vec::new();
 
         for supplemental in &self.records {
@@ -414,7 +475,7 @@ impl VitaSupplementIndex {
                     section
                         .object_bounds
                         .iter()
-                        .any(|bounds| world_semantics::bounds_intersect(wanted_bounds, *bounds))
+                        .any(|&bounds| wanted(supplemental.record_index, bounds))
                 })
                 .map(|section| section.scenery_index)
                 .collect::<Vec<_>>();

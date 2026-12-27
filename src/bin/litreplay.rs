@@ -1,25 +1,24 @@
 //! What does lighting every world draw per vertex cost a frame along a real
-//! run? (Item 60's rest, `world_lit`.)
+//! run (item 60's rest, `world_lit`), and what does a cook draw there?
 //!
-//! Cooks every record a run had visible, in memory, as `cullreplay` does,
-//! and replays the main view: at every sample the records whose visuals
-//! were resident, the chase camera where the car was, and the batches its
-//! cone sees (a backdrop of section 0 always, the animated parts at their
-//! rest). Each seen textured batch is put under the program it now draws
-//! through (`world_lit::program_for`): the opaque world (per vertex since
-//! item 62's A3), and the draws that took one colour a batch until item
-//! 60's rest: the standing props, the animated parts, the backdrop, the
-//! alpha-tested cutouts, the translucent (blend 1) materials and the added
-//! glows (blend 2). Prints, a frame, each class's draws and
-//! vertices, the light stream they now read (4 bytes a vertex), and the
-//! draws whose blend goes (opaque props, parts and backdrop, and the
-//! cutouts, blend 0 as the original's).
+//! Replays the main view of a run over a cook: at every sample the records
+//! whose visuals were resident, the chase camera where the car was, and the
+//! batches it draws in free roam (a backdrop of section 0 always, the
+//! animated parts at their rest, no race's barriers, nothing the
+//! preculler's mask hides from the camera's cell). Each textured batch is
+//! put under the program it draws through (`world_lit::program_for`): the
+//! opaque world (per vertex since item 62's A3), and the draws that took
+//! one colour a batch until item 60's rest: the standing props, the
+//! animated parts, the backdrop, the alpha-tested cutouts, the translucent
+//! (blend 1) materials and the added glows (blend 2). Prints, a frame, each
+//! class's draws and vertices, the light stream the new ones read (4 bytes
+//! a vertex), and the draws whose blend goes (opaque props, parts and
+//! backdrop, and the cutouts, blend 0 as the original's).
 //!
-//! The draws a frame do not change: the same batches, one program each.
-//! The cook's luma bands, which split a cell's cutouts up to six ways for
-//! their one colour, buy nothing once the cutouts read their vertices; the
-//! cutout draws a frame with one band a cell (`light_bands` 1, the same
-//! cook otherwise) say what dropping them would save.
+//! The cook is this tree's own, cooked in memory (`cook_driver`), or one on
+//! disk (`--cook`), so two cooks are weighed on the same frames: that is how
+//! schema 23's one band a cell was priced, the cutouts reading their
+//! vertices' light and a batch's one colour buying nothing.
 //! The mirror and the reflection cube are left out; the held panorama
 //! records are not in a run's record events.
 //!
@@ -27,7 +26,7 @@
 //!
 //! Usage:
 //!   litreplay <runlog.csv> <L4RA.BUN> <STREAML4RA.BUN> <game-root>
-//!             [--jobs N] [--from S] [--to S] [--normal]
+//!             [--cook DIR FINGERPRINT-HEX] [--from S] [--to S] [--normal]
 
 #![allow(dead_code)]
 
@@ -39,6 +38,8 @@ mod car_light;
 mod car_materials;
 #[path = "../collision_source.rs"]
 mod collision_source;
+#[path = "../cook_driver.rs"]
+mod cook_driver;
 #[path = "../crc32.rs"]
 mod crc32;
 #[path = "../drivable_sections.rs"]
@@ -46,8 +47,15 @@ mod crc32;
 mod drivable_sections;
 #[path = "../drive_backing.rs"]
 mod drive_backing;
+#[path = "../dyno_rollers.rs"]
+mod dyno_rollers;
+#[path = "../fork_join.rs"]
+#[allow(dead_code)]
+mod fork_join;
 #[path = "../original_barriers.rs"]
 mod original_barriers;
+#[path = "../preculler.rs"]
+mod preculler;
 #[path = "../race_barriers.rs"]
 mod race_barriers;
 #[path = "../record_cook.rs"]
@@ -62,12 +70,18 @@ mod region_geometry;
 mod route_network;
 #[path = "../scenery_groups.rs"]
 mod scenery_groups;
+#[path = "../scenery_woosh.rs"]
+mod scenery_woosh;
 #[path = "../sky.rs"]
 mod sky;
 #[path = "../smokeables.rs"]
 mod smokeables;
 #[path = "../surface_height.rs"]
 mod surface_height;
+#[path = "../texture_anim.rs"]
+mod texture_anim;
+#[path = "../track_region.rs"]
+mod track_region;
 #[path = "../track_streamer.rs"]
 mod track_streamer;
 #[path = "../vecmath.rs"]
@@ -110,12 +124,10 @@ mod world_tpk;
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 use vecmath::{cross, normalize};
 
 const USAGE: &str = "Usage: litreplay <runlog.csv> <L4RA.BUN> <STREAML4RA.BUN> <game-root> \
-                     [--jobs N] [--from S] [--to S] [--normal]";
+                     [--cook DIR FINGERPRINT-HEX] [--from S] [--to S] [--normal]";
 
 // The runtime's view, as `main.rs` has it.
 const SCREEN_W: f32 = 960.0;
@@ -185,6 +197,8 @@ struct Batch {
     radius: f32,
     backdrop: bool,
     section: u16,
+    barrier: u16,
+    precull: u16,
     lod: u8,
     class: Class,
     program: Option<world_lit::LitProgram>,
@@ -270,15 +284,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() < 4 {
         return Err(USAGE.into());
     }
-    let (runlog, l4ra_path, stream_path, game_root) = (&args[0], &args[1], &args[2], &args[3]);
-    let mut jobs = 8usize;
+    let (runlog, l4ra_path, game_root) = (&args[0], &args[1], &args[3]);
+    let mut cook = [cook_driver::CookedFiles::MEMORY.to_string(), String::new()];
     let (mut from, mut to) = (f32::NEG_INFINITY, f32::INFINITY);
     let mut world_high = true;
     let mut rest = args[4..].iter();
     while let Some(arg) = rest.next() {
         let mut value = || rest.next().ok_or_else(|| format!("{arg} wants a value"));
         match arg.as_str() {
-            "--jobs" => jobs = value()?.parse()?,
+            "--cook" => cook = [value()?.clone(), value()?.clone()],
             "--from" => from = value()?.parse()?,
             "--to" => to = value()?.parse()?,
             "--normal" => world_high = false,
@@ -353,112 +367,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         records.len()
     );
 
-    // The cook's inputs, as cookall sets them up.
-    let l4ra = fs::read(l4ra_path)?;
-    let directory = track_streamer::parse_track_streamer(&l4ra)?;
-    let scenery = scenery_groups::SceneryGroups::parse(&l4ra)?;
-    let animation = world_anim::AnimatedCopies::from_scene(&world_anim::Scene::parse(&l4ra)?);
-    drop(l4ra);
-    let residency_index = vita_residency::VitaResidencyIndex::build(&directory, stream_path)?;
-    let supplemental_index = vita_supplements::VitaSupplementIndex::build(&directory, stream_path)?;
-    let y0_bytes = region_cook::read_y0(&directory, stream_path)?;
-    let auxiliary = region_cook::read_auxiliary_banks(&directory, stream_path)?;
-    let (global, _) = region_cook::load_global_texture_packs(game_root);
-    let auxiliary_inputs = auxiliary.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let global_inputs = global.iter().map(Vec::as_slice).collect::<Vec<_>>();
-    let routes = route_network::parse_route_network(&fs::read(format!(
-        "{game_root}/TRACKS/ROUTESL4RA/RoutesFreeRoam.bin"
-    ))?)?;
-    let inputs = region_cook::PrepareInputs {
-        directory: &directory,
-        residency_index: &residency_index,
-        supplemental_index: &supplemental_index,
-        stream_path,
-        y0_bytes: &y0_bytes,
-        auxiliary_tpk_bytes: &auxiliary_inputs,
-        global_tpk_bytes: &global_inputs,
-        routes: Some(&routes),
-        scenery: Some(&scenery),
-        animation: Some(&animation),
-        barriers: None,
-        visible: None,
-    };
-
-    // Each record once, batched as the cook does, each batch classed.
-    let targets = records.iter().copied().collect::<Vec<_>>();
-    let next = AtomicUsize::new(0);
-    let cooked = Mutex::new(HashMap::<usize, (Vec<Batch>, Vec<Batch>)>::new());
-    let failures = Mutex::new(Vec::<String>::new());
-    std::thread::scope(|scope| {
-        for _ in 0..jobs {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, Ordering::SeqCst);
-                let Some(&record) = targets.get(index) else {
-                    break;
-                };
-                let sources = match record_cook::record_sources(&inputs, record) {
-                    Ok(sources) => sources,
-                    Err(error) => {
-                        failures.lock().unwrap().push(format!("{record}: {error}"));
-                        continue;
-                    }
-                };
-                let Ok(prepared) = region_cook::prepare_retained_world_with(
-                    &sources.triangles,
-                    &region_cook::BATCH_POLICY,
-                ) else {
-                    failures.lock().unwrap().push(format!("{record}: prepare"));
-                    continue;
-                };
-                // The slots are the region's, uncompacted.
-                let hashes = sources
-                    .region
-                    .textures
-                    .iter()
-                    .map(|texture| texture.hash)
-                    .collect::<Vec<_>>();
-                let classed = |batches: &[region_cook::RetainedBatch]| {
-                    batches
-                        .iter()
-                        .map(|batch| {
-                            let (class, program) = classify(batch, &hashes);
-                            Batch {
-                                center: batch.center,
-                                radius: batch.radius,
-                                backdrop: batch.backdrop,
-                                section: batch.section,
-                                lod: batch.lod,
-                                class,
-                                program,
-                                vertices: batch.vertex_count,
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let batches = classed(&prepared.batches);
-                // One band a cell: only the cutouts' batches change.
-                let unbanded = region_cook::prepare_retained_world_with(
-                    &sources.triangles,
-                    &region_cook::BatchPolicy {
-                        light_bands: 1,
-                        ..region_cook::BATCH_POLICY
-                    },
-                )
-                .map(|prepared| {
-                    classed(&prepared.batches)
-                        .into_iter()
-                        .filter(|batch| batch.class == Class::Cutout)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-                cooked.lock().unwrap().insert(record, (batches, unbanded));
-            });
-        }
-    });
-    let cooked = cooked.into_inner().unwrap();
-    for failure in failures.into_inner().unwrap() {
-        println!("  failed {failure}");
+    // Each record of the cook the run had, each batch classed.
+    let files = cook_driver::CookedFiles::open(&cook[0], &cook[1], l4ra_path)?;
+    let fingerprint = files.fingerprint();
+    let mut cooked =
+        HashMap::<usize, (Vec<Batch>, Vec<[u8; region_cook::PRECULL_MASK_BYTES]>)>::new();
+    for record in records {
+        let Some(bytes) = files.record(record) else {
+            println!("  record {record} is not cooked");
+            continue;
+        };
+        let record_cooked =
+            record_cook::decode_record_wants(&bytes, fingerprint, record_cook::Wants::VISUAL)?;
+        let hashes = record_cooked
+            .texture_refs
+            .iter()
+            .map(|texture| texture.hash)
+            .collect::<Vec<_>>();
+        let batches = record_cooked
+            .retained
+            .batches
+            .iter()
+            .map(|batch| {
+                let (class, program) = classify(batch, &hashes);
+                Batch {
+                    center: batch.center,
+                    radius: batch.radius,
+                    backdrop: batch.backdrop,
+                    section: batch.section,
+                    barrier: batch.barrier,
+                    precull: batch.precull,
+                    lod: batch.lod,
+                    class,
+                    program,
+                    vertices: batch.vertex_count,
+                }
+            })
+            .collect::<Vec<_>>();
+        cooked.insert(record, (batches, record_cooked.retained.precull_masks));
     }
+    let script =
+        fs::read(format!("{game_root}/TRACKS/PrecullerBooBooScript.hoo")).unwrap_or_default();
+    let track = std::path::Path::new(l4ra_path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_uppercase())
+        .unwrap_or_default();
+    let corrections = preculler::Corrections::parse(&script, &track);
 
     // The replay.
     let mut resident = BTreeSet::<usize>::new();
@@ -469,7 +423,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut vertices = HashMap::<Class, usize>::new();
     let mut unblended = 0usize;
     let mut worst_new_vertices = 0usize;
-    let mut unbanded_cutouts = 0usize;
     for event in &events {
         match event {
             Event::Visual(record) => {
@@ -500,27 +453,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     fov_y,
                     SCREEN_W / SCREEN_H,
                 );
-                let seen = |batch: &Batch| {
-                    world_scene::lod_shown(batch.lod, world_high)
+                let cell = preculler::view_cell(camera.eye, &corrections);
+                let mut new_vertices = 0usize;
+                for (batch, masks) in resident
+                    .iter()
+                    .filter_map(|record| cooked.get(record))
+                    .flat_map(|(batches, masks)| batches.iter().map(move |batch| (batch, masks)))
+                {
+                    let hidden = cell.is_some_and(|cell| {
+                        masks
+                            .get(usize::from(batch.precull))
+                            .is_some_and(|mask| preculler::hides(mask, cell))
+                    });
+                    let seen = world_scene::lod_shown(batch.lod, world_high)
+                        && batch.barrier & !0xC000 == 0
+                        && !hidden
                         && if batch.backdrop {
                             batch.section == 0
                         } else {
                             cone.sees(batch.center, batch.radius)
-                        }
-                };
-                unbanded_cutouts += resident
-                    .iter()
-                    .filter_map(|record| cooked.get(record))
-                    .flat_map(|(_, unbanded)| unbanded)
-                    .filter(|batch| seen(batch))
-                    .count();
-                let mut new_vertices = 0usize;
-                for batch in resident
-                    .iter()
-                    .filter_map(|record| cooked.get(record))
-                    .flat_map(|(batches, _)| batches)
-                {
-                    if !seen(batch) {
+                        };
+                    if !seen {
                         continue;
                     }
                     *draws.entry(batch.class).or_default() += 1;
@@ -581,9 +534,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         per(unblended),
     );
     println!(
-        "cutout draws a frame: {:.1} in the cook's bands, {:.1} with one band a cell",
-        per(draws.get(&Class::Cutout).copied().unwrap_or(0)),
-        per(unbanded_cutouts),
+        "all: {:.1} draws and {:.0} vertices a frame",
+        per(draws.values().sum()),
+        per(all_vertices),
     );
     Ok(())
 }

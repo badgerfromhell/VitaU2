@@ -29,6 +29,9 @@ mod car_materials;
 mod car_parts_db;
 #[path = "../car_suspension.rs"]
 mod car_suspension;
+#[allow(dead_code)]
+#[path = "../language.rs"]
+mod language;
 #[path = "../shop_prices.rs"]
 mod shop_prices;
 

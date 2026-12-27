@@ -540,8 +540,9 @@ pub mod field {
 pub const INDENT: &str = "    ";
 
 /// `0x4E13C0`: every row in its order. `completed` is `0x500C00` by stage
-/// (bit n stage n complete), `discovered` the regions' found flags
-/// (`0x86221C + 0x104 (stage - 1)`, bit n region n), `spent` the selected
+/// (bit n stage n complete), `discovered` the regions' blocks with a config
+/// (`0x86221C + 0x104 (stage - 1)`, bit n region n,
+/// `career_progress::configured`), `spent` the selected
 /// career car's `+0x7F0` (`0x86347D` and `0x513C30` gate it; 0 otherwise);
 /// `word(key)` the language's text.
 pub fn career_rows(

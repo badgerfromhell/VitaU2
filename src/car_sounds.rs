@@ -92,6 +92,8 @@ pub mod event {
     pub const ROAD_NOISE: u16 = 0x3821;
     pub const ROAD_TRANSITION: u16 = 0x5367;
     pub const WIND: u16 = 0x5EA4;
+    /// `FX_WIND_Weather`, the wind bank's second entry.
+    pub const WEATHER_WIND: u16 = 0x31ED;
     pub const TRAFFIC: u16 = 0x3926;
     pub const ENVIRONMENT: u16 = 0x2CBF;
     pub const MAIN: u16 = 0x58AB;
@@ -122,6 +124,8 @@ pub struct Setup {
     /// A turbo curve above nothing (`0x45EBC0`, `0x457B00`): the stock
     /// turbo's or a fitted one's.
     pub has_turbo: bool,
+    /// A drift, a race's or the test run's (`0x89E7D9`, `0x890104`).
+    pub drift: bool,
 }
 
 impl Setup {
@@ -169,15 +173,19 @@ impl Setup {
         matches!(self.sound_car, 9 | 13 | 14 | 20 | 21)
     }
 
-    /// `0x465B90`: the skid bank, `2 drift + special` into `SKID_PAV_MB`,
-    /// `SKID_PAV2_MB`, `SKIDS_DRIFT_MB`, `SKIDS_DRIFT2_MB`; free roam is not
-    /// a drift.
+    /// `0x465B90`: the skid bank, `2 drift + special` into `0x7ED1F8`.
     pub fn skid_bank(&self) -> &'static str {
-        if self.skid_special() {
-            "SKID_PAV2_MB.abk"
-        } else {
-            "SKID_PAV_MB.abk"
-        }
+        [
+            "SKID_PAV_MB.abk",
+            "SKID_PAV2_MB.abk",
+            "SKIDS_DRIFT_MB.abk",
+            "SKIDS_DRIFT2_MB.abk",
+        ][2 * usize::from(self.drift) + usize::from(self.skid_special())]
+    }
+
+    /// `0x45BD10`: the skid controller's tuning, by the car and the drift.
+    fn skid_row(&self) -> &'static SkidRow {
+        &SKID_ROWS[2 * usize::from(self.skid_special()) + usize::from(self.drift)]
     }
 
     /// The per-car banks: slot and file under `SOUND/`. The turbo's
@@ -240,12 +248,84 @@ pub struct Pattern {
     pub hits: Vec<Hit>,
 }
 
+/// A stitched hit's pan (`0x45B373`, `0x46CF91`): the pattern's plus its own
+/// offset, round the circle.
+fn stitched_pan(offset: u16, pan: i32) -> i32 {
+    (i32::from(offset) + pan).rem_euclid(0x1_0000)
+}
+
+/// How long a started pattern counts as playing before the sound thread has
+/// reported it (ours: `SoundBus::is_alive` speaks of the
+/// last buffer, two of 20 ms behind).
+const STITCH_GRACE: f32 = 0.1;
+
+/// A stitched pattern while it plays, for the level and the pan the original
+/// writes into its hits again every tick (`0x47BB30`, `0x46CF70`): a source
+/// passing by swings and swells with its place, not with where it was when
+/// the pattern began.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stitched {
+    hits: Vec<StitchedHit>,
+    /// The pattern's gain in its list's table (`0x7F34A0`, `0x7F36E8`).
+    table: i32,
+    age: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StitchedHit {
+    handle: u32,
+    payload: [i32; 6],
+    /// The hit's gain less its random part, and its pan's offset.
+    gain: i32,
+    offset: u16,
+}
+
+impl Stitched {
+    pub fn is_empty(&self) -> bool {
+        self.hits.is_empty()
+    }
+
+    pub fn handles(&self) -> impl Iterator<Item = u32> + '_ {
+        self.hits.iter().map(|hit| hit.handle)
+    }
+
+    /// The hits at `level` and `pan`, `dt` seconds on: the table's gain and
+    /// each hit's own, the pattern's `+4` in the start alone (32,767 in
+    /// every pattern of the file), the pitch the start's.
+    pub fn update(&mut self, level: i32, pan: i32, dt: f32, out: &mut Vec<Command>) {
+        self.age += dt;
+        let level = level.wrapping_mul(self.table) >> 15;
+        for hit in &mut self.hits {
+            hit.payload[2] = (level.wrapping_mul(hit.gain) >> 15).clamp(0, 32_767);
+            hit.payload[4] = stitched_pan(hit.offset, pan);
+            out.push(Command::Update {
+                handle: hit.handle,
+                payload: Payload::new(&hit.payload),
+            });
+        }
+    }
+
+    /// Whether a hit of it still plays (`+0x1C`).
+    pub fn playing(&self, alive: &dyn Fn(u32) -> bool) -> bool {
+        !self.hits.is_empty()
+            && (self.age < STITCH_GRACE || self.hits.iter().any(|hit| alive(hit.handle)))
+    }
+
+    /// The pattern let go before its end (`0x46CD80`).
+    pub fn stop(&mut self, out: &mut Vec<Command>) {
+        for hit in self.hits.drain(..) {
+            out.push(Command::Stop { handle: hit.handle });
+        }
+    }
+}
+
 /// `0x45B1F0`, `0x46CDD0`, `0x45B280`: a pattern's hits as stitch
 /// events, the level input scaled by the pattern's gain in its table and its
 /// own, each hit's gain and pitch less a random part (a xorshift on `rng`:
 /// ours), its pan the input's plus its offset. Kind 1 hits go to the whoosh
-/// bank, the others to the collisions'. Returns the events' handles.
-pub fn stitch(
+/// bank, the others to the collisions'. The pattern kept for
+/// [`Stitched::update`].
+pub fn stitch_live(
     patterns: &Patterns,
     list: usize,
     ordinal: usize,
@@ -253,7 +333,7 @@ pub fn stitch(
     rng: &mut u32,
     handle: &mut dyn FnMut() -> u32,
     out: &mut Vec<Command>,
-) -> Vec<u32> {
+) -> Stitched {
     let mut draw = |range: u32| {
         *rng ^= *rng << 13;
         *rng ^= *rng >> 17;
@@ -265,7 +345,7 @@ pub fn stitch(
         }
     };
     let Some(pattern) = patterns.lists.get(list).and_then(|l| l.get(ordinal)) else {
-        return Vec::new();
+        return Stitched::default();
     };
     let table = match pattern.list {
         0 => i32::from(
@@ -281,7 +361,11 @@ pub fn stitch(
         _ => 32_767,
     };
     let scaled = (input[1].wrapping_mul(table)) >> 15;
-    let mut started = Vec::with_capacity(pattern.hits.len());
+    let mut started = Stitched {
+        hits: Vec::with_capacity(pattern.hits.len()),
+        table,
+        age: 0.0,
+    };
     for hit in &pattern.hits {
         let scaled = (scaled.wrapping_mul(i32::from(pattern.gain))) >> 15;
         let gain = i32::from(hit.gain) - draw(u32::from(hit.gain_random)) as i32;
@@ -290,7 +374,7 @@ pub fn stitch(
         // `0x75BED4`, the original's float to int, truncates.
         let pitch =
             ((f64::from(pitch) * f64::from(4_096 - input[2]) / 4_096.0) as i32).clamp(0, 8_192);
-        let pan = (i32::from(hit.offset as i16) + input[3]).clamp(0, 65_536);
+        let pan = stitched_pan(hit.offset, input[3]);
         let payload = [
             i32::from(hit.kind),
             i32::from(hit.sample),
@@ -305,7 +389,12 @@ pub fn stitch(
             (slot::COLLISION, event::COLLISION)
         };
         let handle = handle();
-        started.push(handle);
+        started.hits.push(StitchedHit {
+            handle,
+            payload,
+            gain,
+            offset: hit.offset,
+        });
         out.push(Command::Start {
             handle,
             slot: slot_index,
@@ -390,6 +479,31 @@ impl Patterns {
     }
 }
 
+/// What a landing reads of the car's body (`0x47ED80`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyInput {
+    /// Its up axis's height (`+0xB8`): 1 level, 0 on its side.
+    pub up: f32,
+    /// Each wheel's suspension travel, metres (the suspension's `+0x1C`).
+    pub travel: [f32; 4],
+    /// What each is held against (`car_suspension::landing_spans`).
+    pub spans: [f32; 4],
+    /// The Jump Camera on it (the camera's mode 6, `0x47EB77`).
+    pub jump_camera: bool,
+}
+
+impl Default for BodyInput {
+    /// Level, its springs full.
+    fn default() -> Self {
+        Self {
+            up: 1.0,
+            travel: [0.16; 4],
+            spans: [0.16, 0.16, 0.04, 1.0],
+            jump_camera: false,
+        }
+    }
+}
+
 /// What the controllers read of the car each frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Input {
@@ -415,6 +529,8 @@ pub struct Input {
     /// The wheels in the original's order: front left, front right, rear
     /// right, rear left.
     pub wheels: [WheelInput; 4],
+    /// The body, for the landings.
+    pub body: BodyInput,
     /// The car's speed, m/s, and the body's slip angle, radians.
     pub speed: f32,
     pub slip_angle: f32,
@@ -515,17 +631,21 @@ impl Sides {
     }
 }
 
-/// One wheel as the skids read it (`car +0x390 + i`, `+0x3B4 + 8i`,
-/// `+0x3D4 + 4i`; which physical quantities these are is taken, below).
+/// One wheel as the skids and the road noise read it (`car +0x390 + i`,
+/// `+0x3B4 + 8i`, `+0x3D4 + 4i`), as `0x5A5540` copies them off the wheel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WheelInput {
     pub in_contact: bool,
-    /// The contact patch's slip speed, m/s (the first of the pair, taken).
+    /// The tread's speed less the road's along the wheel, m/s, while the
+    /// tyre slides and 0 while it grips (the wheel's `+0x100`, `0x5A85F0`,
+    /// `0x5A8691`): above 0 spinning, under it held by the brake.
     pub slip: f32,
-    /// Its sideways part, m/s (the second, taken).
+    /// The contact's speed across the wheel, m/s, signed (its `+0x104`),
+    /// sliding or not.
     pub lateral_slip: f32,
-    /// The tread's slip against the road's speed, 0 to 1 (the third, taken).
-    pub slip_ratio: f32,
+    /// How much of its grip the tyre uses (its `+0x170`, `0x59D719`): 1
+    /// sliding or locked, 0 off the ground.
+    pub friction_use: f32,
 }
 
 impl WheelInput {
@@ -538,7 +658,7 @@ impl WheelInput {
             Self {
                 slip: 0.0,
                 lateral_slip: 0.0,
-                slip_ratio: 0.0,
+                friction_use: 0.0,
                 ..self
             }
         } else {
@@ -570,6 +690,23 @@ pub const CHANNEL_LEVEL: i32 = 32_767;
 /// The channel's pan where the mix maps are not wired: 0, straight ahead
 /// (taken).
 pub const CHANNEL_PAN: i32 = 0;
+/// `0x481FD0`: the splash's three pitches, and its IN0 (`0x46AEA1`).
+const SPLASH_PITCHES: [i32; 3] = [2_000, 4_000, 7_000];
+const SPLASH_CODE: i32 = 3;
+
+/// `0x482015`: one of a splash's events, `level` its hit's.
+fn splash_payload(level: i32, share: i32, pitch: i32, pan: i32) -> Payload {
+    let level = (((level * 17_000) >> 15) * share) >> 15;
+    Payload::new(&[
+        SPLASH_CODE,
+        level.clamp(0, 32_767),
+        pitch,
+        pan.clamp(0, 65_535),
+        1,
+        0,
+        0,
+    ])
+}
 
 /// An object's channel's gain as its getter reads it (`0x45E390`): the
 /// map's, or [`CHANNEL_LEVEL`] unwired.
@@ -591,7 +728,8 @@ fn next_handle(next: &mut u32) -> u32 {
 /// The player's sound objects by their subtype (`descriptor +0`'s bits 4
 /// to 10): the channels [`CarChannels`] holds.
 /// (The engine's 0, the rain's 9 and the drive-by's 12 are read by
-/// `engine_audio`'s caller, `weather_sound` and `world_sounds`.)
+/// `engine_audio`'s caller, `weather_sound` and `world_sounds`; the
+/// hydraulics' 8 is `car_hydraulics`'.)
 pub mod object {
     pub const SHIFT: usize = 1;
     pub const TURBO: usize = 2;
@@ -600,6 +738,8 @@ pub mod object {
     pub const SKIDS: usize = 5;
     pub const ROAD: usize = 6;
     pub const WIND: usize = 7;
+    pub const HYDRAULICS: usize = 8;
+    pub const WEATHER_WIND: usize = 0xA;
     pub const BOTTOM: usize = 0xB;
     pub const COUNT: usize = 13;
 }
@@ -611,6 +751,10 @@ pub mod object {
 pub struct CarChannels {
     pub objects: [crate::sound_mix::Channels; object::COUNT],
     pub collisions: [crate::sound_mix::Channels; crate::contact_sound::RECEIVERS],
+    /// `SFXObj_Common`'s, whose channel 0 the photo shoot's camera reads.
+    pub common: crate::sound_mix::Channels,
+    /// `SFXObj_FEHUD`'s, whose channel 4 a part opening in the world reads.
+    pub hud: crate::sound_mix::Channels,
 }
 
 /// A started event is taken as running this long before the sound thread's
@@ -627,6 +771,17 @@ struct Held {
 impl Held {
     fn running(&self, alive: &dyn Fn(u32) -> bool) -> bool {
         self.age < START_GRACE_S || alive(self.handle)
+    }
+}
+
+/// `event` let go once its instance is gone past the grace, cut all the same
+/// (ours): the sound thread's report can lag it, and a loop left running
+/// under a forgotten handle plays on for good (run 0078, mark 3).
+fn let_go(event: &mut Option<Held>, alive: &dyn Fn(u32) -> bool, out: &mut Vec<Command>) {
+    if let Some(gone) = event.take_if(|event| !event.running(alive)) {
+        out.push(Command::Kill {
+            handle: gone.handle,
+        });
     }
 }
 
@@ -712,7 +867,7 @@ impl Load {
 /// next, a clear one rises at once, and the first voice plays on the rise.
 #[derive(Clone, Copy, Debug, Default)]
 struct Sputter {
-    handle: Option<u32>,
+    event: Option<Held>,
     latch: bool,
     in8: i32,
 }
@@ -751,6 +906,13 @@ struct Turbo {
     release: Fader,
     rng: u32,
 }
+
+/// The purge's fourth input, the pitch its first and last voices start from
+/// (`FX_PURGE`: a random step and this, held to 5,000): `0x45F5F5` puts 4,096
+/// there, which `0x45E3D0` keeps but while the sound manager holds the
+/// sounds (its `+0x14`, or `+0x13` before its time; the port holds its whole
+/// bus). At 0 those two crawl, a rumble for a hiss.
+pub const PURGE_PITCH: i32 = 4_096;
 
 /// `CARSFX_Nitrous` (`0x484F20`, `0x472AF0`, `0x45F2D0`, `0x45F4B0`): the
 /// boost's sound while the bottle fires on the throttle, the purge's while
@@ -811,11 +973,15 @@ struct Skids {
     values: [i32; 6],
 }
 
-/// `0x7F2F20 + 0x48 row`: the skid controller's tuning, rows 0 (a car) and 2
-/// (a truck) in free roam: the slide's factor, top and floor (`+0`, `+4`,
+/// `0x7F2F20 + 0x48 row`: the skid controller's tuning, a car's, a car's in a
+/// drift, a truck's and a truck's in a drift ([`Setup::skid_row`]): the
+/// slide's factor, top and floor (`+0`, `+4`,
 /// `+8`), the scrub's (`+0xC`, `+0x10`, `+0x14`), the spin's rate limits
 /// (`+0x30`, `+0x34`), threshold and hold (`+0x28`, `+0x2C`), and the angle's
-/// share (`+0x38`) and the far side's (`+0x3C`).
+/// share (`+0x38`) and the far side's (`+0x3C`), and the slip angles its
+/// curve rises between, radians (`+0x40`, `+0x44`: `0x45BDF0` makes them the
+/// ends of its fader). With them the event's IN7, the drift
+/// (`0x82BC2C`, written as the event is made, `0x4609CF`).
 #[derive(Clone, Copy, Debug)]
 struct SkidRow {
     slide: [f32; 3],
@@ -826,9 +992,11 @@ struct SkidRow {
     hold: f32,
     angle_share: f32,
     far_side: f32,
+    angles: [f32; 2],
+    drift: i32,
 }
 
-const SKID_ROWS: [SkidRow; 2] = [
+const SKID_ROWS: [SkidRow; 4] = [
     SkidRow {
         slide: [1.3, 11.0, 0.4],
         scrub: [1.2, 12.0, 0.4],
@@ -838,6 +1006,20 @@ const SKID_ROWS: [SkidRow; 2] = [
         hold: 0.15,
         angle_share: 0.6,
         far_side: 0.5,
+        angles: [0.1, 0.5],
+        drift: 0,
+    },
+    SkidRow {
+        slide: [0.64, 12.3, 1.9],
+        scrub: [0.76, 13.5, 1.73],
+        up: 23,
+        down: 60,
+        threshold: 0.5,
+        hold: 0.12,
+        angle_share: 0.419,
+        far_side: 0.5,
+        angles: [0.31, 0.4],
+        drift: 1,
     },
     SkidRow {
         slide: [0.85, 11.0, 0.64],
@@ -848,6 +1030,20 @@ const SKID_ROWS: [SkidRow; 2] = [
         hold: 0.15,
         angle_share: 0.5,
         far_side: 0.5,
+        angles: [0.1, 0.4],
+        drift: 0,
+    },
+    SkidRow {
+        slide: [0.64, 12.3, 1.9],
+        scrub: [0.76, 13.5, 1.73],
+        up: 20,
+        down: 60,
+        threshold: 0.5,
+        hold: 0.12,
+        angle_share: 0.419,
+        far_side: 0.5,
+        angles: [0.25, 0.4],
+        drift: 1,
     },
 ];
 
@@ -900,14 +1096,16 @@ fn piecewise(points: &[(f32, f32)], x: f32) -> f32 {
     last.1
 }
 
-/// `CARSFX_RoadNoise` (`0x4735E0`, `0x47CDB0`, `0x45FB00`) and
-/// `CARSFX_WindNoise` (`0x45FFB0`, `0x4604E0`).
+/// `CARSFX_RoadNoise` (`0x4735E0`, `0x47CDB0`, `0x45FB00`),
+/// `CARSFX_WindNoise` (`0x45FFB0`, `0x4604E0`) and `CARSFX_WindWeather`
+/// (`0x473A10`, `0x460770`).
 #[derive(Clone, Debug, Default)]
 struct Road {
     /// The two sides' category events (`+0xC4` left, `+0xC0` right) and the
     /// base ones (`+0xBC`, `+0xB8`, category 4).
     events: [Option<Held>; 4],
     wind: Option<Held>,
+    weather_wind: Option<Held>,
     /// The category each side's event was started for (`+0xE0`, `+0xE4`):
     /// a new one starts the side's event again (`0x47CDB0`).
     categories: [i32; 2],
@@ -964,24 +1162,146 @@ struct HeldScrape {
     pan: Option<i32>,
 }
 
+/// A contact's hit while its control lives (`contact_sound`): its pattern,
+/// and a water barrel's splash.
+#[derive(Clone, Debug, PartialEq)]
+struct HeldHit {
+    hit: crate::contact_sound::Hit,
+    /// Its receiver's pan, read once (`0x461D59`).
+    pan: i32,
+    pattern: Stitched,
+    /// The splash's events (`+0x14C`), its share of the level, its age.
+    splash: [Option<u32>; 3],
+    share: i32,
+    age: f32,
+}
+
 /// `FX_Scrape` and `CARSFX_BottomOut`: the scrapes, the landings' counters.
 #[derive(Clone, Debug, Default)]
 struct Collisions {
-    /// The bottom-out's two counters (`0x47EA30`).
-    landing_counters: [u32; 2],
+    /// The landings' three counters (`0x47EA30`): on its wheels
+    /// (`0x82CBF4`), tipped (`0x82CBF8`) and the Jump Camera's layer
+    /// (`0x82CBF0`).
+    landing_counters: [u32; 3],
+    landings: Landings,
+    /// The bottom-out object's patterns ([`BOTTOM_PATTERNS`]).
+    playing: [Stitched; 3],
     scrapes: Vec<HeldScrape>,
-    airborne: [f32; 2],
+    hits: Vec<HeldHit>,
     /// A landing's pattern started since the mix last took it: the
     /// bottoming out's export 0 (`0x47EA30`).
     landed: bool,
     /// The bottom-out's request (`0x5F5D6D`: request 5, `conn+0xD8` and
-    /// `+0xDC`, `ftol(t x 32767) >> 8`), its counter (`0x82CBFC`), the
-    /// pattern it plays (`+0xB0`), and its export 1's pulse (`+8`).
+    /// `+0xDC`, `ftol(t x 32767) >> 8`), its counter (`0x82CBFC`) and its
+    /// export 1's pulse (`+8`).
     bottom_request: Option<i32>,
     bottom_counter: u32,
-    bottom_playing: Vec<u32>,
     bottomed: bool,
     rng: u32,
+}
+
+/// The bottom-out object's patterns and the channel each plays on
+/// (`0x47F100`): the bottoming's (`+0xB0`), a landing's (`+0xB4`) and the
+/// Jump Camera's layer (`+0xB8`).
+const BOTTOM_PATTERNS: [usize; 3] = [0, 0, 2];
+const BOTTOMING: usize = 0;
+const LANDING: usize = 1;
+const JUMP_LAYER: usize = 2;
+
+/// How a car came down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// On an axle.
+    Flat,
+    /// Tipped: back from under 0.9 upright, on any two wheels beside each
+    /// other.
+    Tipped,
+}
+
+/// `CARSFX_BottomOut`'s watch on the wheels (`0x47ED80`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Landings {
+    /// Each pair down at the last tick: the front (0, 1; `+0xBC`), the rear
+    /// (2, 3; `+0xC4`), the right (1, 2; `+0xCC`) and the left (3, 0;
+    /// `+0xD4`).
+    down: [bool; 4],
+    /// The front's and the rear's `+0xC0` and `+0xC8`. The original sets
+    /// each to the object's own clock as the axle leaves the ground, not to
+    /// 0, so its 0.05 s asks nothing of a landing after the first moments:
+    /// an axle off the ground for a tick is heard.
+    off: [f32; 2],
+    clock: f32,
+    /// `+0xDC`.
+    tipped: bool,
+}
+
+impl Landings {
+    /// `0x47EEA3`.
+    const OFF: f32 = 0.05;
+    /// `0x47EE59`.
+    const UPRIGHT: f32 = 0.9;
+
+    /// One tick of `dt` on the wheels' contacts and the body's `up`.
+    pub fn step(&mut self, wheels: [bool; 4], up: f32, dt: f32) -> Option<Landing> {
+        let [a, b, c, d] = wheels;
+        let pairs = [a && b, c && d, b && c, d && a];
+        let all = wheels.iter().all(|&down| down);
+        if up < Self::UPRIGHT && !all {
+            self.tipped = true;
+        }
+        let fresh = |pair: usize| pairs[pair] && !self.down[pair];
+        let landing = if self.tipped {
+            (0..4).any(fresh).then_some(Landing::Tipped)
+        } else {
+            (0..2)
+                .any(|axle| fresh(axle) && self.off[axle] > Self::OFF)
+                .then_some(Landing::Flat)
+        };
+        if all {
+            self.tipped = false;
+        }
+        for (axle, off) in self.off.iter_mut().enumerate() {
+            if !pairs[axle] {
+                if self.down[axle] {
+                    *off = self.clock;
+                }
+                *off += dt;
+            }
+        }
+        self.down = pairs;
+        self.clock += dt;
+        landing
+    }
+}
+
+/// `0x47EF4E..0x47EFA1`: a landing's strength, 31.75 times the four wheels'
+/// travel over its span, each held to 0.4 to 1 (`0x7F0B5C`), 127 at most.
+pub fn landing_strength(body: &BodyInput) -> f32 {
+    let sum: f32 = (0..4)
+        .map(|k| (body.travel[k] / body.spans[k]).abs().max(0.4).min(1.0))
+        .sum();
+    (31.75 * sum).clamp(0.0, 127.0)
+}
+
+/// `0x47EA7B..0x47EAE3`: a landing's pattern in list 0, four of a kind by
+/// the counter: 78 and 82 on its wheels, 86 tipped.
+pub fn landing_ordinal(landing: Landing, counter: u32, strength: f32) -> usize {
+    let (base, step) = match landing {
+        Landing::Flat => (0x4E, -0.015_625),
+        Landing::Tipped => (0x56, -0.007_812_5),
+    };
+    ((counter % 4) as i32 - 4 * (strength * step) as i32 + base) as usize
+}
+
+/// `0x47EB91..0x47EBD7`: the Jump Camera's layer over a landing, a flat
+/// one's tiers from 46 at a strength drawn up to 127 (a xorshift on `rng`:
+/// ours).
+pub fn jump_layer_ordinal(counter: u32, rng: &mut u32) -> usize {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 17;
+    *rng ^= *rng << 5;
+    let draw = (*rng >> 8) as f32 / (1u32 << 24) as f32 * 127.0;
+    landing_ordinal(Landing::Flat, counter, draw) - 0x4E + 0x2E
 }
 
 /// Request 5's strength (`0x5F5D6D`): `ftol(t x 32767) >> 8`, 0 to 127.
@@ -1018,6 +1338,13 @@ pub struct CarSounds {
     transitions: Transitions,
     /// `InGameCommon.bun`'s patterns, for the collisions and the landings.
     pub patterns: Option<std::sync::Arc<Patterns>>,
+    /// A picture taken since the last step, and the camera heard for it.
+    picture: bool,
+    camera: Option<Held>,
+    /// A part of the car opened or shut in the world since the last step,
+    /// and the two patterns the original keeps for them (`+0x28`, `+0x2C`).
+    opened: Vec<usize>,
+    openings: [Stitched; 2],
     /// The mix maps' channels this frame, none where they are not wired
     /// (the full and centred placeholders then).
     pub mix: Option<CarChannels>,
@@ -1037,6 +1364,12 @@ impl CarSounds {
     /// A channel's pan of one of the player's objects.
     fn pan(&self, object: usize, channel: usize) -> i32 {
         mix_pan(self.object(object), channel)
+    }
+
+    /// What the hydraulics' sounds play at (`0x4615E0`): their object's
+    /// channel 0.
+    pub fn hydraulics_gain(&self) -> i32 {
+        self.gain(object::HYDRAULICS, 0)
     }
 
     /// The skid controller's six values for the mix (`0x47BDF0`).
@@ -1065,6 +1398,74 @@ impl CarSounds {
     /// The player's boost started since the last call (`0x48503D`).
     pub fn take_boost_start(&mut self) -> bool {
         std::mem::take(&mut self.nitrous.started)
+    }
+
+    /// A picture taken in a photo shoot (`0x501250`, the sound manager's
+    /// `+8`): the camera is heard with the next update.
+    pub fn take_picture(&mut self) {
+        self.picture = true;
+    }
+
+    /// The car's hood, trunk or doors opened or shut in a photo shoot
+    /// (`0x481500`): `ordinal` a pattern of list 0
+    /// (`photo_shoot::Opening::pattern`), heard with the next update.
+    pub fn open_part(&mut self, ordinal: usize) {
+        self.opened.push(ordinal);
+    }
+
+    /// `0x481500` and `0x4815B0`: each on one of two places, none while
+    /// both play, begun at 0 and then at the HUD object's channel 4,
+    /// centred.
+    fn update_openings(&mut self, alive: &dyn Fn(u32) -> bool, out: &mut Vec<Command>) {
+        let level = mix_gain(self.mix.map(|mix| mix.hud), 4);
+        for pattern in &mut self.openings {
+            if pattern.playing(alive) {
+                pattern.update(level, 0, STEP_S, out);
+            } else {
+                *pattern = Stitched::default();
+            }
+        }
+        for k in 0..self.opened.len() {
+            if let Some(place) = self.openings.iter().position(Stitched::is_empty) {
+                self.openings[place] = self.play_pattern(0, self.opened[k], [0; 5], out);
+            }
+        }
+        self.opened.clear();
+    }
+
+    /// `SFXObj_Common`'s camera (`0x45E450`, `0x45E570`): `FX_Camera` begun
+    /// anew at each picture with its seven words at 0, then its first the
+    /// object's channel 0 while it plays.
+    fn update_camera(&mut self, alive: &dyn Fn(u32) -> bool, out: &mut Vec<Command>) {
+        if std::mem::take(&mut self.picture) {
+            if let Some(old) = self.camera.take() {
+                out.push(Command::Stop { handle: old.handle });
+            }
+            let handle = self.handle();
+            out.push(Command::Start {
+                handle,
+                slot: slot::MISC,
+                event: event::CAMERA,
+                payload: Payload::new(&[0; 7]),
+            });
+            self.camera = Some(Held { handle, age: 0.0 });
+        }
+        let level = mix_gain(self.mix.map(|mix| mix.common), 0).clamp(0, 0x7FFF);
+        let Some(held) = self.camera.as_mut() else {
+            return;
+        };
+        if !held.running(alive) {
+            out.push(Command::Stop {
+                handle: held.handle,
+            });
+            self.camera = None;
+            return;
+        }
+        held.age += STEP_S;
+        out.push(Command::Update {
+            handle: held.handle,
+            payload: Payload::new(&[level, 0, 0, 0, 0, 0, 0]),
+        });
     }
 
     /// A landing's pattern since the last call: the bottoming out's pulse.
@@ -1108,6 +1509,10 @@ impl CarSounds {
             sputter: Sputter::default(),
             sides: Sides::default(),
             transitions: Transitions::default(),
+            picture: false,
+            camera: None,
+            opened: Vec::with_capacity(4),
+            openings: Default::default(),
             patterns: None,
             mix: None,
         }
@@ -1135,6 +1540,7 @@ impl CarSounds {
             self.road.events[2],
             self.road.events[3],
             self.road.wind,
+            self.road.weather_wind,
         ];
         let handles = held
             .iter()
@@ -1142,7 +1548,8 @@ impl CarSounds {
             .flatten()
             .map(|event| event.handle)
             .chain(self.shift.handle)
-            .chain(self.sputter.handle);
+            .chain(self.sputter.event.map(|event| event.handle))
+            .chain(self.camera.map(|held| held.handle));
         for handle in handles {
             out.push(Command::Kill { handle });
         }
@@ -1204,11 +1611,11 @@ impl CarSounds {
                 speed: input.speed,
                 slip_angle: input.slip_angle,
             };
-            let row = SKID_ROWS[usize::from(self.setup.skid_special())];
+            let row = self.setup.skid_row();
             let mix = self.object(object::SKIDS);
             let next = &mut self.next_handle;
             self.skids.update(
-                &row,
+                row,
                 &reading,
                 &self.sides,
                 PLAYER_SKIDS,
@@ -1222,40 +1629,72 @@ impl CarSounds {
         if self.world_on && self.continuous {
             self.update_road(input, alive, out);
             self.update_wind(input, alive, out);
+            self.update_weather_wind(input, alive, out);
         }
         if self.world_on {
             self.update_scrapes(input, alive, out);
+            self.update_bottom_patterns(alive, out);
             self.update_landings(input, out);
-            self.update_bottom_out(alive, out);
+            self.update_bottom_out(out);
+            self.update_camera(alive, out);
+            self.update_openings(alive, out);
         }
+    }
+
+    /// `0x47F100`: the bottom-out object's patterns at their channels while
+    /// they play; unwired at their start's level (ours).
+    fn update_bottom_patterns(&mut self, alive: &dyn Fn(u32) -> bool, out: &mut Vec<Command>) {
+        for (k, channel) in BOTTOM_PATTERNS.into_iter().enumerate() {
+            let (level, pan) = (
+                self.gain(object::BOTTOM, channel),
+                self.pan(object::BOTTOM, channel),
+            );
+            let wired = self.mix.is_some();
+            let pattern = &mut self.collisions.playing[k];
+            if !pattern.playing(alive) {
+                *pattern = Stitched::default();
+            } else if wired {
+                pattern.update(level, pan, STEP_S, out);
+            } else {
+                pattern.age += STEP_S;
+            }
+        }
+    }
+
+    /// One of them begun, the one it replaces let go.
+    fn start_bottom_pattern(
+        &mut self,
+        which: usize,
+        ordinal: usize,
+        strength: f32,
+        out: &mut Vec<Command>,
+    ) {
+        self.collisions.playing[which].stop(out);
+        let channel = BOTTOM_PATTERNS[which];
+        let level = if self.mix.is_some() {
+            self.gain(object::BOTTOM, channel)
+        } else {
+            (16_384.0 + 16_383.0 * strength / 127.0) as i32
+        };
+        let pan = self.pan(object::BOTTOM, channel);
+        self.collisions.playing[which] = self.play_pattern(0, ordinal, [0, level, 0, pan, 0], out);
     }
 
     /// `CARSFX_BottomOut`'s request (`0x47ED80`, `0x47EE00..0x47EE2E`,
     /// `0x47EC60`): with no bottoming pattern still playing, list 0's at
     /// [`bottom_ordinal`], the counter on, and the mix's lane 1 pulsed; a
     /// request while one plays is dropped.
-    fn update_bottom_out(&mut self, alive: &dyn Fn(u32) -> bool, out: &mut Vec<Command>) {
+    fn update_bottom_out(&mut self, out: &mut Vec<Command>) {
         let Some(strength) = self.collisions.bottom_request.take() else {
             return;
         };
-        if self
-            .collisions
-            .bottom_playing
-            .iter()
-            .any(|&handle| alive(handle))
-        {
+        if !self.collisions.playing[BOTTOMING].is_empty() {
             return;
         }
         let ordinal = bottom_ordinal(self.collisions.bottom_counter, strength);
         self.collisions.bottom_counter = self.collisions.bottom_counter.wrapping_add(1);
-        let level = if self.mix.is_some() {
-            self.gain(object::BOTTOM, 0)
-        } else {
-            (16_384.0 + 16_383.0 * strength as f32 / 127.0) as i32
-        };
-        let pan = self.pan(object::BOTTOM, 0);
         self.collisions.bottomed = true;
-        self.collisions.bottom_playing = self.play_pattern(0, ordinal, [0, level, 0, pan, 0], out);
+        self.start_bottom_pattern(BOTTOMING, ordinal, strength as f32, out);
     }
 
     /// `0x45F780` then `0x45F800`: the sputter's latch, then its eleven
@@ -1275,9 +1714,13 @@ impl CarSounds {
         let Some((_, gain, _)) = self.setup.sweetener() else {
             return;
         };
-        if self.sputter.handle.is_some_and(|handle| !alive(handle)) {
-            self.sputter.handle = None;
+        // Its start is not in the sound thread's report before a tick of it:
+        // under 60 fps a frame's second step saw it gone and made another,
+        // the first playing on for good under a forgotten handle.
+        if let Some(event) = self.sputter.event.as_mut() {
+            event.age += STEP_S;
         }
+        let_go(&mut self.sputter.event, alive, out);
         if self.sputter.latch {
             if self.sputter.in8 == 1 {
                 self.sputter.in8 = 0;
@@ -1286,10 +1729,8 @@ impl CarSounds {
                 self.sputter.latch = false;
             }
         }
-        let handle = match self.sputter.handle {
-            Some(handle) => handle,
-            None => self.handle(),
-        };
+        let held = self.sputter.event;
+        let handle = held.map_or_else(|| self.handle(), |event| event.handle);
         let load = (f64::from(self.load.average) * 10.239_999_771_118_164).trunc() as i32;
         // `0x45F816`, `0x45F82E`: the spark chatter's channel 0.
         let (channel, pan) = (self.gain(object::SPARK, 0), self.pan(object::SPARK, 0));
@@ -1306,8 +1747,8 @@ impl CarSounds {
             0,
             i32::from(self.shift.change.state != 0),
         ];
-        if self.sputter.handle.is_none() {
-            self.sputter.handle = Some(handle);
+        if held.is_none() {
+            self.sputter.event = Some(Held { handle, age: 0.0 });
             out.push(Command::Start {
                 handle,
                 slot: slot::SWEETENER,
@@ -1323,19 +1764,19 @@ impl CarSounds {
     }
 
     /// `0x45B1F0`, `0x46CDD0`, `0x45B280`: a pattern's hits as stitch
-    /// events (`stitch`).
+    /// events ([`stitch_live`]).
     fn play_pattern(
         &mut self,
         list: usize,
         ordinal: usize,
         input: [i32; 5],
         out: &mut Vec<Command>,
-    ) -> Vec<u32> {
+    ) -> Stitched {
         let Some(patterns) = self.patterns.clone() else {
-            return Vec::new();
+            return Stitched::default();
         };
         let mut rng = self.collisions.rng;
-        let started = stitch(
+        let started = stitch_live(
             &patterns,
             list,
             ordinal,
@@ -1352,17 +1793,88 @@ impl CarSounds {
     /// stitch, `0x479900`). Wired, its level and pan its collision
     /// receiver's channel by its kind (`0x461DC4`, `0x461D5E`, the pan as
     /// the receiver's first update reads it); unwired the level half to
-    /// full by the strength and centred (ours).
+    /// full by the strength and centred (ours). Held for
+    /// [`Self::follow_hits`].
     pub fn hit(
         &mut self,
         hit: &crate::contact_sound::Hit,
         channels: Option<crate::sound_mix::Channels>,
         out: &mut Vec<Command>,
     ) {
-        if !self.world_on {
-            return;
-        }
-        let (level, pan) = match channels {
+        let (level, pan) = Self::hit_fields(hit, channels);
+        let pattern = if self.world_on {
+            self.play_pattern(0, hit.ordinal, [0, level, 0, pan, 0], out)
+        } else {
+            Stitched::default()
+        };
+        self.collisions.hits.push(HeldHit {
+            hit: *hit,
+            pan,
+            pattern,
+            splash: [None; 3],
+            share: 0,
+            age: 0.0,
+        });
+    }
+
+    /// `0x481BD0`: a frame of the contacts' patterns, before the frame's new
+    /// ones. Each still sounding takes its receiver's level again
+    /// (`0x481F7D`), so it fades as the car leaves the place it was made at;
+    /// its pan stays what it was at first (`0x461D55`). One that has ended is
+    /// told to `contacts`, one whose place another took is stopped. A splash
+    /// takes the level too (`0x482015`) and goes with its control
+    /// (`0x47A990`).
+    pub fn follow_hits(
+        &mut self,
+        contacts: &mut crate::contact_sound::ContactSounds,
+        dt: f32,
+        alive: &dyn Fn(u32) -> bool,
+        out: &mut Vec<Command>,
+    ) {
+        let mix = self.mix;
+        self.collisions.hits.retain_mut(|held| {
+            let id = held.hit.id;
+            let level = mix.map(|mix| {
+                let channels = held.hit.receiver.and_then(|r| mix.collisions.get(r));
+                channels.map_or(0, |&channels| Self::hit_fields(&held.hit, Some(channels)).0)
+            });
+            held.age += dt;
+            if !contacts.sounding(id) {
+                held.pattern.stop(out);
+            } else if !held.pattern.playing(alive) {
+                held.pattern = Stitched::default();
+                contacts.finished(id);
+            } else if let Some(level) = level {
+                held.pattern.update(level, held.pan, dt, out);
+            } else {
+                held.pattern.age += dt;
+            }
+            let holds = contacts.holds(id);
+            for (slot, pitch) in held.splash.iter_mut().zip(SPLASH_PITCHES) {
+                let Some(handle) = *slot else {
+                    continue;
+                };
+                if !holds {
+                    out.push(Command::Stop { handle });
+                } else if held.age >= STITCH_GRACE && !alive(handle) {
+                    *slot = None;
+                } else if let Some(level) = level {
+                    out.push(Command::Update {
+                        handle,
+                        payload: splash_payload(level, held.share, pitch, held.pan),
+                    });
+                }
+            }
+            holds
+        });
+    }
+
+    /// A hit's level and pan ([`Self::hit`]).
+    fn hit_fields(
+        hit: &crate::contact_sound::Hit,
+        channels: Option<crate::sound_mix::Channels>,
+    ) -> (i32, i32) {
+        match channels {
             Some(channels) => {
                 let (gain, _, pan, _) = crate::sound_mix::select::collision_fields(
                     i64::from(hit.kind),
@@ -1377,8 +1889,41 @@ impl CarSounds {
                 (16_384.0 + 16_383.0 * hit.strength as f32 / 127.0) as i32,
                 CHANNEL_PAN,
             ),
-        };
-        self.play_pattern(0, hit.ordinal, [0, level, 0, pan, 0], out);
+        }
+    }
+
+    /// A water barrel's splash (`0x46AE00`, `0x481FD0`), beside its first
+    /// hit's pattern: `FX_ROADNOISE_TRANS` (the road's transitions' event)
+    /// three times at once, its IN0 3, at pitches 2,000, 4,000 and 7,000,
+    /// its level the hit's by 17,000 (`0x7ECF90`) and by `share`, the car's
+    /// speed's (`contact_sound::splash_share`), its pan the hit's: heard
+    /// where the barrel was struck, not where it goes ([`Self::
+    /// follow_hits`]).
+    pub fn splash(
+        &mut self,
+        hit: &crate::contact_sound::Hit,
+        share: i32,
+        channels: Option<crate::sound_mix::Channels>,
+        out: &mut Vec<Command>,
+    ) {
+        if !self.world_on {
+            return;
+        }
+        let (level, pan) = Self::hit_fields(hit, channels);
+        let splash = SPLASH_PITCHES.map(|pitch| {
+            let handle = self.handle();
+            out.push(Command::Start {
+                handle,
+                slot: slot::ROAD,
+                event: event::ROAD_TRANSITION,
+                payload: splash_payload(level, share, pitch, pan),
+            });
+            Some(handle)
+        });
+        let held = &mut self.collisions.hits;
+        if let Some(held) = held.iter_mut().find(|held| held.hit.id == hit.id) {
+            (held.splash, held.share) = (splash, share);
+        }
     }
 
     /// `FX_Scrape` (`0x4596E0`, `0x458010`, `0x459770`), one for each event
@@ -1465,47 +2010,30 @@ impl CarSounds {
         self.collisions.scrapes = scrapes;
     }
 
-    /// `CARSFX_BottomOut` (`0x47ED80`, `0x47EA30`): an axle landing after
-    /// more than 0.05 s off the ground, its strength `31.75` times the four
-    /// wheels' compression held to 0.4..1 (taken as the slip ratio's
-    /// neighbour: the wheels' own `+0x1C` against `+0x184` are not read, so
-    /// the port uses 1 for a wheel down), the pattern `counter % 4 -
-    /// 4 trunc(-strength / 64) + 0x4E` (`0x47EA30`; the bottoming variant,
-    /// `+0x56` over `-strength / 128`, wants the car's `+0xDC` state, not
-    /// built).
+    /// `CARSFX_BottomOut`'s landings (`0x47ED80`, `0x47EA30`): a pattern of
+    /// list 0 by how the car came down and how far its springs went, and in
+    /// the Jump Camera a second over it, 46 to 53 at a random strength, on
+    /// channel 2. No speed is asked for.
     fn update_landings(&mut self, input: &Input, out: &mut Vec<Command>) {
-        let axles = [[0usize, 1usize], [2usize, 3usize]];
-        for (axle, wheels) in axles.iter().enumerate() {
-            let down = wheels.iter().all(|&w| input.wheels[w].in_contact);
-            if !down {
-                self.collisions.airborne[axle] += STEP_S;
-                continue;
-            }
-            let air = std::mem::take(&mut self.collisions.airborne[axle]);
-            if air <= 0.05 || input.speed.abs() < 2.0 {
-                continue;
-            }
-            let strength = (31.75
-                * input
-                    .wheels
-                    .iter()
-                    .map(|wheel| if wheel.in_contact { 1.0f32 } else { 0.4 })
-                    .sum::<f32>())
-            .min(127.0);
-            let counter = &mut self.collisions.landing_counters[0];
-            let ordinal = (*counter % 4) as i32 - 4 * (strength * -0.015_625) as i32 + 0x4E;
+        let wheels = input.wheels.map(|wheel| wheel.in_contact);
+        let Some(landing) = self.collisions.landings.step(wheels, input.body.up, STEP_S) else {
+            return;
+        };
+        let strength = landing_strength(&input.body);
+        let mut count = |which: usize| -> u32 {
+            let counter = &mut self.collisions.landing_counters[which];
+            let now = *counter;
             *counter = counter.wrapping_add(1);
-            // `0x47F130`, `0x47F124`: the normal pattern's level and pan are
-            // the bottoming out's channel 0; unwired, half to full by the
-            // strength (taken).
-            let level = if self.mix.is_some() {
-                self.gain(object::BOTTOM, 0)
-            } else {
-                (16_384.0 + 16_383.0 * strength / 127.0) as i32
-            };
-            let pan = self.pan(object::BOTTOM, 0);
-            self.collisions.landed = true;
-            self.play_pattern(0, ordinal.max(0) as usize, [0, level, 0, pan, 0], out);
+            now
+        };
+        let counter = count(usize::from(landing == Landing::Tipped));
+        let layer = input.body.jump_camera.then(|| count(2));
+        self.collisions.landed = true;
+        let ordinal = landing_ordinal(landing, counter, strength);
+        self.start_bottom_pattern(LANDING, ordinal, strength, out);
+        if let Some(counter) = layer {
+            let ordinal = jump_layer_ordinal(counter, &mut self.collisions.rng);
+            self.start_bottom_pattern(JUMP_LAYER, ordinal, strength, out);
         }
     }
 
@@ -1563,8 +2091,8 @@ impl CarSounds {
                     second += input.wheels[w].lateral_slip;
                 }
             }
-            let rough =
-                input.wheels[wheels[0]].slip_ratio.abs() + input.wheels[wheels[1]].slip_ratio.abs();
+            let rough = input.wheels[wheels[0]].friction_use.abs()
+                + input.wheels[wheels[1]].friction_use.abs();
             (first.hypot(second), rough)
         };
         let (right_slip, right_rough) = side([1, 2]);
@@ -1719,7 +2247,7 @@ impl CarSounds {
                 let ordinal = 78 + counter as usize;
                 let started =
                     self.play_pattern(0, ordinal, [0, companion, 0, companion_pan, 0], out);
-                self.transitions.companions[side] = started;
+                self.transitions.companions[side] = started.handles().collect();
             }
         }
     }
@@ -1758,6 +2286,43 @@ impl CarSounds {
         ];
         let held = self.road.wind;
         self.road.wind = self.keep(held, slot::WIND, event::WIND, &payload, alive, out);
+    }
+
+    /// `CARSFX_WindWeather` (`0x473A10`, `0x460770`): the wind round a car
+    /// at rest, its channel 0 in full there and a quarter of it from 70 mph
+    /// (`0x7F09F4`). The maps hold the channel down under the game's music.
+    /// The original keeps its event always; here it is begun at 400 of
+    /// 32,767 and let go under 200 (ours: a voice too low to hear costs the
+    /// mixer as much as another).
+    fn update_weather_wind(
+        &mut self,
+        input: &Input,
+        alive: &dyn Fn(u32) -> bool,
+        out: &mut Vec<Command>,
+    ) {
+        let share = (input.speed.abs() * 2.237 / 70.0).min(1.0);
+        let channel = match self.mix {
+            Some(_) => self.gain(object::WEATHER_WIND, 0),
+            None => 0,
+        };
+        let level = (channel as f32 * (1.0 - 0.75 * share)) as i32;
+        let held = self.road.weather_wind.take();
+        if level < if held.is_some() { 200 } else { 400 } {
+            if let Some(held) = held {
+                out.push(Command::Stop {
+                    handle: held.handle,
+                });
+            }
+            return;
+        }
+        self.road.weather_wind = self.keep(
+            held,
+            slot::WIND,
+            event::WEATHER_WIND,
+            &[level.min(0x7FFF), 0, 4_000, 0],
+            alive,
+            out,
+        );
     }
 
     /// `0x4720D0`: the sweetener's first event, on an up change the shift
@@ -1930,9 +2495,7 @@ impl Turbo {
         // the original's lives as long as its controller, ours ends with its
         // slot's bank (`Command::Bank` drops every instance on the slot: the
         // player's turbo fitted while the racers hold theirs on its bank).
-        if self.spool_event.is_some_and(|held| !held.running(alive)) {
-            self.spool_event = None;
-        }
+        let_go(&mut self.spool_event, alive, out);
         let has_spool = self.spool_event.is_some();
         if !has_spool {
             let handle = handle();
@@ -2149,25 +2712,24 @@ impl Nitrous {
         // (`0x45E390`), as a racer's purge's does.
         let boost = (mix_gain(mix, 0), mix_pan(mix, 0));
         let purge = (mix_gain(mix, 1), mix_pan(mix, 1));
+        let_go(&mut self.boost, alive, out);
         if let Some(held) = self.boost {
-            if held.running(alive) {
-                out.push(Command::Update {
-                    handle: held.handle,
-                    payload: Payload::new(&[0, boost.0, boost.1, i32::from(self.boost_ended)]),
-                });
-            } else {
-                self.boost = None;
-            }
+            out.push(Command::Update {
+                handle: held.handle,
+                payload: Payload::new(&[0, boost.0, boost.1, i32::from(self.boost_ended)]),
+            });
         }
+        let_go(&mut self.purge, alive, out);
         if let Some(held) = self.purge {
-            if held.running(alive) {
-                out.push(Command::Update {
-                    handle: held.handle,
-                    payload: Payload::new(&[purge.0, purge.1, i32::from(self.purge_ended), 0]),
-                });
-            } else {
-                self.purge = None;
-            }
+            out.push(Command::Update {
+                handle: held.handle,
+                payload: Payload::new(&[
+                    purge.0,
+                    purge.1,
+                    i32::from(self.purge_ended),
+                    PURGE_PITCH,
+                ]),
+            });
         }
     }
 }
@@ -2212,7 +2774,7 @@ impl Skids {
         for (side, pair) in pairs.iter().enumerate() {
             for (k, &w) in pair.iter().enumerate() {
                 let wheel = wheels[w];
-                ratio[side][k] = wheel.slip_ratio.abs();
+                ratio[side][k] = wheel.friction_use.abs();
                 if wheel.in_contact {
                     first[side] += wheel.slip;
                     second[side] += wheel.lateral_slip;
@@ -2234,9 +2796,11 @@ impl Skids {
             };
             let average = self.slide[side].push(raw.clamp(floor, top));
             slide[side] = map(average, top, floor);
-            // 0x46E4C8: the scrub from the second sum, the same way.
+            // 0x46E4C8: the scrub from the second sum, the same way, while
+            // the first is under 0: the wheels held by the brake, and
+            // dragged across.
             let [factor, top, floor] = row.scrub;
-            let raw = if first[side] > 0.0 {
+            let raw = if first[side] < 0.0 {
                 (second[side] * factor).abs()
             } else {
                 0.0
@@ -2266,7 +2830,8 @@ impl Skids {
         } else {
             reading.slip_angle
         };
-        let curve = (beta.abs().to_degrees() / 35.0).clamp(0.0, 1.0);
+        let [from, to] = row.angles;
+        let curve = ((beta.abs() - from) / (to - from)).clamp(0.0, 1.0);
         let angle_term = (1.0 - row.angle_share) * curve * 1_024.0;
         let across = beta.sin().abs();
         let mut angle = [0i32; 2];
@@ -2300,6 +2865,7 @@ impl Skids {
             if self.events[j].is_none() {
                 let handle = handle();
                 let mut payload = [0i32; 17];
+                payload[7] = row.drift;
                 payload[8] = 4_096;
                 payload[9] = 4_096;
                 payload[10] = 4_096;
@@ -2311,15 +2877,13 @@ impl Skids {
                     payload: Payload::new(&payload),
                 });
             }
-            let Some(held) = self.events[j].as_mut() else {
+            if let Some(held) = self.events[j].as_mut() {
+                held.age += STEP_S;
+            }
+            let_go(&mut self.events[j], alive, out);
+            let Some(held) = self.events[j] else {
                 continue;
             };
-            held.age += STEP_S;
-            if !held.running(alive) {
-                self.events[j] = None;
-                continue;
-            }
-            let held = *held;
             // The event's surface and values: its own side's for each of the
             // player's two; for a racer's one the sides' vote and their
             // slide, drift and scrub's mean, `(left + right) >> 1`
@@ -2364,6 +2928,7 @@ impl Skids {
             payload[4] = values[1].clamp(0, 1_024);
             payload[5] = values[2].clamp(0, 1_023);
             payload[6] = mix_pan(mix, crate::sound_mix::select::skid_pan(j)).clamp(0, 65_535);
+            payload[7] = row.drift;
             payload[8] = 4_096;
             payload[9] = 4_096;
             payload[10] = 4_096;
@@ -2639,9 +3204,9 @@ impl RacerSounds {
             alive,
             out,
         );
-        let row = SKID_ROWS[usize::from(self.setup.skid_special())];
+        let row = self.setup.skid_row();
         self.skids.update(
-            &row,
+            row,
             &input.skids,
             &self.sides,
             RACER_SKIDS,
@@ -2704,6 +3269,7 @@ mod tests {
             idle: 800.0,
             limit: 7_000.0,
             has_turbo: false,
+            drift: false,
         }
     }
 
@@ -2722,9 +3288,245 @@ mod tests {
         }
     }
 
-    /// The sputter (item 115, `0x45F780`, `0x45F800`): one event from the
-    /// first tick, its fields each tick; a pop raises IN8 on the next tick,
-    /// and a second pop drops it for a tick and raises it again. The load
+    /// A water barrel's splash (`0x46AE00`, `0x481FD0`): three of the
+    /// transitions' event, IN0 3, their pitches 2,000, 4,000 and 7,000, the
+    /// level the hit's by 17,000 and by the car's speed's share, 16,002 of
+    /// 32,768 at 15 mph and all of it from 60. Only a drum of water does.
+    #[test]
+    fn a_water_barrel_splashes() {
+        use crate::contact_sound;
+        assert_eq!(contact_sound::splash_share(0.0), 16_002);
+        assert_eq!(contact_sound::splash_share(37.5 / 2.237), 24_384);
+        assert_eq!(contact_sound::splash_share(40.0), 32_767);
+        let pose = contact_sound::Pose {
+            position: [0.0; 3],
+            forward: [1.0, 0.0, 0.0],
+            up_z: 1.0,
+        };
+        let hit = |category: usize| {
+            let mut contacts = contact_sound::ContactSounds::default();
+            let struck = contact_sound::Contact {
+                car: contact_sound::PLAYER,
+                pose,
+                human: true,
+                pair: contact_sound::Pair::Prop { record: 3, prop: 1 },
+                quantity: 8.0,
+                slide: 1.0,
+                normal: [1.0, 0.0, 0.0],
+                point: [2.0, 0.0, 0.5],
+                material: contact_sound::MATERIALS[category],
+                surface: 0,
+                velocity: [40.0, 0.0, 0.0],
+                other: None,
+            };
+            contacts.step(1_000, &[struck], false)[0]
+        };
+        assert_eq!(hit(6).splash, None, "an oil drum");
+        let hit = hit(contact_sound::SPLASH_CATEGORY);
+        let share = hit.splash.unwrap();
+        let mut sounds = CarSounds::new(setup(), 0);
+        let mut out = Vec::new();
+        sounds.world_on = false;
+        sounds.splash(&hit, share, None, &mut out);
+        assert!(out.is_empty(), "with the world's sounds off");
+        sounds.world_on = true;
+        sounds.splash(&hit, share, None, &mut out);
+        let level = (16_384.0 + 16_383.0 * hit.strength as f32 / 127.0) as i32;
+        let level = (((level * 17_000) >> 15) * 32_767) >> 15;
+        let played = out
+            .iter()
+            .map(|command| match command {
+                Command::Start {
+                    slot: slot::ROAD,
+                    event: event::ROAD_TRANSITION,
+                    payload,
+                    ..
+                } => payload.as_slice().to_vec(),
+                _ => panic!("not the road's transition"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            played,
+            [2_000, 4_000, 7_000].map(|pitch| vec![3, level, pitch, CHANNEL_PAN, 1, 0, 0])
+        );
+    }
+
+    /// A hit's pattern takes its receiver's level each frame and keeps its
+    /// pan (`0x461D55`); its end is told, and one whose place another took is
+    /// stopped.
+    #[test]
+    fn a_hit_fades_as_the_car_leaves_it() {
+        use crate::contact_sound;
+        let Ok(bundle) = std::fs::read("../nfsu2/GLOBAL/InGameCommon.bun") else {
+            return;
+        };
+        let channels =
+            |level: u32, pan: u32| crate::sound_mix::Channels([Some(pan << 16 | level); 16]);
+        let mut contacts = contact_sound::ContactSounds::default();
+        let struck = |prop: usize| contact_sound::Contact {
+            car: contact_sound::PLAYER,
+            pose: contact_sound::Pose {
+                position: [0.0; 3],
+                forward: [1.0, 0.0, 0.0],
+                up_z: 1.0,
+            },
+            human: true,
+            pair: contact_sound::Pair::Prop { record: 3, prop },
+            quantity: 8.0,
+            slide: 1.0,
+            normal: [1.0, 0.0, 0.0],
+            point: [2.0, 0.0, 0.5],
+            material: contact_sound::MATERIALS[contact_sound::SPLASH_CATEGORY],
+            surface: 0,
+            velocity: [40.0, 0.0, 0.0],
+            other: None,
+        };
+        contacts.step(1_000, &[struck(1), struck(2)], true);
+        let hits = contacts.heard();
+        let mut sounds = CarSounds::new(setup(), 0);
+        sounds.world_on = true;
+        sounds.patterns = Some(std::sync::Arc::new(Patterns::parse(&bundle)));
+        let mut out = Vec::new();
+        for hit in &hits {
+            sounds.hit(hit, Some(channels(20_000, 100)), &mut out);
+        }
+        let started: Vec<Vec<i32>> = out
+            .iter()
+            .map(|command| match command {
+                Command::Start { payload, .. } => payload.as_slice().to_vec(),
+                _ => panic!("not a start"),
+            })
+            .collect();
+        assert!(!started.is_empty());
+        // The car gone from it: half the level, and the pan it began with.
+        let mut mix = CarChannels::default();
+        mix.collisions = [channels(10_000, 900); contact_sound::RECEIVERS];
+        sounds.mix = Some(mix);
+        out.clear();
+        sounds.follow_hits(&mut contacts, STEP_S, &|_| true, &mut out);
+        assert_eq!(out.len(), started.len());
+        for (command, start) in out.iter().zip(&started) {
+            let Command::Update { payload, .. } = command else {
+                panic!("not an update");
+            };
+            let now = payload.as_slice();
+            assert!((now[2] * 2 - start[2]).abs() < 5, "{start:?} {now:?}");
+            assert_eq!(now[4], start[4]);
+        }
+        // Another hit's place taken from it: stopped, its contact alive.
+        contacts.finished(hits[1].id);
+        out.clear();
+        sounds.follow_hits(&mut contacts, STEP_S, &|_| true, &mut out);
+        assert_eq!(out.len(), started.len());
+        let stopped = |c: &&Command| matches!(c, Command::Stop { .. });
+        let stops = out.iter().filter(stopped).count();
+        assert!(stops > 0 && stops < out.len());
+        assert!(contacts.holds(hits[1].id));
+        // Its pattern over: told, and with its contact it goes.
+        out.clear();
+        for _ in 0..12 {
+            sounds.follow_hits(&mut contacts, STEP_S, &|_| false, &mut out);
+        }
+        assert!(!contacts.sounding(hits[0].id) && contacts.holds(hits[0].id));
+        contacts.step(2_300, &[], true);
+        sounds.follow_hits(&mut contacts, STEP_S, &|_| false, &mut out);
+        assert!(sounds.collisions.hits.is_empty());
+    }
+
+    /// A splash takes its hit's level each frame and keeps its pan
+    /// (`0x482015`), outlives the hit's pattern, and goes with its control
+    /// (`0x47A990`).
+    #[test]
+    fn a_splash_fades_with_its_hit_and_goes_with_it() {
+        use crate::contact_sound;
+        let Ok(bundle) = std::fs::read("../nfsu2/GLOBAL/InGameCommon.bun") else {
+            return;
+        };
+        let channels =
+            |level: u32, pan: u32| crate::sound_mix::Channels([Some(pan << 16 | level); 16]);
+        let mut contacts = contact_sound::ContactSounds::default();
+        let struck = |prop: usize| contact_sound::Contact {
+            car: contact_sound::PLAYER,
+            pose: contact_sound::Pose {
+                position: [0.0; 3],
+                forward: [1.0, 0.0, 0.0],
+                up_z: 1.0,
+            },
+            human: true,
+            pair: contact_sound::Pair::Prop { record: 3, prop },
+            quantity: 8.0,
+            slide: 1.0,
+            normal: [1.0, 0.0, 0.0],
+            point: [2.0, 0.0, 0.5],
+            material: contact_sound::MATERIALS[contact_sound::SPLASH_CATEGORY],
+            surface: 0,
+            velocity: [40.0, 0.0, 0.0],
+            other: None,
+        };
+        contacts.step(1_000, &[struck(1)], true);
+        let hit = contacts.heard()[0];
+        let mut sounds = CarSounds::new(setup(), 0);
+        sounds.world_on = true;
+        sounds.patterns = Some(std::sync::Arc::new(Patterns::parse(&bundle)));
+        let mut out = Vec::new();
+        sounds.hit(&hit, Some(channels(20_000, 100)), &mut out);
+        let pattern = out.len();
+        assert!(pattern > 0);
+        sounds.splash(
+            &hit,
+            hit.splash.unwrap(),
+            Some(channels(20_000, 100)),
+            &mut out,
+        );
+        let handles: Vec<u32> = out
+            .iter()
+            .map(|command| match command {
+                Command::Start { handle, .. } => *handle,
+                _ => panic!("not a start"),
+            })
+            .collect();
+        assert_eq!(handles.len(), pattern + 3);
+        // The car gone from it: half the level, and the pan it began with.
+        let mut mix = CarChannels::default();
+        mix.collisions[0] = channels(10_000, 900);
+        sounds.mix = Some(mix);
+        out.clear();
+        sounds.follow_hits(&mut contacts, STEP_S, &|_| true, &mut out);
+        assert_eq!(out.len(), handles.len());
+        let half = (((10_000 * 17_000) >> 15) * 32_767) >> 15;
+        for (command, pitch) in out[pattern..].iter().zip(SPLASH_PITCHES) {
+            let Command::Update { payload, .. } = command else {
+                panic!("not an update");
+            };
+            assert_eq!(payload.as_slice(), [3, half, pitch, 100, 1, 0, 0]);
+        }
+        // Its pattern over while its contact lives: told, and the splash on.
+        out.clear();
+        for _ in 0..12 {
+            sounds.follow_hits(
+                &mut contacts,
+                STEP_S,
+                &|h| handles[pattern..].contains(&h),
+                &mut out,
+            );
+        }
+        assert!(!contacts.sounding(hit.id) && contacts.holds(hit.id));
+        assert!(!out.iter().any(|c| matches!(c, Command::Stop { .. })));
+        // The contact 0.3 s old: the control goes, the splash with it.
+        contacts.step(2_300, &[], true);
+        out.clear();
+        sounds.follow_hits(&mut contacts, STEP_S, &|_| true, &mut out);
+        let stopped: Vec<u32> = out
+            .iter()
+            .filter_map(|command| match command {
+                Command::Stop { handle } => Some(*handle),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stopped, handles[pattern..]);
+        assert!(sounds.collisions.hits.is_empty());
+    }
+
     /// W4: the left wheels mounting the sidewalk (16) start a transition of
     /// code 0 with its companion pattern, coming off it code 1; a pair that
     /// disagrees keeps the side's last code, and an airborne side starts
@@ -2789,6 +3591,94 @@ mod tests {
         assert!(transitions(&mut sounds, &input).is_empty());
     }
 
+    /// Every event a frame starts is one instance and stays the only one of
+    /// its controller: at 30 and at 20 frames a second a frame runs two and
+    /// three steps before the sound thread hears of the first, and a second
+    /// `CAR_Sputter` was started over the first, which played on for good
+    /// (`soundsweep leaks`).
+    #[test]
+    fn a_frames_later_steps_start_nothing_twice() {
+        for fps in [60.0f32, 30.0, 20.0] {
+            let mut car = setup();
+            (car.has_turbo, car.nitrous_level) = (true, 1);
+            let mut sounds = CarSounds::new(car, 0);
+            let input = Input {
+                dt: 1.0 / fps,
+                rpm: 3_000.0,
+                pedal: 1.0,
+                gear: 3,
+                nitrous_stage: 1,
+                nitrous_boosting: true,
+                ..Input::default()
+            };
+            let mut out = Vec::new();
+            sounds.update(&input, &none, &mut out);
+            sounds.update(&input, &|_| true, &mut out);
+            for (event_id, count) in [
+                (event::SPUTTER, 1),
+                (event::TURBO, 1),
+                (event::NITROUS, 1),
+                (event::SKID, 2),
+            ] {
+                let started = out
+                    .iter()
+                    .filter(|c| matches!(c, Command::Start { event, .. } if *event == event_id))
+                    .count();
+                assert_eq!(started, count, "{event_id:#06X} at {fps} fps");
+            }
+        }
+    }
+
+    /// An instance the sound thread does not report past the grace is cut
+    /// before another takes its place, whichever controller holds it: the
+    /// report can lag it, and a loop under a forgotten handle never ends.
+    #[test]
+    fn an_event_forgotten_is_cut() {
+        let mut car = setup();
+        (car.has_turbo, car.nitrous_level) = (true, 1);
+        let mut sounds = CarSounds::new(car, 0);
+        let input = Input {
+            dt: STEP_S,
+            rpm: 3_000.0,
+            pedal: 1.0,
+            gear: 3,
+            nitrous_stage: 1,
+            nitrous_boosting: true,
+            ..Input::default()
+        };
+        let mut out = Vec::new();
+        for _ in 0..60 {
+            sounds.update(&input, &none, &mut out);
+        }
+        for event_id in [event::SPUTTER, event::TURBO, event::NITROUS, event::SKID] {
+            let started: Vec<u32> = out
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Start { handle, event, .. } if *event == event_id => Some(*handle),
+                    _ => None,
+                })
+                .collect();
+            let running = started
+                .iter()
+                .filter(|&&started| {
+                    !out.iter().any(|c| {
+                        matches!(c, Command::Kill { handle } | Command::Stop { handle }
+                            if *handle == started)
+                    })
+                })
+                .count();
+            let most = if event_id == event::SKID { 2 } else { 1 };
+            assert!(
+                running <= most,
+                "{event_id:#06X}: {running} of {} left running",
+                started.len()
+            );
+        }
+    }
+
+    /// The sputter (item 115, `0x45F780`, `0x45F800`): one event from the
+    /// first tick, its fields each tick; a pop raises IN8 on the next tick,
+    /// and a second pop drops it for a tick and raises it again. The load
     /// at 100 is 1,023 (`0x78A1C8` under 10.24).
     #[test]
     fn the_sputter_takes_the_pop() {
@@ -3291,6 +4181,7 @@ mod heard {
             idle: 800.0,
             limit: 7_000.0,
             has_turbo: false,
+            drift: false,
         };
         let Some(mut mixer) = mixer(&setup) else {
             return;
@@ -3333,6 +4224,7 @@ mod heard {
             idle: 800.0,
             limit: 7_000.0,
             has_turbo: true,
+            drift: false,
         };
         let Some(mut mixer) = mixer(&setup) else {
             return;
@@ -3385,6 +4277,7 @@ mod nitrous_tests {
             idle: 800.0,
             limit: 7_000.0,
             has_turbo: false,
+            drift: false,
         }
     }
 
@@ -3500,6 +4393,68 @@ mod nitrous_tests {
         );
         assert!(purge > 500, "purge {purge}");
     }
+
+    /// The purge's pitch base (`0x45F5F5`): 4,096 in every update, on which
+    /// its bank's first and last voices run at their own rate, a hiss; at 0
+    /// they crawl, a rumble.
+    #[test]
+    fn the_purge_starts_its_voices_at_their_own_pitch() {
+        let mut sounds = CarSounds::new(setup(1), 0);
+        let mut out = Vec::new();
+        let input = Input {
+            dt: 0.02,
+            rpm: 900.0,
+            gear: 1,
+            nitrous_stage: 1,
+            ..Input::default()
+        };
+        sounds.update(&input, &|_| true, &mut out);
+        let handle = out
+            .iter()
+            .find_map(|c| match c {
+                Command::Start { handle, event, .. } if *event == event::PURGE => Some(*handle),
+                _ => None,
+            })
+            .expect("the purge started");
+        let sent = out
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                Command::Update { handle: h, payload } if *h == handle => {
+                    Some(payload.as_slice().to_vec())
+                }
+                _ => None,
+            })
+            .expect("the purge updated");
+        assert_eq!(sent[2..], [0, PURGE_PITCH]);
+        let Ok(bytes) = std::fs::read("../nfsu2/SOUND/NOS/Nitrous_00_MB.abk") else {
+            return;
+        };
+        let bank = Bank::parse("nos", bytes).unwrap();
+        // How fast the purge's sound moves in its second second, its burst
+        // over: the step from sample to sample.
+        let steady = |pitch: i32| -> f64 {
+            let entry = bank.entry(event::PURGE).unwrap();
+            let mut purge =
+                crate::sound_bank::Instance::new(&bank, entry, &[32_767, 0, 0, pitch], 1).unwrap();
+            let mut sum = 0.0f64;
+            for tick in 0..100 {
+                purge.tick(&bank);
+                let mut out = vec![0.0f32; 2 * TICK_FRAMES];
+                purge.mix(&bank, &mut out);
+                if tick >= 50 {
+                    sum += out
+                        .chunks_exact(2)
+                        .zip(out.chunks_exact(2).skip(1))
+                        .map(|(a, b)| f64::from(b[0] - a[0]).powi(2))
+                        .sum::<f64>();
+                }
+            }
+            (sum / (50.0 * (TICK_FRAMES - 1) as f64)).sqrt()
+        };
+        let (still, heard) = (steady(0), steady(sent[3]));
+        assert!(heard > 3.0 * still, "{heard} at the base, {still} at 0");
+    }
 }
 
 /// The skids through `SKID_PAV_MB.abk`: silent rolling, heard sliding.
@@ -3540,6 +4495,7 @@ mod skid_tests {
             idle: 800.0,
             limit: 7_000.0,
             has_turbo: false,
+            drift: false,
         };
         let Ok(bytes) = std::fs::read(format!("../nfsu2/SOUND/SKIDS/{}", setup.skid_bank())) else {
             return;
@@ -3554,7 +4510,7 @@ mod skid_tests {
             in_contact: true,
             slip: 0.05,
             lateral_slip: 0.05,
-            slip_ratio: 0.0,
+            friction_use: 0.0,
         };
         let mut input = Input {
             rpm: 3_000.0,
@@ -3571,7 +4527,7 @@ mod skid_tests {
             in_contact: true,
             slip: 6.0,
             lateral_slip: 5.5,
-            slip_ratio: 0.2,
+            friction_use: 1.0,
         };
         input.wheels = [sliding; 4];
         input.slip_angle = 0.45;
@@ -3629,6 +4585,7 @@ mod road_tests {
             idle: 800.0,
             limit: 7_000.0,
             has_turbo: false,
+            drift: false,
         };
         let mut sounds = CarSounds::new(setup, 0);
         let mut run = |speed: f32| -> i32 {
@@ -3636,7 +4593,7 @@ mod road_tests {
                 in_contact: true,
                 slip: 0.1,
                 lateral_slip: 0.05,
-                slip_ratio: 0.0,
+                friction_use: 0.0,
             };
             let input = Input {
                 dt: 0.02,
@@ -3665,6 +4622,53 @@ mod road_tests {
         assert!(fast > 1_000, "at 40 m/s: {fast}");
         assert!(fast > 2 * crawl, "crawl {crawl} fast {fast}");
     }
+
+    /// The weather's wind at rest at the level the maps give it with the
+    /// game's music off, lower as the car goes, and no voice held for the
+    /// level they give under it.
+    #[test]
+    fn the_weathers_wind_is_a_slow_cars() {
+        let path = "IG_GLOBAL/WIND_00_MB.abk";
+        let Ok(bytes) = std::fs::read(format!("../nfsu2/SOUND/{path}")) else {
+            return;
+        };
+        let bank = std::sync::Arc::new(Bank::parse(path, bytes).unwrap());
+        let run = |channel: u32, speed: f32| -> (usize, i32) {
+            let mut mixer = Mixer::default();
+            mixer.apply(Command::Bank {
+                slot: slot::WIND,
+                bank: Some(bank.clone()),
+            });
+            let mut sounds = CarSounds::new(super::collision_tests::stock(), 0);
+            let mut mix = CarChannels::default();
+            mix.objects[object::WEATHER_WIND].0[0] = Some(channel);
+            sounds.mix = Some(mix);
+            let input = Input {
+                speed,
+                ..Input::default()
+            };
+            let mut out = vec![0i16; 2 * TICK_FRAMES];
+            let (mut starts, mut peak) = (0, 0);
+            for _ in 0..200 {
+                let mut commands = Vec::new();
+                sounds.update_weather_wind(&input, &|h| mixer.alive(h), &mut commands);
+                for command in commands {
+                    starts += usize::from(matches!(command, Command::Start { .. }));
+                    mixer.apply(command);
+                }
+                mixer.render(&mut out, 1.0);
+                peak = peak.max(out.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0));
+            }
+            (starts, peak)
+        };
+        let (starts, rest) = run(2_154, 0.0);
+        let (_, going) = run(2_154, 31.3);
+        println!("weather wind: at rest {rest}, at 70 mph {going}");
+        assert_eq!(starts, 1);
+        assert!(rest > 100, "{rest}");
+        assert!(going * 3 < rest && going > 0, "{going} of {rest}");
+        assert_eq!(run(205, 0.0), (0, 0));
+    }
 }
 
 /// The collisions through `InGameCommon.bun`'s patterns and the stitch banks.
@@ -3673,8 +4677,24 @@ mod collision_tests {
     use super::*;
     use crate::sound_bank::{Bank, Mixer, TICK_FRAMES};
     use crate::sound_tables::COLLISION_BASES;
+    use std::sync::Arc;
 
     const DATA: &str = "../nfsu2";
+
+    pub(super) fn stock() -> Setup {
+        Setup {
+            sound_car: 0,
+            engine_level: 0,
+            turbo_level: 0,
+            nitrous_level: 0,
+            tires_level: 0,
+            transmission_level: 0,
+            idle: 800.0,
+            limit: 7_000.0,
+            has_turbo: false,
+            drift: false,
+        }
+    }
 
     /// 289 patterns in list 0 and 60 in list 1, each list-0 pattern's gain
     /// index its own place (so `0x7F34A0` is by pattern), the selector's
@@ -3727,18 +4747,7 @@ mod collision_tests {
                 bank: Some(std::sync::Arc::new(Bank::parse(&path, bytes).unwrap())),
             });
         }
-        let setup = Setup {
-            sound_car: 0,
-            engine_level: 0,
-            turbo_level: 0,
-            nitrous_level: 0,
-            tires_level: 0,
-            transmission_level: 0,
-            idle: 800.0,
-            limit: 7_000.0,
-            has_turbo: false,
-        };
-        let mut sounds = CarSounds::new(setup, 0);
+        let mut sounds = CarSounds::new(stock(), 0);
         sounds.continuous = false;
         sounds.patterns = Some(std::sync::Arc::new(Patterns::parse(&bundle)));
         let mut commands = Vec::new();
@@ -3808,6 +4817,189 @@ mod collision_tests {
         let landing = peak(&mut mixer, &mut commands);
         assert!(landing > 500, "landing {landing}");
     }
+
+    /// `0x47ED80`: an axle heard as it touches, off for a tick or not; the
+    /// car set down at its start silent; tipped, any two wheels beside each
+    /// other, until all four are down.
+    #[test]
+    fn a_landing_is_an_axle_coming_down() {
+        let dt = 1.0 / 60.0;
+        let mut landings = Landings::default();
+        let all = [true; 4];
+        assert_eq!(landings.step(all, 1.0, dt), None);
+        for _ in 0..10 {
+            assert_eq!(landings.step(all, 1.0, dt), None);
+        }
+        // One front wheel up for a tick.
+        assert_eq!(landings.step([false, true, true, true], 1.0, dt), None);
+        assert_eq!(landings.step(all, 1.0, dt), Some(Landing::Flat));
+        assert_eq!(landings.step(all, 1.0, dt), None);
+        // The rear then the front.
+        assert_eq!(landings.step([false; 4], 0.95, dt), None);
+        let rear = [false, false, true, true];
+        assert_eq!(landings.step(rear, 0.95, dt), Some(Landing::Flat));
+        assert_eq!(landings.step(all, 1.0, dt), Some(Landing::Flat));
+        // On its side, down on the right wheels, then on all four.
+        assert_eq!(landings.step([false; 4], 0.2, dt), None);
+        let right = [false, true, true, false];
+        assert_eq!(landings.step(right, 0.5, dt), Some(Landing::Tipped));
+        assert_eq!(landings.step(all, 1.0, dt), Some(Landing::Tipped));
+        assert_eq!(landings.step(all, 1.0, dt), None);
+        assert!(!landings.tipped);
+        // Under 0.9 with all four down (a bank) is not tipped.
+        assert_eq!(landings.step(all, 0.8, dt), None);
+        assert!(!landings.tipped);
+    }
+
+    /// `0x47EF4E`: the rear left wheel's span is the tyre block's, so it
+    /// never counts more than its least, and the rear right's is 4 cm.
+    #[test]
+    fn a_landings_strength_is_its_springs() {
+        let at = |travel: [f32; 4]| {
+            landing_strength(&BodyInput {
+                travel,
+                ..BodyInput::default()
+            })
+        };
+        assert!((at([0.0; 4]) - 31.75 * 1.6).abs() < 1e-3);
+        assert!((at([0.16; 4]) - 31.75 * 3.4).abs() < 1e-3);
+        assert!((at([-0.16; 4]) - 31.75 * 3.4).abs() < 1e-3);
+        assert!((at([0.08, 0.08, 0.02, 0.16]) - 31.75 * 1.9).abs() < 1e-3);
+        assert_eq!(landing_ordinal(Landing::Flat, 5, 63.9), 79);
+        assert_eq!(landing_ordinal(Landing::Flat, 5, 64.0), 83);
+        assert_eq!(landing_ordinal(Landing::Tipped, 3, 108.0), 89);
+    }
+
+    /// The Show Off's openings: a pattern at 0 and then at the HUD object's
+    /// channel 4; a third asked for while two play is not heard.
+    #[test]
+    fn a_part_opened_in_a_shoot_is_heard() {
+        let Ok(bundle) = std::fs::read(format!("{DATA}/GLOBAL/InGameCommon.bun")) else {
+            return;
+        };
+        let mut sounds = CarSounds::new(stock(), 0);
+        sounds.patterns = Some(Arc::new(Patterns::parse(&bundle)));
+        let mut hud = crate::sound_mix::Channels::default();
+        hud.0[4] = Some(20_000);
+        sounds.mix = Some(CarChannels {
+            hud,
+            ..CarChannels::default()
+        });
+        let mut heard = Vec::new();
+        for ordinal in [1, 5, 3] {
+            sounds.open_part(ordinal);
+            let mut out = Vec::new();
+            sounds.update_openings(&|_| true, &mut out);
+            let begun = |command: &&Command| matches!(command, Command::Start { .. });
+            heard.push(out.iter().filter(begun).count());
+        }
+        assert_eq!(heard, [2, 4, 0]);
+        let mut out = Vec::new();
+        sounds.update_openings(&|_| true, &mut out);
+        assert_eq!(out.len(), 6);
+        assert!(out.iter().any(|command| matches!(command,
+            Command::Update { payload, .. } if payload.words[2] > 5_000)));
+        let mut out = Vec::new();
+        for _ in 0..200 {
+            sounds.update_openings(&|_| false, &mut out);
+        }
+        assert!(sounds.openings.iter().all(Stitched::is_empty));
+    }
+
+    /// `0x45E450`: the photo shoot's camera is heard from the level the mix
+    /// gives, once a picture, and is let go at its end.
+    #[test]
+    fn a_picture_is_heard() {
+        let path = "IG_GLOBAL/FX_Misc_MB.abk";
+        let Ok(bytes) = std::fs::read(format!("{DATA}/SOUND/{path}")) else {
+            return;
+        };
+        let mut mixer = Mixer::default();
+        mixer.apply(Command::Bank {
+            slot: slot::MISC,
+            bank: Some(Arc::new(Bank::parse(path, bytes).unwrap())),
+        });
+        let mut sounds = CarSounds::new(stock(), 0);
+        sounds.continuous = false;
+        let input = Input {
+            dt: STEP_S,
+            ..Input::default()
+        };
+        let mut commands = Vec::new();
+        sounds.update(&input, &|_| false, &mut commands);
+        assert!(commands.is_empty(), "no picture yet");
+        sounds.take_picture();
+        let mut out = vec![0i16; 2 * TICK_FRAMES];
+        let (mut peak, mut last, mut starts) = (0, 0.0f32, 0);
+        for step in 0..240 {
+            sounds.update(&input, &|handle| mixer.alive(handle), &mut commands);
+            for command in commands.drain(..) {
+                starts += i32::from(matches!(command, Command::Start { .. }));
+                mixer.apply(command);
+            }
+            mixer.render(&mut out, 1.0);
+            let loudest = out.iter().map(|s| i32::from(*s).abs()).max().unwrap_or(0);
+            peak = peak.max(loudest);
+            if loudest > 0 {
+                last = step as f32 * TICK_FRAMES as f32 / 48_000.0;
+            }
+        }
+        assert_eq!(starts, 1);
+        assert!(peak > 1_000, "peak {peak}");
+        assert!((0.5..3.0).contains(&last), "its end at {last} s");
+        assert_eq!(sounds.camera, None);
+    }
+
+    /// The Jump Camera's landing has its layer besides, list 0's 46 to 53,
+    /// on the object's channel 2.
+    #[test]
+    fn a_landing_in_the_jump_camera_has_a_layer() {
+        let bundle = std::fs::read(format!("{DATA}/GLOBAL/InGameCommon.bun"));
+        let Ok(bundle) = bundle else {
+            return;
+        };
+        let patterns = Arc::new(Patterns::parse(&bundle));
+        let hits = |jump_camera: bool| {
+            let mut sounds = CarSounds::new(stock(), 1);
+            sounds.patterns = Some(Arc::clone(&patterns));
+            sounds.continuous = false;
+            let mut channels = crate::sound_mix::Channels::default();
+            channels.0[0] = Some(1_000 | 111 << 16);
+            channels.0[2] = Some(2_000 | 222 << 16);
+            let mut mix = CarChannels::default();
+            mix.objects[object::BOTTOM] = channels;
+            sounds.mix = Some(mix);
+            let mut out = Vec::new();
+            let mut input = Input {
+                dt: STEP_S,
+                body: BodyInput {
+                    jump_camera,
+                    ..BodyInput::default()
+                },
+                ..Input::default()
+            };
+            for _ in 0..12 {
+                sounds.update(&input, &|_| true, &mut out);
+            }
+            input.wheels = [WheelInput {
+                in_contact: true,
+                ..WheelInput::default()
+            }; 4];
+            out.clear();
+            sounds.update(&input, &|_| true, &mut out);
+            out.iter()
+                .filter_map(|command| match command {
+                    Command::Start { payload, event, .. } if *event == event::COLLISION => {
+                        Some(payload.as_slice()[4])
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<i32>>()
+        };
+        assert!(hits(false).iter().all(|&pan| pan == 111));
+        let both = hits(true);
+        assert!(both.contains(&111) && both.contains(&222), "{both:?}");
+    }
 }
 
 /// The racers' sounds (S13 step 5 Tasks 1 and 2) and the sides' surface
@@ -3829,6 +5021,7 @@ mod racer_tests {
             idle: 800.0,
             limit: 7_000.0,
             has_turbo,
+            drift: false,
         }
     }
 
@@ -3923,7 +5116,7 @@ mod racer_tests {
             in_contact: true,
             slip: 6.0,
             lateral_slip: 5.5,
-            slip_ratio: 0.2,
+            friction_use: 1.0,
         }
     }
 
@@ -3932,7 +5125,7 @@ mod racer_tests {
             in_contact: true,
             slip: 0.0,
             lateral_slip: 0.05,
-            slip_ratio: 0.0,
+            friction_use: 0.0,
         }
     }
 
@@ -3963,6 +5156,134 @@ mod racer_tests {
         sounds.update(&input, &|_| true, &mut out);
         assert_eq!(last_update(&out, left)[..3], [0, 0, 0]);
         assert!(last_update(&out, right)[0] > 0);
+    }
+
+    /// The three layers by what the tyres do (`0x46DFE0`): a gripping car
+    /// has none however fast its contacts cross the road; its tyres near
+    /// their limit in a corner give the spin's alone; wheels spinning give
+    /// the slide's with it; wheels held by the brake give the scrub's in
+    /// its place; a wheel spinning in the air gives nothing.
+    #[test]
+    fn the_skids_layers_follow_the_tyres() {
+        let values = |wheel: WheelInput, slip_angle: f32| {
+            let mut sounds = CarSounds::new(setup(false), 0);
+            sounds.world_on = false;
+            let input = Input {
+                dt: STEP_S,
+                speed: 20.0,
+                slip_angle,
+                wheels: [wheel; 4],
+                surfaces: [1; 4],
+                ..Input::default()
+            };
+            let mut out = Vec::new();
+            for _ in 0..60 {
+                sounds.update(&input, &|_| true, &mut out);
+            }
+            let v = sounds.skid_values();
+            [v[0], v[1], v[2]]
+        };
+        let gripping = WheelInput {
+            in_contact: true,
+            slip: 0.0,
+            lateral_slip: 1.5,
+            friction_use: 0.4,
+        };
+        assert_eq!(values(gripping, 0.0), [0, 0, 0]);
+        let angle = values(gripping, 0.2)[1];
+        let cornering = WheelInput {
+            friction_use: 0.95,
+            ..gripping
+        };
+        let [slide, spin, scrub] = values(cornering, 0.2);
+        assert_eq!((slide, scrub), (0, 0));
+        assert!(spin > angle, "{spin} over the angle's own {angle}");
+        let [slide, _, scrub] = values(sliding(), 0.2);
+        assert!(slide > 500, "{slide}");
+        assert_eq!(scrub, 0);
+        let locked = WheelInput {
+            slip: -20.0,
+            ..sliding()
+        };
+        let [slide, _, scrub] = values(locked, 0.2);
+        assert_eq!(slide, 0);
+        assert!(scrub > 500, "{scrub}");
+        let airborne = WheelInput {
+            in_contact: false,
+            slip: 30.0,
+            lateral_slip: 3.0,
+            friction_use: 0.0,
+        };
+        assert_eq!(values(airborne, 0.0), [0, 0, 0]);
+    }
+
+    /// A drift's skids (`0x465B90`, `0x45BD10`, `0x4609CF`): their own bank
+    /// by the car, their own tuning, and IN7 up in both the player's events.
+    #[test]
+    fn a_drifts_skids_are_its_own() {
+        let of = |sound_car: u8, drift: bool| Setup {
+            sound_car,
+            drift,
+            ..setup(false)
+        };
+        for (sound_car, drift, bank) in [
+            (0, false, "SKID_PAV_MB.abk"),
+            (9, false, "SKID_PAV2_MB.abk"),
+            (0, true, "SKIDS_DRIFT_MB.abk"),
+            (9, true, "SKIDS_DRIFT2_MB.abk"),
+        ] {
+            let setup = of(sound_car, drift);
+            assert_eq!(setup.skid_bank(), bank);
+            let mut sounds = CarSounds::new(setup, 0);
+            sounds.world_on = false;
+            let input = Input {
+                dt: STEP_S,
+                speed: 20.0,
+                slip_angle: 0.2,
+                wheels: [WheelInput {
+                    in_contact: true,
+                    ..WheelInput::default()
+                }; 4],
+                surfaces: [1; 4],
+                ..Input::default()
+            };
+            let mut out = Vec::new();
+            sounds.update(&input, &|_| true, &mut out);
+            for (handle, _, _) in started(&out, event::SKID) {
+                assert_eq!(last_update(&out, handle)[7], i32::from(drift));
+            }
+            // 0.2 radians is under both the drift rows' angles.
+            assert_eq!(sounds.skid_values()[1] == 0, drift, "{bank}");
+        }
+    }
+
+    /// The drift term by the slip angle alone (`0x46E3CE`): nothing up to
+    /// 0.1 radians, its whole share, 0.4 of 1,024, from 0.5 on the near side
+    /// and half that on the far one.
+    #[test]
+    fn a_skids_angle_rises_between_its_rows_two() {
+        let drift = |slip_angle: f32| {
+            let mut sounds = CarSounds::new(setup(false), 0);
+            sounds.world_on = false;
+            let input = Input {
+                dt: STEP_S,
+                speed: 20.0,
+                slip_angle,
+                wheels: [WheelInput {
+                    in_contact: true,
+                    ..WheelInput::default()
+                }; 4],
+                surfaces: [1; 4],
+                ..Input::default()
+            };
+            sounds.update(&input, &|_| true, &mut Vec::new());
+            let values = sounds.skid_values();
+            [values[1], values[4]]
+        };
+        assert_eq!(drift(0.09), [0, 0]);
+        assert_eq!(drift(0.3), [204, 102]);
+        assert_eq!(drift(0.5), [409, 204]);
+        assert_eq!(drift(-0.9), [204, 409]);
     }
 
     /// A racer's skids (`0x460840`, `0x460A70`, `0x460C70`): one `FX_SKID`
@@ -4040,7 +5361,7 @@ mod racer_tests {
         sounds.update(&input, &wired(), &|_| true, &mut out);
         let purge = started(&out, event::PURGE);
         assert_eq!(purge.len(), 1);
-        assert_eq!(last_update(&out, purge[0].0), [0, 0, 0, 0]);
+        assert_eq!(last_update(&out, purge[0].0), [0, 0, 0, PURGE_PITCH]);
     }
 
     /// A racer's turbo on its sound-only engine (`ai_engine_sound`), the

@@ -514,8 +514,9 @@ fn decode_p8(data: &[u8], tpk: &WorldTpk, entry: &WorldTextureEntry) -> Result<V
 
 /// The texture keyed `hash` out of the first of `packs` (whole TPK
 /// containers) that holds it, decoded.
-pub fn find_in_packs(packs: &[Vec<u8>], hash: u32) -> Option<DecodedWorldTexture> {
+pub fn find_in_packs(packs: &[impl AsRef<[u8]>], hash: u32) -> Option<DecodedWorldTexture> {
     packs.iter().find_map(|bytes| {
+        let bytes = bytes.as_ref();
         let tpk = crate::world_tpk::parse_world_tpk(bytes).ok()?;
         let entry = tpk.entry(hash)?;
         decode_world_texture(bytes, &tpk, entry).ok()
@@ -617,8 +618,12 @@ pub fn with_alpha_entry(
 /// alpha (the coronas' `HEADLIGHTFLAREOUTER` runs 0 to 200 in it), though
 /// `decode_p8_palette` opens it to 255 for the world's opaque roads, so it
 /// is read again here.
-pub fn find_premultiplied_in_packs(packs: &[Vec<u8>], hash: u32) -> Option<DecodedWorldTexture> {
+pub fn find_premultiplied_in_packs(
+    packs: &[impl AsRef<[u8]>],
+    hash: u32,
+) -> Option<DecodedWorldTexture> {
     packs.iter().find_map(|bytes| {
+        let bytes = bytes.as_ref();
         let tpk = crate::world_tpk::parse_world_tpk(bytes).ok()?;
         let entry = tpk.entry(hash)?;
         let mut texture = decode_world_texture(bytes, &tpk, entry).ok()?;
@@ -667,8 +672,9 @@ pub fn find_premultiplied_in_packs(packs: &[Vec<u8>], hash: u32) -> Option<Decod
 
 /// How the texture keyed `hash` blends, `+0x56` of its info record, out of
 /// the first of `packs` that holds it: 2 adds, 1 draws over.
-pub fn find_blend_in_packs(packs: &[Vec<u8>], hash: u32) -> Option<u8> {
+pub fn find_blend_in_packs(packs: &[impl AsRef<[u8]>], hash: u32) -> Option<u8> {
     packs.iter().find_map(|bytes| {
+        let bytes = bytes.as_ref();
         let tpk = crate::world_tpk::parse_world_tpk(bytes).ok()?;
         tpk.entry(hash).map(|entry| entry.blend)
     })

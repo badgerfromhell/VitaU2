@@ -73,9 +73,16 @@ pub enum Pass {
     /// The race intros' skinned actors (N68, item 157): their view gate,
     /// their skinning on the CPU and their draws.
     Actors,
+    /// The city's glow in the sky (item 215, `horizon_fog`): its colours
+    /// and its one draw.
+    HorizonFog,
+    /// The light trails' coronas (item 215, `light_trails`): their corners
+    /// and their depths' codes; their draws into the target are in the
+    /// bloom's time.
+    LightTrails,
 }
 
-pub const PASS_COUNT: usize = 28;
+pub const PASS_COUNT: usize = 30;
 
 impl Pass {
     pub const ALL: [Pass; PASS_COUNT] = [
@@ -107,6 +114,8 @@ impl Pass {
         Pass::Reflection,
         Pass::CarCube,
         Pass::Actors,
+        Pass::HorizonFog,
+        Pass::LightTrails,
     ];
 
     pub fn label(self) -> &'static str {
@@ -139,6 +148,8 @@ impl Pass {
             Pass::Reflection => "reflection",
             Pass::CarCube => "carcube",
             Pass::Actors => "actors",
+            Pass::HorizonFog => "horizonfog",
+            Pass::LightTrails => "trails",
         }
     }
 }
@@ -295,8 +306,119 @@ impl WorstFrame {
     }
 }
 
+/// The parts of the `stream_to_render` lap (item 62), in the order the frame
+/// comes to them: named so a run log says which one a mean or a spike is.
+pub const RENDER_STAGES: [&str; 13] = [
+    "pose", "sound", "rules", "camera", "skids", "cull", "effects", "markers", "looks", "sort",
+    "light", "car", "racers",
+];
+
+/// The parts of [`RENDER_STAGES`]' `sound`, the longest stage that never
+/// changes with the scene (1.4 to 1.5 ms in every mode, runs 0434 to 0449),
+/// in the order the frame comes to them: the engine's voice and the menus'
+/// sounds; the damage and the car's banks; the contacts; the mix maps; the
+/// reverb; the player's car; the world's placed sounds; the soundtrack; the
+/// streams, the career's lines, the rain and the send.
+pub const SOUND_PARTS: [&str; 9] = [
+    "engine", "banks", "contacts", "mix", "reverb", "car", "world", "music", "streams",
+];
+
+/// A list of parts' milliseconds ([`RENDER_STAGES`], [`SOUND_PARTS`]): each
+/// one's mean over the window, and the parts of the frame the lot took
+/// longest in. No heap in the frame.
+pub struct StageLaps<const N: usize> {
+    names: &'static [&'static str; N],
+    frames: u32,
+    us: [u64; N],
+    now: [u64; N],
+    worst: [u64; N],
+}
+
+impl<const N: usize> StageLaps<N> {
+    pub fn new(names: &'static [&'static str; N]) -> Self {
+        Self {
+            names,
+            frames: 0,
+            us: [0; N],
+            now: [0; N],
+            worst: [0; N],
+        }
+    }
+
+    /// The frame's time in stage `stage`, more than once added together.
+    pub fn add(&mut self, stage: usize, us: u64) {
+        self.now[stage] += us;
+    }
+
+    /// The frame's end: kept whole if it is the window's longest yet.
+    pub fn end_frame(&mut self) {
+        self.frames += 1;
+        for (sum, now) in self.us.iter_mut().zip(self.now) {
+            *sum += now;
+        }
+        if self.now.iter().sum::<u64>() > self.worst.iter().sum::<u64>() {
+            self.worst = self.now;
+        }
+        self.now = [0; N];
+    }
+
+    /// Each stage's mean, then the longest frame's stages of 1 ms and more.
+    pub fn line(&self) -> String {
+        let frames = f64::from(self.frames.max(1));
+        let mut line = String::new();
+        for (name, us) in self.names.iter().zip(self.us) {
+            line.push_str(&format!("{name} {:.2} ", us as f64 / frames / 1000.0));
+        }
+        line.push_str(&format!(
+            "| worst {:.1}:",
+            self.worst.iter().sum::<u64>() as f64 / 1000.0
+        ));
+        for (name, us) in self.names.iter().zip(self.worst) {
+            if us >= 1000 {
+                line.push_str(&format!(" {name}={:.1}", us as f64 / 1000.0));
+            }
+        }
+        line
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new(self.names);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// The stages' means over the window and the longest frame's own parts,
+    /// a stage marked twice in a frame counted once.
+    #[test]
+    fn the_stages_name_the_longest_frame() {
+        let mut laps = StageLaps::new(&RENDER_STAGES);
+        laps.add(1, 2_000);
+        laps.add(5, 1_000);
+        laps.add(5, 1_000);
+        laps.end_frame();
+        laps.add(1, 18_000);
+        laps.add(5, 500);
+        laps.end_frame();
+        let line = laps.line();
+        assert!(
+            line.starts_with("pose 0.00 sound 10.00 rules 0.00"),
+            "{line}"
+        );
+        assert!(line.contains(" cull 1.25 "), "{line}");
+        assert!(line.ends_with("| worst 18.5: sound=18.0"), "{line}");
+        laps.clear();
+        assert!(laps.line().ends_with("| worst 0.0:"));
+        let mut parts = StageLaps::new(&SOUND_PARTS);
+        parts.add(3, 1_500);
+        parts.end_frame();
+        assert_eq!(
+            parts.line(),
+            "engine 0.00 banks 0.00 contacts 0.00 mix 1.50 reverb 0.00 car 0.00 \
+             world 0.00 music 0.00 streams 0.00 | worst 1.5: mix=1.5"
+        );
+    }
+
     use super::*;
 
     /// The slowest frame keeps its notes, is given once over the bar, and a

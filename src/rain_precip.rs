@@ -702,17 +702,10 @@ pub fn query(
             previous = None;
             continue;
         }
-        let of_kind: Vec<usize> = (0..covers.len())
-            .filter(|&index| covers[index].kind == kind)
-            .collect();
-        let first = previous.map_or(0, |index| {
-            of_kind
-                .iter()
-                .position(|&candidate| candidate == index)
-                .map_or(0, |at| at + 1)
-        });
-        for &index in &of_kind[first..] {
-            if contains(&covers[index], point) {
+        // `previous` is of this kind here: the kinds start at its own.
+        let first = previous.map_or(0, |index| index + 1);
+        for (index, cover) in covers.iter().enumerate().skip(first) {
+            if cover.kind == kind && contains(cover, point) {
                 return Some(index);
             }
         }
@@ -731,7 +724,7 @@ pub struct Probes {
     pub ahead: [f64; 2],
     /// Each probe: the point, the mask, the cover continued from and the
     /// cover found.
-    pub trace: Vec<([f64; 2], u32, Option<usize>, Option<usize>)>,
+    pub trace: [([f64; 2], u32, Option<usize>, Option<usize>); 4],
 }
 
 /// `0x61EC48`..`0x61ED67`: the car's xy for kinds 5 then 6 (the second
@@ -752,13 +745,16 @@ pub fn cover_probes(
     ];
     let mut current: Option<usize> = None;
     let mut flags = [false; 2];
-    let mut trace = Vec::new();
-    for (which, point, mask) in [
+    let mut trace = [([0.0; 2], 0, None, None); 4];
+    for (probe, (which, point, mask)) in [
         (0usize, [p[0], p[1]], 0x20u32),
         (0, [p[0], p[1]], 0x40),
         (1, ahead, 0x20),
         (1, ahead, 0x40),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let previous = current;
         current = query(covers, point, mask, previous);
         if let Some(index) = current {
@@ -766,7 +762,7 @@ pub fn cover_probes(
                 flags[which] = true;
             }
         }
-        trace.push((point, mask, previous, current));
+        trace[probe] = (point, mask, previous, current);
     }
     Probes {
         car_cover: flags[0],
@@ -795,6 +791,17 @@ pub enum Move {
     CoverHide,
 }
 
+/// Who is told what the particles did: nobody in the game (a list each for
+/// 400 particles was most of a covered frame's rain, item 62), the tests
+/// their list.
+pub trait Told {
+    fn push(&mut self, what: Move);
+}
+
+impl Told for () {
+    fn push(&mut self, _: Move) {}
+}
+
 /// What `0x61E700`'s loop reads for one particle besides its record.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inputs {
@@ -812,17 +819,18 @@ pub struct Inputs {
 /// `0x61ED83`..`0x61F107` for one particle. `counts` is the live census
 /// (moved where a particle retypes or hides) and `desired` what the types
 /// want (equal to `counts` where the whole census agreed before the loop).
+/// Returns whether its type changed; `moves` hears the rest.
 pub fn particle(
     record: &mut Particle,
     counts: &mut [u32; TYPES],
     desired: &[u32; TYPES],
     input: &Inputs,
-) -> (Vec<Move>, bool) {
+    moves: &mut impl Told,
+) -> bool {
     let [a, b] = input.indices;
     let mut h: [[f64; 3]; 2] = record.histories.map(|p| p.map(f64::from));
     let mut kind = usize::from(record.kind);
     let status = record.status;
-    let mut moves = Vec::new();
     let mut changed = false;
     if status == 0 {
         let shear = f(input.yaw_delta) * f64::from(SHEAR);
@@ -905,7 +913,7 @@ pub fn particle(
         moves.push(Move::CoverHide);
     }
     record.histories = h.map(|p| p.map(|v| v as f32));
-    (moves, changed)
+    changed
 }
 
 /// One whole update's inputs.
@@ -921,17 +929,15 @@ pub struct FrameInputs {
 
 /// `0x61E700`'s particle loop for `precip`: the histories' roles swap, the
 /// population's equality is read once, and each of the 400 records is
-/// updated in order with its jitter slot (`index % 10`). Returns each
-/// record's moves.
-pub fn frame(precip: &mut Precip, desired: &[u32; TYPES], input: &FrameInputs) -> Vec<Vec<Move>> {
+/// updated in order with its jitter slot (`index % 10`).
+pub fn frame(precip: &mut Precip, desired: &[u32; TYPES], input: &FrameInputs) {
     precip.history_indices.reverse();
     let all_equal = precip.current == *desired;
     let mut counts = precip.current;
     let smooth = precip.wind.smooth.map(f64::from);
-    let mut trace = Vec::with_capacity(precip.records.len());
     for (i, record) in precip.records.iter_mut().enumerate() {
         let wanted = if all_equal { counts } else { *desired };
-        let (moves, _) = particle(
+        particle(
             record,
             &mut counts,
             &wanted,
@@ -946,11 +952,10 @@ pub fn frame(precip: &mut Precip, desired: &[u32; TYPES], input: &FrameInputs) -
                 car_cover: input.car_cover,
                 ahead_cover: input.ahead_cover,
             },
+            &mut (),
         );
-        trace.push(moves);
     }
     precip.current = counts;
-    trace
 }
 
 // ---- the draw ----
@@ -1217,13 +1222,13 @@ pub fn select(
     }
     let factor = f(f64::from(factor));
     let limit = (kinds.len() as f64 * factor).trunc() as i64 as u32;
-    let mut groups = Vec::new();
+    let mut groups = Vec::with_capacity(4);
     for kind in 0..4usize {
         let requested = (f64::from(current_counts[kind]) * factor).trunc() as i64 as u32;
         if requested == 0 {
             continue;
         }
-        let mut matches = Vec::new();
+        let mut matches = Vec::with_capacity((requested as usize + 1).min(kinds.len()));
         for (index, record) in kinds.iter().take(limit as usize).enumerate() {
             if usize::from(*record) != kind {
                 continue;
@@ -1327,6 +1332,12 @@ pub fn vertices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Told for Vec<Move> {
+        fn push(&mut self, what: Move) {
+            Vec::push(self, what);
+        }
+    }
 
     // ---- initialisation, the generator, the wind, the population ----
 

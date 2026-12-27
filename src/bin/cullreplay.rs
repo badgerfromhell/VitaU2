@@ -11,6 +11,11 @@
 //! frame each way, the batches each sees (the same, or the frames that
 //! differ), and the host's time. A face counts as a frame of the cube.
 //!
+//! And the passes' lists (`record_cull::ViewList`, 2026-12-26) beside the
+//! one list each pass stepped through until then: the batches read a frame
+//! each way, the host's time, and any frame whose draws or cutout order
+//! differ.
+//!
 //! Writes nothing.
 //!
 //! Usage:
@@ -36,6 +41,9 @@ mod crc32;
 mod drivable_sections;
 #[path = "../drive_backing.rs"]
 mod drive_backing;
+#[path = "../fork_join.rs"]
+#[allow(dead_code)]
+mod fork_join;
 #[path = "../original_barriers.rs"]
 mod original_barriers;
 #[path = "../race_barriers.rs"]
@@ -95,7 +103,7 @@ mod world_topology;
 #[path = "../world_tpk.rs"]
 mod world_tpk;
 
-use record_cull::{BatchShape, RecordCull};
+use record_cull::{BatchShape, Pass, RecordCull};
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
@@ -127,7 +135,110 @@ struct Batch {
 
 struct Record {
     batches: Vec<Batch>,
+    /// As the passes read them.
+    full: Vec<region_cook::RetainedBatch>,
     cull: RecordCull,
+}
+
+/// A batch of a record, by the resident records' slot and its index.
+type Entry = (usize, usize);
+
+/// A frame's draws, a list a pass, the cutouts far to near.
+type Drawn = [Vec<Entry>; 4];
+
+/// The one list's passes as they were: the backdrop's two sweeps, the opaque
+/// and the added pass each stepping over the others' batches, the cutouts
+/// gathered, measured and sorted, and the log's triangles summed. What they
+/// drew, and how many batches they read.
+fn one_list(records: &[&Record], visible: &[Vec<usize>], eye: [f32; 3]) -> (Drawn, usize) {
+    let mut drawn = Drawn::default();
+    let mut read = 0usize;
+    for (pass, sweeps) in [(Pass::Backdrop, 2), (Pass::Opaque, 1), (Pass::Blend, 1)] {
+        for sweep in 0..sweeps {
+            for (slot, list) in visible.iter().enumerate() {
+                for &index in list {
+                    let Some(batch) = records[slot].full.get(index) else {
+                        continue;
+                    };
+                    read += 1;
+                    if Pass::of(batch.backdrop, batch.alpha_mode) == pass && sweep == 0 {
+                        drawn[pass as usize].push((slot, index));
+                    }
+                }
+            }
+        }
+    }
+    let mut order = Vec::new();
+    for (slot, list) in visible.iter().enumerate() {
+        read += list.len();
+        order.extend(list.iter().copied().filter_map(|index| {
+            let cutout = world_semantics::WorldAlphaMode::Cutout as u8;
+            (records[slot].full[index].alpha_mode == cutout).then_some((slot, index))
+        }));
+    }
+    read += order.len();
+    let mut keys: Vec<(f32, Entry)> = order
+        .iter()
+        .map(|&(slot, index)| {
+            let center = records[slot].full[index].center;
+            let offset = [center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]];
+            (
+                offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2],
+                (slot, index),
+            )
+        })
+        .collect();
+    keys.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    // The cutout pass refused a backdrop's.
+    drawn[Pass::Cutout as usize].extend(
+        keys.iter()
+            .map(|&(_, entry)| entry)
+            .filter(|&(slot, index)| !records[slot].full[index].backdrop),
+    );
+    let triangles: usize = visible
+        .iter()
+        .enumerate()
+        .flat_map(|(slot, list)| {
+            list.iter()
+                .map(move |&i| records[slot].full[i].triangle_count)
+        })
+        .sum();
+    read += visible.iter().map(Vec::len).sum::<usize>();
+    std::hint::black_box(triangles);
+    (drawn, read)
+}
+
+/// The same from the lists by pass.
+fn by_pass(records: &[&Record], lists: &[record_cull::ViewList]) -> (Drawn, usize) {
+    let mut drawn = Drawn::default();
+    let mut read = 0usize;
+    for (pass, sweeps) in [(Pass::Backdrop, 2), (Pass::Opaque, 1), (Pass::Blend, 1)] {
+        for sweep in 0..sweeps {
+            for (slot, list) in lists.iter().enumerate() {
+                let list = match pass {
+                    Pass::Backdrop => &list.backdrop,
+                    Pass::Opaque => &list.opaque,
+                    _ => &list.blend,
+                };
+                for &index in list {
+                    let Some(batch) = records[slot].full.get(index) else {
+                        continue;
+                    };
+                    read += 1;
+                    if Pass::of(batch.backdrop, batch.alpha_mode) == pass && sweep == 0 {
+                        drawn[pass as usize].push((slot, index));
+                    }
+                }
+            }
+        }
+    }
+    let mut keys: Vec<(f32, Entry)> = Vec::new();
+    for (slot, list) in lists.iter().enumerate() {
+        keys.extend(list.cutouts.iter().map(|&(d, index)| (d, (slot, index))));
+    }
+    record_cull::far_first(&mut keys);
+    drawn[Pass::Cutout as usize].extend(keys.iter().map(|&(_, entry)| entry));
+    (drawn, read)
 }
 
 struct Sample {
@@ -377,6 +488,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     center: batch.center,
                     radius: batch.radius,
                     backdrop: batch.backdrop,
+                    alpha_mode: batch.alpha_mode,
                     anim_part: batch.anim_part.is_some(),
                     prop: batch.prop,
                     section: batch.section,
@@ -384,10 +496,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     lod: batch.lod,
                     cube_hidden: batch.cube_hidden,
                 }));
-                cooked
-                    .lock()
-                    .unwrap()
-                    .insert(record, Record { batches, cull });
+                cooked.lock().unwrap().insert(
+                    record,
+                    Record {
+                        batches,
+                        full: prepared.batches,
+                        cull,
+                    },
+                );
             });
         }
     });
@@ -426,6 +542,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut main_view = Tally::default();
     let mut cube = Tally::default();
     let mut resident_sum = 0usize;
+    // The main view's lists (`RecordCull::view`) made in order and on the
+    // pool, as the runtime makes them: their time and any that differ.
+    let pool = fork_join::ForkJoin::new(2, 128 * 1024, std::sync::Arc::new(|_| {}));
+    let (mut in_order, mut on_pool) = (Duration::ZERO, Duration::ZERO);
+    let mut lists_differ = 0usize;
+    let mut kept: Vec<Mutex<record_cull::ViewList>> = Vec::new();
+    let mut plain: Vec<record_cull::ViewList> = Vec::new();
+    // The passes: the batches read each way, the time, the frames and the
+    // draws, and the frames that differ.
+    let (mut one_read, mut pass_read) = (0usize, 0usize);
+    let (mut one_time, mut pass_time) = (Duration::ZERO, Duration::ZERO);
+    let (mut draws, mut passes_differ, mut ties) = (0usize, 0usize, 0usize);
     let mut counter = 0u32;
     for event in &events {
         match event {
@@ -505,6 +633,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 main_view.mismatched += usize::from(seen != old_seen);
                 main_view.frames += 1;
 
+                let view = |slot: usize, out: &mut record_cull::ViewList| {
+                    resident_records[slot].cull.view(
+                        world_high,
+                        false,
+                        (&cone, &cone),
+                        |_| record_cull::PropShown::Standing,
+                        |_| false,
+                        |_| false,
+                        out,
+                    )
+                };
+                let count = resident_records.len();
+                kept.resize_with(kept.len().max(count), Mutex::default);
+                plain.resize_with(plain.len().max(count), Default::default);
+                let started = Instant::now();
+                (0..count).for_each(|slot| view(slot, &mut plain[slot]));
+                in_order += started.elapsed();
+                let started = Instant::now();
+                pool.run(count, &|slot| view(slot, &mut kept[slot].lock().unwrap()));
+                on_pool += started.elapsed();
+                lists_differ += (0..count)
+                    .filter(|&slot| *kept[slot].lock().unwrap() != plain[slot])
+                    .count();
+
+                // The passes over one list, the same batches in their order.
+                let one: Vec<Vec<usize>> = plain[..count]
+                    .iter()
+                    .map(|list| {
+                        let mut all: Vec<usize> = [&list.backdrop, &list.opaque, &list.blend]
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .chain(list.cutouts.iter().map(|&(_, index)| index))
+                            .collect();
+                        all.sort_unstable();
+                        all
+                    })
+                    .collect();
+                let started = Instant::now();
+                let (old, read) = one_list(&resident_records, &one, camera.eye);
+                one_time += started.elapsed();
+                one_read += read;
+                let started = Instant::now();
+                let (new, read) = by_pass(&resident_records, &plain[..count]);
+                pass_time += started.elapsed();
+                pass_read += read;
+                draws += new.iter().map(Vec::len).sum::<usize>();
+                passes_differ += usize::from(old != new);
+                ties += new[Pass::Cutout as usize]
+                    .windows(2)
+                    .filter(|pair| {
+                        let center =
+                            |(slot, index): Entry| resident_records[slot].full[index].center;
+                        center(pair[0]) == center(pair[1])
+                    })
+                    .count();
+
                 // The cube: this frame's faces out of the car's position,
                 // turned with the view.
                 let axes =
@@ -574,6 +759,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         resident_sum as f64 / main_view.frames.max(1) as f64
     );
     main_view.print("main view");
+    let us = |time: Duration| time.as_secs_f64() * 1e6 / main_view.frames.max(1) as f64;
+    println!(
+        "main view's lists: {:.1} us a frame in order, {:.1} us on two helpers ({} of them run there), {lists_differ} lists differ",
+        us(in_order),
+        us(on_pool),
+        pool.take_helped(),
+    );
+    let frames = main_view.frames.max(1) as f64;
+    println!(
+        "the passes: {:.0} draws a frame; batches read a frame {:.0} over one list, {:.0} by pass; host {:.1} -> {:.1} us a frame; {passes_differ} frames differ; {ties} cutouts at the centre of the one before",
+        draws as f64 / frames,
+        one_read as f64 / frames,
+        pass_read as f64 / frames,
+        us(one_time),
+        us(pass_time),
+    );
     cube.print(&format!("cube quality {quality}, a face each"));
     Ok(())
 }

@@ -289,11 +289,12 @@ fn u16_be(bytes: &[u8], at: usize) -> Option<usize> {
 
 /// A mono stream's `SCDl` blocks from `size`, the end of its `PT` header,
 /// decoded to `count` samples (the `0x85` tag; 0 takes every block's).
+/// They go into `samples`, which the caller reserved, so that a heap without
+/// the room is refused there.
 /// `None` for an unknown block, a short block, a patch past its frame or a
 /// lag before the codebook.
-pub fn decode(bytes: &[u8], size: usize, count: usize) -> Option<Vec<i16>> {
+pub fn decode(bytes: &[u8], size: usize, count: usize, mut samples: Vec<i16>) -> Option<Vec<i16>> {
     let mut decoder = Decoder::new();
-    let mut samples = Vec::with_capacity(count);
     let mut block = size;
     let mut first = true;
     loop {
@@ -334,6 +335,7 @@ pub fn decode(bytes: &[u8], size: usize, count: usize) -> Option<Vec<i16>> {
                 pending = bytes.get(q) == Some(&0xEE);
                 bits = Bits::new(bytes, q + 1);
                 let take = FRAME.min(wanted - done);
+                samples.try_reserve(take).ok()?;
                 samples.extend(
                     frame[..take]
                         .iter()

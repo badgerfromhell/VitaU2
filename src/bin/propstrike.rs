@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if step < 120 {
                     car.centre[0] += car.velocity[0] / 120.0;
                     car.centre[1] += car.velocity[1] / 120.0;
-                    let response = world.strike(&car);
+                    let response = world.strike_over(&car, 0.0, false);
                     car.velocity[0] += response.delta_velocity[0];
                     car.velocity[1] += response.delta_velocity[1];
                     car.centre[0] += response.push[0];

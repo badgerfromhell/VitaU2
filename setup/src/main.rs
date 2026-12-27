@@ -136,6 +136,10 @@ mod route_network;
 #[cfg(not(test))]
 #[allow(dead_code)]
 mod scenery_groups;
+#[path = "../../src/scenery_woosh.rs"]
+#[cfg(not(test))]
+#[allow(dead_code)]
+mod scenery_woosh;
 #[path = "../../src/sky.rs"]
 #[cfg(not(test))]
 #[allow(dead_code)]

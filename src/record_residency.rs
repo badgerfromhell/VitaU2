@@ -1,6 +1,5 @@
-//! Bringing cooked records into the resident set: the load, and the merge
-//! of every resident record's physics into the one snapshot the contact
-//! code reads.
+//! Bringing cooked records into the resident set: the load, and the world
+//! the contact code reads, a list of the resident records' own physics.
 //!
 //! A load asks for a record's physics, its visuals, or both. The cooked
 //! file is read section by section, so a physics-only load is a couple of
@@ -9,17 +8,17 @@
 //! result is offered to a writer so the next visit is a read; whether that
 //! write happens is the caller's (and the player's) choice.
 //!
-//! Physics is merged rather than queried per record so that the wheel and
-//! chassis contact code, which takes one triangle list and two grids, does
-//! not change. The merge is a concatenation and two grid builds, done off
-//! the main thread, and the main thread swaps the three values in one go.
+//! The wheel and chassis contact code takes one triangle list and three
+//! grids; the merged world answers as those over the resident records'
+//! own ([`MergedPhysics`]).
 
 use crate::collision_source::CollisionSourceNames;
 use crate::record_cook::{self, CookedBy, CookedRecord, Wants};
-use crate::region_cook::PrepareInputs;
-use crate::region_geometry::{CollisionGrid, DriveSurfaceGrid, PhysicsTri};
+use crate::region_cook::{self, PrepareInputs};
+use crate::region_geometry::{
+    CollisionGrid, DriveSurfaceGrid, List, PhysicsTri, RecordIndex, SurfaceGrid, Triangles,
+};
 use crate::world_texture_decode::DecodedWorldTexture;
-use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
@@ -42,7 +41,10 @@ pub struct LoadRequest {
 
 /// A record loaded and ready for the main thread.
 pub struct LoadedRecord {
+    /// The record but for its physics, which is in `physics`.
     pub cooked: CookedRecord,
+    /// Its collision, indexed, when physics was wanted.
+    pub physics: Option<Arc<RecordPhysics>>,
     /// One per texture slot when visuals were wanted, resolved from the
     /// resident packs or the file; empty otherwise.
     pub textures: Vec<Option<DecodedWorldTexture>>,
@@ -50,6 +52,8 @@ pub struct LoadedRecord {
     pub source: LoadSource,
     pub read_millis: u64,
     pub cook_millis: u64,
+    /// Its physics' index (`RecordPhysics::new`).
+    pub index_millis: u64,
     pub total_millis: u64,
     /// Whether the writer accepted the freshly cooked bytes.
     pub written: bool,
@@ -103,7 +107,13 @@ fn read_cooked<'b>(
 
 /// Everything a load needs beyond the request.
 pub struct Loader<'a> {
+    /// `auxiliary_tpk_bytes` whole, or, with `banks_whole` false, the
+    /// texture banks alone (`region_cook::AuxiliaryBanks`): a cooked
+    /// record's load reads no other.
     pub inputs: PrepareInputs<'a>,
+    /// False, a record that has to be cooked after all (its file gone or
+    /// stale) reads the banks for its cook and lets them go.
+    pub banks_whole: bool,
     pub fingerprint: u64,
     pub cache_directory: &'a str,
     pub cooked_by: CookedBy,
@@ -174,7 +184,20 @@ impl Loader<'_> {
             Some((cooked, bytes)) => (cooked, LoadSource::Cooked, 0, false, bytes),
             None => {
                 let cook_started = Instant::now();
-                let cooked = record_cook::cook_any(&self.inputs, request.record, self.cooked_by)?;
+                let whole = if self.banks_whole {
+                    Vec::new()
+                } else {
+                    region_cook::read_auxiliary_banks(
+                        self.inputs.directory,
+                        self.inputs.stream_path,
+                    )?
+                };
+                let banks = whole.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                let mut inputs = self.inputs;
+                if !self.banks_whole {
+                    inputs.auxiliary_tpk_bytes = &banks;
+                }
+                let cooked = record_cook::cook_any(&inputs, request.record, self.cooked_by)?;
                 let cook_millis = cook_started.elapsed().as_millis() as u64;
                 let bytes = record_cook::encode_record(&cooked, self.fingerprint)?;
                 let file_bytes = bytes.len();
@@ -204,13 +227,29 @@ impl Loader<'_> {
             Vec::new()
         };
 
+        let index_started = Instant::now();
+        let physics = if request.wants.physics {
+            Some(Arc::new(
+                RecordPhysics::new(
+                    std::mem::take(&mut cooked.physics),
+                    std::mem::take(&mut cooked.names),
+                )
+                .map_err(|error| format!("record {}: {error}", request.record))?,
+            ))
+        } else {
+            None
+        };
+        let index_millis = index_started.elapsed().as_millis() as u64;
+
         Ok(LoadedRecord {
             cooked,
+            physics,
             textures,
             wants: request.wants,
             source,
             read_millis,
             cook_millis,
+            index_millis,
             total_millis: started.elapsed().as_millis() as u64,
             written,
             file_bytes,
@@ -219,484 +258,293 @@ impl Loader<'_> {
     }
 }
 
+/// One record's collision as it stays resident: its triangles, their names
+/// and where they are ([`RecordIndex`]), made once on the loader's thread
+/// and only read after. The world the contact code reads
+/// ([`MergedPhysics`]) holds these and no copy of them.
+pub struct RecordPhysics {
+    pub triangles: Vec<PhysicsTri>,
+    pub names: CollisionSourceNames,
+    pub index: Arc<RecordIndex>,
+    /// How many of its triangles are the original's collision.
+    pub original: usize,
+}
+
+impl RecordPhysics {
+    /// `triangles` indexed, or why the heap refused the index.
+    pub fn new(
+        mut triangles: Vec<PhysicsTri>,
+        names: CollisionSourceNames,
+    ) -> Result<Self, String> {
+        if triangles.len() > RECORD_TRIANGLES {
+            return Err(format!(
+                "a record of {} physics triangles, {RECORD_TRIANGLES} at most",
+                triangles.len()
+            ));
+        }
+        // The barriers of the races not run are out of the list by now
+        // (`record_cook::keep_barriers`); their room goes back too.
+        triangles.shrink_to_fit();
+        Ok(Self {
+            index: Arc::new(RecordIndex::build(&triangles)?),
+            original: triangles
+                .iter()
+                .filter(|triangle| triangle.original_collision)
+                .count(),
+            triangles,
+            names,
+        })
+    }
+
+    /// The heap its triangles and their index hold.
+    pub fn bytes(&self) -> usize {
+        self.triangles.capacity() * std::mem::size_of::<PhysicsTri>() + self.index.bytes()
+    }
+}
+
 /// One resident record's contribution to the merged physics.
 #[derive(Clone)]
 pub struct PhysicsPart {
     pub record: usize,
-    pub triangles: Arc<Vec<PhysicsTri>>,
-    pub names: Arc<CollisionSourceNames>,
+    pub physics: Arc<RecordPhysics>,
 }
 
-/// Triangle slots each of the two merge buffers is given when it is made.
-///
-/// The merged array is the largest single block the runtime asks the heap
-/// for, and run 0039 lost 21 merges in a row at 140 to 170 km/h because a
-/// block that size could not be found: 392 KB more on an array of 102,000
-/// triangles meant a fresh 6.5 MB contiguous block, and the rebuild behind it
-/// freed the array and asked for 6.1 MB. Both buffers are made at this size
-/// while the heap is still unbroken, and rebuilds reuse the block they have.
-/// Run 0039's merged arrays ran 95,000 to 128,000 triangles through the
-/// failures and peaked at 202,295; above this they still grow, exactly.
-///
-/// *Raised 2026-09-29*: runs 0051 to 0059 peaked at 149,000 to 182,000
-/// triangles, holes included, so the arrays outgrew 128,000 in every long
-/// run, and each growth asked for a fresh block of the whole array and
-/// freed the old one into the heap's middle. Run 0058 lost five merges at
-/// 1,800 s asking for 8.3 MB with 23 MB free in 5,246 pieces, and every car
-/// switch after them. At this size the arrays do not grow in any run
-/// logged; each buffer is 13.6 MB, made at boot.
-///
-/// *Raised 2026-10-31*: v74's and v75's runs peaked at 210,256 to 226,620
-/// triangles (runs 0204, 0212, 0220, 0224), past 200,000, and run 0224 lost
-/// three merges at 155 s asking for 11.9 MB with 22 MB free in 4,702
-/// pieces, then ran out of memory entering a shop at 544 s (its core dump:
-/// `rust_oom` under `ShopSet::parse`). At 240,000 each buffer is 16.3 MB
-/// with its normals, made at boot.
-pub const MERGE_CAPACITY: usize = 240_000;
+/// The triangles one record may hold: the world numbers a record's from a
+/// multiple of this on, so a triangle's number is its record's place and its
+/// own within it. The Vita's 32-bit numbers leave 4,096 places; Bayview's
+/// records run to some 20,000 triangles, two dozen of them resident.
+pub const RECORD_TRIANGLES: usize = 1 << 20;
 
-/// The snapshot the contact code reads.
+/// A triangle that is part of nothing, for a number no resident record has.
+static INERT: PhysicsTri = PhysicsTri::inert();
+
+/// The resident records' triangles by the numbers the grids give them: each
+/// record's own list, at a place it keeps for as long as it is resident.
 ///
-/// Built whole by [`merge_physics`] and then brought forward by
-/// [`MergedPhysics::update`], which touches only the records that changed.
+/// Until 2026-12-26 they were copied end to end into one array, twice, in
+/// two blocks of 14 MB made at the start and as large again whenever a run
+/// outgrew them (item 193).
+#[derive(Default)]
+pub struct ResidentTriangles {
+    places: Vec<Option<Place>>,
+}
+
+struct Place {
+    record: usize,
+    physics: Arc<RecordPhysics>,
+    /// `physics.index`, or one made after it over the ground
+    /// `region_geometry::set_original_ground` chose since.
+    index: Arc<RecordIndex>,
+}
+
+impl ResidentTriangles {
+    /// How many triangles are resident.
+    pub fn len(&self) -> usize {
+        self.places()
+            .map(|(_, place)| place.triangles().len())
+            .sum()
+    }
+
+    /// Every resident triangle.
+    pub fn iter(&self) -> impl Iterator<Item = &PhysicsTri> {
+        self.places().flat_map(|(_, place)| place.triangles())
+    }
+
+    /// Every resident record's place with its first triangle's number.
+    fn places(&self) -> impl Iterator<Item = (usize, &Place)> {
+        self.places
+            .iter()
+            .enumerate()
+            .filter_map(|(at, place)| Some((at * RECORD_TRIANGLES, place.as_ref()?)))
+    }
+}
+
+impl Place {
+    fn triangles(&self) -> &[PhysicsTri] {
+        &self.physics.triangles
+    }
+}
+
+impl Triangles for ResidentTriangles {
+    fn get(&self, index: usize) -> Option<&PhysicsTri> {
+        self.places
+            .get(index / RECORD_TRIANGLES)?
+            .as_ref()?
+            .physics
+            .triangles
+            .get(index % RECORD_TRIANGLES)
+    }
+}
+
+impl std::ops::Index<usize> for ResidentTriangles {
+    type Output = PhysicsTri;
+
+    /// A number whose record has left, which a contact's history can still
+    /// hold for a step, is a triangle nothing touches, never a panic.
+    fn index(&self, index: usize) -> &PhysicsTri {
+        Triangles::get(self, index).unwrap_or(&INERT)
+    }
+}
+
+/// The names of the resident records' collision sources, each record's own
+/// table asked in turn.
+#[derive(Default)]
+pub struct ResidentNames {
+    records: Vec<Arc<RecordPhysics>>,
+}
+
+impl ResidentNames {
+    /// The name for `hash` as the first record that has it gives it, or
+    /// `"unnamed"` ([`CollisionSourceNames::lookup`]).
+    pub fn lookup(&self, hash: u32) -> &str {
+        self.records
+            .iter()
+            .find_map(|record| record.names.find(hash))
+            .unwrap_or(CollisionSourceNames::UNNAMED)
+    }
+}
+
+/// The world the contact code reads: every resident record's collision.
+///
+/// [`MergedPhysics::update`] brings it to the resident set. It copies no
+/// triangle and visits no cell: a record's triangles and their index are
+/// made with it when it is loaded, and the world is the list of them, so a
+/// record is under the wheels on the frame it arrives and out of the heap on
+/// the frame it leaves. Until 2026-12-26 the world was one array and three
+/// grids built from the records on the loader's thread, two of each in turn:
+/// 90 to 110 ms a record in or out on the device, 10 to 18% of a drive (runs
+/// 0434 to 0449), and 38 MB of the heap.
 #[derive(Default)]
 pub struct MergedPhysics {
     pub records: Vec<usize>,
-    pub triangles: Vec<PhysicsTri>,
-    pub names: CollisionSourceNames,
+    pub triangles: ResidentTriangles,
+    pub names: ResidentNames,
     pub drive_surface_grid: DriveSurfaceGrid,
     pub collision_grid: CollisionGrid,
     /// The original collision's ground, where a wheel reads its surface
     /// (`car_surface`, item 66).
-    pub surface_grid: crate::region_geometry::SurfaceGrid,
+    pub surface_grid: SurfaceGrid,
     pub original_collision_triangles: usize,
-    pub merge_millis: u64,
-    /// How many records were added or evicted by the last `update`. Zero after
-    /// a full build, and what the run log reports so a merge that did nothing
-    /// is distinguishable from one that rebuilt the world.
+    /// How many records were added or evicted by the last `update`.
     pub changed_records: usize,
-    /// How many times the array has been compacted, cumulative.
-    pub compactions: usize,
-    /// How many of those compactions were forced by a failed reserve rather
-    /// than by waste, cumulative. Each is a merge run 0035 would have lost.
-    pub reserve_fallbacks: usize,
-    /// Which record owns which slice of `triangles`, and the holes between.
-    /// Holes are kept coalesced and never touch the end of the array.
-    spans: Vec<Span>,
-    holes: Vec<Hole>,
-    /// Makes the next append fail as a real reserve would, so the fallback
-    /// can be tested without exhausting the host's memory.
-    #[cfg(test)]
-    fail_appends: bool,
-    /// Makes a full build fail the same way.
-    #[cfg(test)]
-    fail_builds: bool,
-}
-
-/// One resident record's slice of the merged triangle array.
-///
-/// The slice is **stable**: a record keeps its span for as long as it is
-/// resident, so every index in both grids stays valid while its neighbours
-/// come and go. That is the whole of what makes the merge incremental.
-#[derive(Clone)]
-struct Span {
-    record: usize,
-    start: usize,
-    len: usize,
-    /// The exact allocation this span was filled from. A record reloaded with
-    /// fresh triangles is a different `Arc`, and comparing pointers catches
-    /// that without comparing 7,000 triangles.
-    source: Arc<Vec<PhysicsTri>>,
-}
-
-/// A hole left by an evicted record, available to the next one that fits.
-#[derive(Clone, Copy)]
-struct Hole {
-    start: usize,
-    len: usize,
+    /// The evicted of them: with none, every number a caller keeps from
+    /// before is the same triangle still.
+    pub evicted_records: usize,
 }
 
 impl MergedPhysics {
-    /// Brings the world up to date with `parts`, touching only the records
-    /// that changed.
+    /// Brings the world to `parts`. A record that stays keeps its place, so
+    /// its triangles keep their numbers; one loaded again is another
+    /// `Arc`, and takes a new place's.
     ///
-    /// The diff is taken against the world's own `spans`, so a world that is
-    /// several updates stale simply has more to do, and an empty one does a
-    /// full build. That is what lets the main thread and the worker pass two
-    /// buffers back and forth without either keeping a change log.
+    /// It fails, changing nothing, only where a record's ground has to be
+    /// indexed again ([`RecordIndex::is_current`]) and the heap refuses it.
     pub fn update(&mut self, parts: &[PhysicsPart]) -> Result<(), String> {
-        let started = Instant::now();
-
-        // An empty world, new or cleared after a failure, is a full build:
-        // one reserve for the whole set, inside the block it already has,
-        // rather than a record at a time with the array growing under each.
-        if self.spans.is_empty() {
-            self.clear();
-            self.build_into(parts)?;
-            self.merge_millis = started.elapsed().as_millis() as u64;
-            self.changed_records = parts.len();
-            return Ok(());
-        }
-
-        // Evict first, so the holes are available to the inserts below.
-        let mut evicted = 0usize;
-        let mut kept = Vec::<Span>::with_capacity(self.spans.len());
-        for span in std::mem::take(&mut self.spans) {
-            let still_wanted = parts.iter().any(|part| {
-                part.record == span.record && Arc::ptr_eq(&part.triangles, &span.source)
-            });
-            if still_wanted {
-                kept.push(span);
-                continue;
-            }
-            self.remove_span(&span);
-            self.release(span.start, span.len);
-            evicted += 1;
-        }
-        self.spans = kept;
-
-        let mut added = 0usize;
-        for part in parts {
-            if self.spans.iter().any(|span| {
-                span.record == part.record && Arc::ptr_eq(&part.triangles, &span.source)
-            }) {
-                continue;
-            }
-            if let Err(error) = self.insert_part(part) {
-                // Growing the array wants one contiguous block the size of
-                // the whole array, holes included: run 0035's failure asked
-                // for 14,410 more triangles on top of 148,802, with 34,954 of
-                // those holes. A rebuild wants only the live triangles, and
-                // it rebuilds inside the block this world already holds, so
-                // it asks the heap for nothing when the holes were what the
-                // growth was for. Until 2026-09-24 it freed that block first
-                // and asked for a new one, which is what failed 21 times in
-                // run 0039. Only if the live set outgrows the block is the
-                // merge lost.
-                self.compact(parts)
-                    .map_err(|rebuild| format!("{error}; rebuild after it: {rebuild}"))?;
-                self.merge_millis = started.elapsed().as_millis() as u64;
-                // A rebuild touched every record.
-                self.changed_records = parts.len();
-                self.reserve_fallbacks += 1;
-                return Ok(());
-            }
-            added += 1;
-        }
-
-        // The name table is a few hundred entries and rebuilding it is cheap
-        // beside either grid, so it is not worth an incremental path.
-        let mut entries = BTreeMap::<u32, String>::new();
-        for part in parts {
-            for (hash, name) in &part.names.entries {
-                entries.entry(*hash).or_insert_with(|| name.clone());
-            }
-        }
-        self.names = CollisionSourceNames {
-            entries: entries.into_iter().collect(),
-            ..CollisionSourceNames::default()
+        let same = |place: &Place, part: &PhysicsPart| {
+            place.record == part.record && Arc::ptr_eq(&place.physics, &part.physics)
         };
-        self.names.sort_for_lookup();
-
-        self.records = parts.iter().map(|part| part.record).collect();
-        self.merge_millis = started.elapsed().as_millis() as u64;
-        self.changed_records = added + evicted;
-
-        // Holes are only reused by a record that fits, so a long session of
-        // shrinking records would leave the array mostly empty. Compacting
-        // past half waste keeps that bounded; it is a full rebuild, and at
-        // roughly one in a hundred updates it costs nothing on average.
-        if self.wasted() * 2 > self.triangles.len() {
-            self.compact(parts)?;
+        let mut added = Vec::with_capacity(parts.len());
+        for part in parts {
+            if !self.triangles.places().any(|(_, place)| same(place, part)) {
+                added.push(Place {
+                    record: part.record,
+                    index: current(&part.physics.index, &part.physics.triangles)?,
+                    physics: Arc::clone(&part.physics),
+                });
+            }
         }
+        self.evicted_records = 0;
+        for held in &mut self.triangles.places {
+            if held
+                .as_ref()
+                .is_some_and(|place| !parts.iter().any(|part| same(place, part)))
+            {
+                *held = None;
+                self.evicted_records += 1;
+            }
+        }
+        self.changed_records = added.len() + self.evicted_records;
+        for place in added {
+            match self.triangles.places.iter_mut().find(|held| held.is_none()) {
+                Some(free) => *free = Some(place),
+                None => self.triangles.places.push(Some(place)),
+            }
+        }
+        self.records.clear();
+        self.records.extend(parts.iter().map(|part| part.record));
+        self.names.records.clear();
+        self.names
+            .records
+            .extend(parts.iter().map(|part| Arc::clone(&part.physics)));
+        self.original_collision_triangles = parts.iter().map(|part| part.physics.original).sum();
+        self.list();
         Ok(())
     }
 
-    /// The slice of `triangles` a resident record owns; `None` when it is not
+    /// The grids over the places held, in their order: a query's triangles
+    /// come sorted by their numbers.
+    fn list(&mut self) {
+        let Self {
+            triangles,
+            drive_surface_grid: drive,
+            collision_grid: walls,
+            surface_grid: surface,
+            ..
+        } = self;
+        for (cells, list) in [
+            (&mut drive.records, List::Ground),
+            (&mut walls.records, List::Walls),
+            (&mut walls.original.records, List::OriginalWalls),
+            (&mut surface.records, List::Surface),
+        ] {
+            cells.clear();
+            for (base, place) in triangles.places() {
+                cells.push(base, &place.index, list);
+            }
+        }
+        drive.triangle_count = drive.records.count();
+        walls.triangle_count = walls.records.count();
+    }
+
+    /// The numbers of a resident record's triangles; `None` when it is not
     /// resident (item 153: a wheel's ground is searched in one section's).
     pub fn span_of(&self, record: usize) -> Option<std::ops::Range<usize>> {
-        self.spans
-            .iter()
-            .find(|span| span.record == record)
-            .map(|span| span.start..span.start + span.len)
-    }
-
-    /// Triangle slots held by evicted records and not yet reused. Reported so
-    /// a run log can say whether the array is fragmenting.
-    pub fn hole_triangles(&self) -> usize {
-        self.holes.iter().map(|hole| hole.len).sum()
-    }
-
-    fn wasted(&self) -> usize {
-        self.hole_triangles()
-    }
-
-    /// Returns `len` slots at `start` to the free list.
-    ///
-    /// A freed span that touches a hole joins it, so two small evictions side
-    /// by side can take a record neither could alone; and a hole that reaches
-    /// the end of the array is cut off rather than kept, so the array only
-    /// ever holds what something still owns up to its last live slot. Without
-    /// either, run 0035's arrays ran at up to twice their live triangles.
-    fn release(&mut self, start: usize, len: usize) {
-        if len == 0 {
-            return;
-        }
-        let mut hole = Hole { start, len };
-        self.holes.retain(|other| {
-            if other.start + other.len == hole.start {
-                hole = Hole {
-                    start: other.start,
-                    len: other.len + hole.len,
-                };
-                false
-            } else if hole.start + hole.len == other.start {
-                hole.len += other.len;
-                false
-            } else {
-                true
-            }
-        });
-        if hole.start + hole.len == self.triangles.len() {
-            // Only this buffer's contact code could name these slots, and it
-            // is not the one being read: the main thread reads the other
-            // buffer and forgets its contact history on every swap.
-            self.triangles.truncate(hole.start);
-            self.drive_surface_grid.normals.truncate(hole.start);
-        } else {
-            self.holes.push(hole);
-        }
+        self.triangles
+            .places()
+            .find(|(_, place)| place.record == record)
+            .map(|(base, place)| base..base + place.triangles().len())
     }
 
     /// The drive grid again over the triangles held, after the ground's
     /// source changed (`region_geometry::set_original_ground`, item 132).
-    pub fn rebuild_drive_grid(&mut self) {
-        self.drive_surface_grid.clear();
-        self.drive_surface_grid
-            .normals
-            .resize(self.triangles.len(), [0.0, 0.0, 1.0]);
-        for (index, triangle) in self.triangles.iter().enumerate() {
-            self.drive_surface_grid.insert(index, triangle);
+    pub fn rebuild_drive_grid(&mut self) -> Result<(), String> {
+        for place in self.triangles.places.iter_mut().flatten() {
+            place.index = current(&place.index, &place.physics.triangles)?;
         }
-    }
-
-    /// Takes every index of `span` out of both grids and blanks its slots.
-    ///
-    /// Blanking matters: a wheel-contact history entry can still name a
-    /// triangle in a freed span, and an inert triangle is ignored where a
-    /// stale one would be contacted.
-    fn remove_span(&mut self, span: &Span) {
-        let end = (span.start + span.len).min(self.triangles.len());
-        let range = span.start.min(end)..end;
-        self.drive_surface_grid
-            .remove_range(range.clone(), &self.triangles);
-        self.collision_grid
-            .remove_range(range.clone(), &self.triangles);
-        self.surface_grid
-            .remove_range(range.clone(), &self.triangles);
-        for index in range {
-            if self.triangles[index].original_collision {
-                self.original_collision_triangles =
-                    self.original_collision_triangles.saturating_sub(1);
-            }
-            self.triangles[index] = PhysicsTri::inert();
-        }
-    }
-
-    fn insert_part(&mut self, part: &PhysicsPart) -> Result<(), String> {
-        let len = part.triangles.len();
-        let start = match self
-            .holes
-            .iter()
-            .enumerate()
-            .filter(|(_, hole)| hole.len >= len)
-            .min_by_key(|(_, hole)| hole.len)
-        {
-            Some((at, hole)) => {
-                let start = hole.start;
-                let remainder = hole.len - len;
-                if remainder == 0 {
-                    self.holes.remove(at);
-                } else {
-                    self.holes[at] = Hole {
-                        start: start + len,
-                        len: remainder,
-                    };
-                }
-                start
-            }
-            None => {
-                let start = self.triangles.len();
-                #[cfg(test)]
-                if self.fail_appends {
-                    return Err("physics merge reserve failed (injected)".to_string());
-                }
-                // Exact, not amortised: doubling a 150,000-triangle array asks
-                // the heap for 16 MB in one piece to add 800 KB, and on the
-                // Vita's fixed heap (160 MB then) that is the request that fails.
-                self.triangles.try_reserve_exact(len).map_err(|error| {
-                    format!(
-                        "physics merge reserve failed triangles={} bytes={} error={}",
-                        len,
-                        len.saturating_mul(std::mem::size_of::<PhysicsTri>()),
-                        error
-                    )
-                })?;
-                self.triangles.resize_with(start + len, PhysicsTri::inert);
-                self.drive_surface_grid
-                    .normals
-                    .resize(self.triangles.len(), [0.0, 0.0, 1.0]);
-                start
-            }
-        };
-        for (offset, triangle) in part.triangles.iter().enumerate() {
-            let index = start + offset;
-            self.triangles[index] = triangle.clone();
-            self.drive_surface_grid.insert(index, triangle);
-            self.collision_grid.insert(index, triangle);
-            self.surface_grid.insert(index, triangle);
-            if triangle.original_collision {
-                self.original_collision_triangles += 1;
-            }
-        }
-        self.spans.push(Span {
-            record: part.record,
-            start,
-            len,
-            source: Arc::clone(&part.triangles),
-        });
+        self.list();
         Ok(())
     }
 
-    /// Rebuilds from scratch, discarding the holes, inside the arrays this
-    /// world already holds.
-    ///
-    /// If the live set does not fit and the growth fails, the world is left
-    /// empty and the caller loses the merge; the empty world keeps its block
-    /// for the next one.
-    fn compact(&mut self, parts: &[PhysicsPart]) -> Result<(), String> {
-        let millis = self.merge_millis;
-        let changed = self.changed_records;
-        self.clear();
-        self.build_into(parts)?;
-        self.merge_millis = millis;
-        self.changed_records = changed;
-        self.compactions += 1;
-        Ok(())
-    }
-
-    /// An empty world whose arrays already hold `triangles` slots.
-    pub fn with_capacity(triangles: usize) -> Result<Self, String> {
-        let mut world = Self::default();
-        world
-            .triangles
-            .try_reserve_exact(triangles)
-            .map_err(|error| {
-                format!(
-                    "physics merge capacity reserve failed triangles={} bytes={} error={}",
-                    triangles,
-                    triangles.saturating_mul(std::mem::size_of::<PhysicsTri>()),
-                    error
-                )
-            })?;
-        world
-            .drive_surface_grid
-            .normals
-            .try_reserve_exact(triangles)
-            .map_err(|error| {
-                format!("physics merge capacity reserve failed normals={triangles} error={error}")
-            })?;
-        Ok(world)
-    }
-
-    /// Empties the world and keeps what its arrays have allocated. The
-    /// cumulative counters are the buffer's history and are kept too.
-    pub fn clear(&mut self) {
-        self.records.clear();
-        self.triangles.clear();
-        self.names = CollisionSourceNames::default();
-        self.drive_surface_grid.cells.clear();
-        self.drive_surface_grid.coarse_cells.clear();
-        self.drive_surface_grid.global_triangles.clear();
-        self.drive_surface_grid.normals.clear();
-        self.drive_surface_grid.triangle_count = 0;
-        self.collision_grid.clear();
-        self.surface_grid.clear();
-        self.original_collision_triangles = 0;
-        self.spans.clear();
-        self.holes.clear();
-    }
-
-    /// Fills an empty world with `parts`, end to end: one reserve for the
-    /// whole set, which the block it already has usually covers. On failure
-    /// the world is left empty.
-    fn build_into(&mut self, parts: &[PhysicsPart]) -> Result<(), String> {
-        let total = parts.iter().map(|part| part.triangles.len()).sum::<usize>();
-        #[cfg(test)]
-        let injected = self.fail_builds;
-        #[cfg(not(test))]
-        let injected = false;
-        let reserved = if injected {
-            Err("physics merge reserve failed (injected)".to_string())
-        } else {
-            self.triangles
-                .try_reserve_exact(total)
-                .and_then(|()| self.drive_surface_grid.normals.try_reserve_exact(total))
-                .map_err(|error| {
-                    format!(
-                        "physics merge reserve failed triangles={} bytes={} error={}",
-                        total,
-                        total.saturating_mul(std::mem::size_of::<PhysicsTri>()),
-                        error
-                    )
-                })
-        };
-        if let Err(error) = reserved {
-            self.clear();
-            return Err(error);
-        }
-        let mut entries = BTreeMap::<u32, String>::new();
-        for part in parts {
-            let start = self.triangles.len();
-            self.triangles.extend_from_slice(&part.triangles);
-            self.spans.push(Span {
-                record: part.record,
-                start,
-                len: part.triangles.len(),
-                source: Arc::clone(&part.triangles),
-            });
-            for (hash, name) in &part.names.entries {
-                entries.entry(*hash).or_insert_with(|| name.clone());
-            }
-        }
-        self.drive_surface_grid
-            .normals
-            .resize(self.triangles.len(), [0.0, 0.0, 1.0]);
-        for index in 0..self.triangles.len() {
-            let triangle = &self.triangles[index];
-            self.drive_surface_grid.insert(index, triangle);
-            self.collision_grid.insert(index, triangle);
-            self.surface_grid.insert(index, triangle);
-            if triangle.original_collision {
-                self.original_collision_triangles += 1;
-            }
-        }
-        self.names = CollisionSourceNames {
-            entries: entries.into_iter().collect(),
-            ..CollisionSourceNames::default()
-        };
-        self.names.sort_for_lookup();
-        self.records = parts.iter().map(|part| part.record).collect();
-        Ok(())
+    /// The heap the resident collision holds.
+    pub fn bytes(&self) -> usize {
+        self.names.records.iter().map(|record| record.bytes()).sum()
     }
 }
 
-/// Concatenates the parts and rebuilds the two grids over the result.
+/// `index`, or one made over `triangles` again where the ground's source has
+/// changed since: only a record loaded before the runtime chose it.
+fn current(index: &Arc<RecordIndex>, triangles: &[PhysicsTri]) -> Result<Arc<RecordIndex>, String> {
+    if index.is_current() {
+        Ok(Arc::clone(index))
+    } else {
+        RecordIndex::build(triangles).map(Arc::new)
+    }
+}
+
+/// The world over `parts`.
 pub fn merge_physics(parts: &[PhysicsPart]) -> Result<MergedPhysics, String> {
-    let started = Instant::now();
     let mut world = MergedPhysics::default();
-    world.build_into(parts)?;
-    world.merge_millis = started.elapsed().as_millis() as u64;
-    world.changed_records = parts.len();
+    world.update(parts)?;
     Ok(world)
 }
 
@@ -732,7 +580,6 @@ mod tests {
         assert_eq!(short.capacity(), KEPT_READ_BYTES);
         fs::remove_dir_all(&dir).unwrap();
     }
-    use crate::region_cook;
     use crate::track_streamer;
     use crate::vita_residency;
     use crate::vita_supplements;
@@ -758,25 +605,21 @@ mod tests {
         }
     }
 
-    /// Two records' physics become one list, one name table and two grids.
+    /// Two records' physics answer as one list, one name table and the grids.
     #[test]
-    fn a_merge_concatenates_and_rebuilds_the_grids() {
+    fn a_merge_reads_its_records_as_one_world() {
         let mut names_a = CollisionSourceNames::default();
         names_a.record(1, "ROAD", "A");
         let mut names_b = CollisionSourceNames::default();
         names_b.record(9, "WALL", "B");
         names_b.record(1, "ROAD", "DUPLICATE");
+        let part = |record, triangles, names| PhysicsPart {
+            record,
+            physics: Arc::new(RecordPhysics::new(triangles, names).expect("indexed")),
+        };
         let parts = [
-            PhysicsPart {
-                record: 30,
-                triangles: Arc::new(vec![triangle(1.0), triangle(2.0)]),
-                names: Arc::new(names_a),
-            },
-            PhysicsPart {
-                record: 31,
-                triangles: Arc::new(vec![triangle(9.0)]),
-                names: Arc::new(names_b),
-            },
+            part(30, vec![triangle(1.0), triangle(2.0)], names_a),
+            part(31, vec![triangle(9.0)], names_b),
         ];
         let merged = merge_physics(&parts).expect("merge");
         assert_eq!(merged.records, vec![30, 31]);
@@ -784,12 +627,17 @@ mod tests {
         assert_eq!(merged.original_collision_triangles, 1);
         assert_eq!(merged.names.lookup(1), "ROAD/A");
         assert_eq!(merged.names.lookup(9), "WALL/B");
-        assert!(
-            merged.drive_surface_grid.cells.len()
-                + merged.drive_surface_grid.global_triangles.len()
-                > 0
+        assert_eq!(merged.names.lookup(2), "unnamed");
+        assert_eq!(merged.drive_surface_grid.triangle_count, 3);
+        assert_eq!(merged.collision_grid.triangle_count, 0);
+        // Each at its own number: a record's from its place on.
+        assert_eq!(merged.span_of(30), Some(0..2));
+        assert_eq!(
+            merged.span_of(31),
+            Some(RECORD_TRIANGLES..RECORD_TRIANGLES + 1)
         );
-        assert!(merged.collision_grid.triangle_count > 0 || merged.collision_grid.cells.is_empty());
+        let under = |x: f32| merged.drive_surface_grid.at([x, 0.2]).collect::<Vec<_>>();
+        assert_eq!(under(9.1), vec![0, 1, RECORD_TRIANGLES]);
     }
 
     struct Fixture {
@@ -854,6 +702,7 @@ mod tests {
         fs::create_dir_all(&directory).expect("temp dir");
         let loader = Loader {
             inputs,
+            banks_whole: true,
             fingerprint,
             cache_directory: &directory,
             cooked_by: CookedBy::Pc,
@@ -864,7 +713,7 @@ mod tests {
             writes += 1;
             fs::write(path, bytes).is_ok()
         };
-        let first = loader
+        let mut first = loader
             .load(
                 LoadRequest {
                     record: 243,
@@ -876,7 +725,9 @@ mod tests {
         assert_eq!(first.source, LoadSource::CookedNow);
         assert!(first.written);
         assert!(first.cook_millis > 0 || first.total_millis >= first.cook_millis);
-        assert!(!first.cooked.physics.is_empty());
+        let physics = first.physics.clone().expect("physics was wanted");
+        assert!(!physics.triangles.is_empty());
+        assert!(first.cooked.physics.is_empty(), "moved, not copied");
         assert!(!first.textures.is_empty());
         let second = loader
             .load(
@@ -889,459 +740,474 @@ mod tests {
             .expect("second load");
         assert_eq!(second.source, LoadSource::Cooked);
         assert!(!second.written);
-        assert_eq!(second.cooked.physics.len(), first.cooked.physics.len());
+        let again = second.physics.expect("physics was wanted");
+        assert_eq!(again.triangles.len(), physics.triangles.len());
         assert!(second.cooked.retained.textured_vertices.is_empty());
         assert!(second.textures.is_empty());
         assert_eq!(second.file_bytes, first.file_bytes);
         assert_eq!(writes, 1);
+
+        // A start that found every record cooked holds the texture banks
+        // alone: its cooked load's textures are the same, and with the file
+        // gone its cook reads the banks and makes the same file.
+        let texture_banks = region_cook::AuxiliaryBanks::read(&fixture.directory, STREAM)
+            .expect("the banks")
+            .textures();
+        assert!(texture_banks.len() < auxiliary.len());
+        let texture_banks = texture_banks.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let mut lean = Loader {
+            inputs,
+            banks_whole: false,
+            fingerprint,
+            cache_directory: &directory,
+            cooked_by: CookedBy::Pc,
+            barriers_on: crate::race_barriers::On::none(),
+        };
+        lean.inputs.auxiliary_tpk_bytes = &texture_banks;
+        let request = LoadRequest {
+            record: 243,
+            wants: Wants::ALL,
+        };
+        let read = lean
+            .load(request, &mut |_, _| panic!("read, not cooked"))
+            .expect("the lean load");
+        assert_eq!(read.source, LoadSource::Cooked);
         let _ = fs::remove_dir_all(&directory);
+        let mut cooked = lean.load(request, &mut |_, _| false).expect("the cook");
+        assert_eq!(cooked.source, LoadSource::CookedNow);
+        let file = |loaded: &mut LoadedRecord| {
+            loaded.cooked.cook_millis = 0;
+            record_cook::encode_record(&loaded.cooked, fingerprint).expect("the file")
+        };
+        assert!(file(&mut cooked) == file(&mut first), "the same file");
+        // But for its physics, which the load took out of it.
+        let solid = |physics: &RecordPhysics| {
+            physics
+                .triangles
+                .iter()
+                .map(|t| {
+                    (
+                        t.p.map(|point| point.map(f32::to_bits)),
+                        t.collision_source,
+                        t.collision_flags,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(solid(&cooked.physics.take().expect("physics")) == solid(&physics));
+        let texels = |loaded: &LoadedRecord| {
+            loaded
+                .textures
+                .iter()
+                .map(|texture| {
+                    texture
+                        .as_ref()
+                        .map(|t| (t.width, t.height, t.rgba.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(texels(&read) == texels(&first));
+        assert!(texels(&cooked) == texels(&first));
     }
 }
 
 #[cfg(test)]
 mod merge_tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use crate::merge_reference;
+    use crate::region_geometry::{extend_over, gather_contact};
 
     /// A record's worth of triangles, deterministic from its number so two
-    /// builds of the same record agree and two different records do not. One
-    /// in seventeen is huge, so the coarse and global layers are exercised
-    /// rather than only the fine cells.
-    fn part(record: usize, count: usize) -> PhysicsPart {
-        let mut triangles = Vec::with_capacity(count);
-        for i in 0..count {
-            let x = (record * 37 + i * 3) as f32 * 0.7;
-            let y = (record * 11 + i * 5) as f32 * 0.9;
-            let reach = if i % 17 == 0 { 400.0 } else { 3.0 };
-            let mut triangle = PhysicsTri::inert();
-            triangle.p = [
-                [x, y, 1.0],
-                [x + reach, y + 0.5, 1.0],
-                [x + 0.5, y + reach, 1.0],
-            ];
-            triangle.drive_surface = i % 2 == 0;
-            triangle.body_collision = i % 3 == 0;
-            triangle.original_collision = i % 5 == 0;
-            triangle.collision_source = record as u32;
-            triangles.push(triangle);
-        }
+    /// builds of the same record agree and two different records do not:
+    /// small faces mostly, one in seventeen over the coarse cells, one in a
+    /// hundred over the global list.
+    fn triangles(record: usize, count: usize) -> Vec<PhysicsTri> {
+        (0..count)
+            .map(|i| {
+                let x = ((record * 137 + i * 31) % 900) as f32 * 0.7 - 200.0;
+                let y = ((record * 211 + i * 53) % 900) as f32 * 0.9 - 300.0;
+                let reach = match i % 100 {
+                    0 => 4_000.0,
+                    n if n % 17 == 0 => 400.0,
+                    _ => 3.0 + (i % 7) as f32 * 2.0,
+                };
+                let mut triangle = PhysicsTri::inert();
+                triangle.p = [
+                    [x, y, 1.0],
+                    [x + reach, y + 0.5, 1.0 + (record % 3) as f32],
+                    [x + 0.5, y + reach, 1.0],
+                ];
+                triangle.drive_surface = i % 2 == 0;
+                triangle.body_collision = i % 3 == 0;
+                triangle.original_collision = i % 5 < 2;
+                triangle.collision_flags = i as u16;
+                triangle.collision_source = (record * 100_000 + i) as u32;
+                triangle
+            })
+            .collect()
+    }
+
+    /// One record as both merges take it.
+    #[derive(Clone)]
+    struct Both {
+        now: PhysicsPart,
+        before: merge_reference::PhysicsPart,
+    }
+
+    fn record(number: usize, count: usize) -> Both {
+        let triangles = triangles(number, count);
         let mut names = CollisionSourceNames::default();
-        names.entries = vec![(record as u32, format!("record {record}"))];
-        PhysicsPart {
-            record,
-            triangles: Arc::new(triangles),
-            names: Arc::new(names),
+        // One name of its own and one its neighbours give another.
+        names.record(number as u32 + 10, "OWN", &number.to_string());
+        names.record((number / 4) as u32, "SHARED", &number.to_string());
+        Both {
+            before: merge_reference::PhysicsPart {
+                record: number,
+                triangles: Arc::new(triangles.clone()),
+                names: Arc::new(names.clone()),
+            },
+            now: PhysicsPart {
+                record: number,
+                physics: Arc::new(RecordPhysics::new(triangles, names).expect("indexed")),
+            },
         }
     }
 
-    /// What a grid indexes, as a set of *triangles* rather than of indices.
-    ///
-    /// The incremental world places a record wherever there is room, so its
-    /// indices differ from a full rebuild's by design. Only the geometry those
-    /// indices point at has to agree, and that is what this compares.
-    fn contents(
-        world: &MergedPhysics,
-        cells: &std::collections::HashMap<(i32, i32), Vec<usize>>,
-        coarse: &std::collections::HashMap<(i32, i32), Vec<usize>>,
-        global: &[usize],
-    ) -> BTreeSet<(i64, i64, u32, i64)> {
-        let mut out = BTreeSet::new();
-        let key = |cell: (i32, i32), index: usize, layer: i64| {
-            let triangle = &world.triangles[index];
-            (
-                cell.0 as i64 * 100_000 + cell.1 as i64,
-                (triangle.p[0][0] * 100.0) as i64,
-                triangle.collision_source,
-                layer,
-            )
+    fn now(set: &[Both]) -> Vec<PhysicsPart> {
+        set.iter().map(|both| both.now.clone()).collect()
+    }
+
+    /// The reference's grid lists over a box, as its queries walked them.
+    fn before_over(
+        world: &merge_reference::MergedPhysics,
+        list: List,
+        low: [f32; 2],
+        high: [f32; 2],
+    ) -> Vec<usize> {
+        let mut out = Vec::new();
+        let (cells, coarse, global) = match list {
+            List::Ground => (
+                &world.drive_surface_grid.cells,
+                &world.drive_surface_grid.coarse_cells,
+                &world.drive_surface_grid.global_triangles,
+            ),
+            List::Walls => (
+                &world.collision_grid.cells,
+                &world.collision_grid.coarse_cells,
+                &world.collision_grid.global_triangles,
+            ),
+            List::OriginalWalls => (
+                &world.collision_grid.original.cells,
+                &world.collision_grid.original.coarse_cells,
+                &world.collision_grid.original.global_triangles,
+            ),
+            List::Surface => (
+                &world.surface_grid.cells,
+                &world.surface_grid.coarse_cells,
+                &world.surface_grid.global_triangles,
+            ),
         };
-        for (cell, held) in cells {
-            for index in held {
-                out.insert(key(*cell, *index, 0));
+        extend_over(cells, coarse, global, low, high, &mut out);
+        out
+    }
+
+    fn now_over(world: &MergedPhysics, list: List, low: [f32; 2], high: [f32; 2]) -> Vec<usize> {
+        let mut out = Vec::new();
+        match list {
+            List::Ground => world.drive_surface_grid.extend_over(low, high, &mut out),
+            List::Walls => world.collision_grid.extend_walls(low, high, true, &mut out),
+            List::OriginalWalls => world
+                .collision_grid
+                .extend_walls(low, high, false, &mut out),
+            // The surface grid is only ever gathered with the walls.
+            List::Surface => {
+                let nothing = CollisionGrid::default();
+                gather_contact(&nothing, &world.surface_grid, low, high, true, &mut out);
             }
-        }
-        for (cell, held) in coarse {
-            for index in held {
-                out.insert(key(*cell, *index, 1));
-            }
-        }
-        for index in global {
-            out.insert(key((0, 0), *index, 2));
         }
         out
     }
 
-    fn drive_contents(world: &MergedPhysics) -> BTreeSet<(i64, i64, u32, i64)> {
-        contents(
-            world,
-            &world.drive_surface_grid.cells,
-            &world.drive_surface_grid.coarse_cells,
-            &world.drive_surface_grid.global_triangles,
-        )
-    }
-
-    fn surface_contents(world: &MergedPhysics) -> BTreeSet<(i64, i64, u32, i64)> {
-        contents(
-            world,
-            &world.surface_grid.cells,
-            &world.surface_grid.coarse_cells,
-            &world.surface_grid.global_triangles,
-        )
-    }
-
-    fn body_contents(world: &MergedPhysics) -> BTreeSet<(i64, i64, u32, i64)> {
-        contents(
-            world,
-            &world.collision_grid.cells,
-            &world.collision_grid.coarse_cells,
-            &world.collision_grid.global_triangles,
-        )
-    }
-
-    fn original_wall_contents(world: &MergedPhysics) -> BTreeSet<(i64, i64, u32, i64)> {
-        contents(
-            world,
-            &world.collision_grid.original.cells,
-            &world.collision_grid.original.coarse_cells,
-            &world.collision_grid.original.global_triangles,
-        )
-    }
-
-    /// The property the whole change rests on: however a world was reached, it
-    /// indexes exactly what a build from scratch would.
-    fn assert_matches_full_build(world: &MergedPhysics, parts: &[PhysicsPart]) {
-        let full = merge_physics(parts).expect("full build");
-        assert_eq!(
-            drive_contents(world),
-            drive_contents(&full),
-            "drive grid differs from a full build"
-        );
-        assert_eq!(
-            body_contents(world),
-            body_contents(&full),
-            "collision grid differs from a full build"
-        );
-        assert_eq!(
-            original_wall_contents(world),
-            original_wall_contents(&full),
-            "the collision grid's original walls differ from a full build"
-        );
-        assert_eq!(
-            surface_contents(world),
-            surface_contents(&full),
-            "surface grid differs from a full build"
-        );
-        assert_eq!(
-            world.original_collision_triangles, full.original_collision_triangles,
-            "original-collision count drifted"
-        );
-        assert_eq!(world.records, full.records);
-        assert_eq!(world.names.entries.len(), full.names.entries.len());
-    }
-
-    /// One record in, one out, which is the ordinary streaming case.
-    #[test]
-    fn adding_and_evicting_records_matches_a_full_build() {
-        let a = part(3, 140);
-        let b = part(4, 90);
-        let c = part(5, 210);
-        let mut world = MergedPhysics::default();
-        for set in [
-            vec![a.clone(), b.clone()],
-            vec![a.clone(), b.clone(), c.clone()],
-            vec![b.clone(), c.clone()],
-            vec![c.clone()],
-            vec![a.clone(), c.clone()],
-        ] {
-            world.update(&set).expect("update");
-            assert_matches_full_build(&world, &set);
-        }
-    }
-
-    /// A world several updates stale still lands in the right place, which is
-    /// what makes the two-buffer ping-pong safe: the spare the worker is handed
-    /// is always one update behind, and after a failure it can be many.
-    #[test]
-    fn a_stale_buffer_catches_up_in_one_update() {
-        let parts: Vec<PhysicsPart> = (1..=6).map(|r| part(r, 70 + r * 13)).collect();
-        let mut world = MergedPhysics::default();
-        world.update(&parts[..3]).expect("first");
-        let wanted = vec![parts[4].clone(), parts[5].clone(), parts[0].clone()];
-        world.update(&wanted).expect("catch up");
-        assert_matches_full_build(&world, &wanted);
-        assert_eq!(world.changed_records, 4, "two evicted and two added");
-    }
-
-    /// An evicted record's slots are reused by one that fits, and nothing is
-    /// left indexing them in between.
-    ///
-    /// A record stays resident throughout so the waste never passes half the
-    /// array and the compaction path is not the thing under test.
-    #[test]
-    fn a_hole_is_reused_and_never_indexed_while_empty() {
-        let staying = part(6, 400);
-        let big = part(7, 300);
-        let tail = part(9, 250);
-        let small = part(8, 120);
-        let mut world = MergedPhysics::default();
-        world
-            .update(&[staying.clone(), big.clone(), tail.clone()])
-            .expect("first");
-        let before = world.triangles.len();
-        let occupied = drive_contents(&world).len();
-
-        world
-            .update(&[staying.clone(), tail.clone()])
-            .expect("evict");
-        assert_eq!(world.hole_triangles(), big.triangles.len());
-        assert_eq!(world.compactions, 0, "this case should not have compacted");
-        assert!(
-            drive_contents(&world).len() < occupied,
-            "the evicted record is still indexed"
-        );
-        let hole = staying.triangles.len()..staying.triangles.len() + big.triangles.len();
-        assert!(
-            world.triangles[hole]
+    /// Every query's triangles, as (record, its own number of the triangle)
+    /// so the two numberings compare, over boxes all round the records: the
+    /// same triangles, each as many times, in the order of `places` a record
+    /// at a time when the reference was built in that order.
+    /// How many triangles the queries found.
+    fn assert_answers_alike(
+        world: &MergedPhysics,
+        before: &merge_reference::MergedPhysics,
+    ) -> usize {
+        let own = |span: Option<std::ops::Range<usize>>, index: usize| {
+            span.filter(|span| span.contains(&index))
+                .map(|span| index - span.start)
+        };
+        let records = &world.records;
+        let of_now = |index: usize| {
+            records
                 .iter()
-                .all(|t| !t.drive_surface && !t.body_collision),
-            "the hole still holds live geometry"
-        );
-        assert_matches_full_build(&world, &[staying.clone(), tail.clone()]);
-
-        world
-            .update(&[staying.clone(), tail.clone(), small.clone()])
-            .expect("reuse");
-        assert_eq!(
-            world.triangles.len(),
-            before,
-            "a record that fits should not have grown the array"
-        );
-        assert_matches_full_build(&world, &[staying, tail, small]);
-    }
-
-    /// The v50 fault, pinned at the query rather than at the cells: a world
-    /// that started as `Default` - the spare buffer, and every buffer after a
-    /// failed merge - must answer a point lookup exactly as a full build does.
-    ///
-    /// It did not. Its grids carried a cell size of zero, every lookup divided
-    /// by it, and the car fell through the map on every other merge.
-    #[test]
-    fn a_world_grown_from_empty_answers_a_lookup_like_a_full_build() {
-        let parts: Vec<PhysicsPart> = (1..=4).map(|r| part(r, 60 + r * 25)).collect();
-        let mut world = MergedPhysics::default();
-        world.update(&parts).expect("grow from empty");
-        let full = merge_physics(&parts).expect("full build");
-        let under = |world: &MergedPhysics, point: [f32; 2]| {
-            let mut found = world
-                .drive_surface_grid
-                .cells
-                .get(&crate::region_geometry::fine_cell(point))
-                .map(|held| {
-                    held.iter()
-                        .map(|&index| {
-                            let t = &world.triangles[index];
-                            ((t.p[0][0] * 100.0) as i64, t.collision_source)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            found.sort_unstable();
-            found
+                .find_map(|&r| Some((r, own(world.span_of(r), index)?)))
+                .expect("a resident triangle")
         };
-        let mut looked = 0usize;
-        for triangle in full.triangles.iter().filter(|t| t.drive_surface) {
-            let point = [
-                (triangle.p[0][0] + triangle.p[1][0] + triangle.p[2][0]) / 3.0,
-                (triangle.p[0][1] + triangle.p[1][1] + triangle.p[2][1]) / 3.0,
+        let of_before = |index: usize| {
+            records
+                .iter()
+                .find_map(|&r| Some((r, own(before.span_of(r), index)?)))
+                .expect("a triangle the reference holds")
+        };
+        let mut compared = 0usize;
+        for k in 0..60usize {
+            let centre = [
+                ((k * 67) % 900) as f32 - 250.0,
+                ((k * 101) % 1_100) as f32 - 350.0,
             ];
-            let expected = under(&full, point);
-            if expected.is_empty() {
-                // A huge triangle lives in the coarse layer, not the fine one.
-                continue;
+            for half in [0.0, 2.5, 40.0] {
+                let low = [centre[0] - half, centre[1] - half];
+                let high = [centre[0] + half, centre[1] + half];
+                for list in List::ALL {
+                    let mut found = now_over(world, list, low, high)
+                        .into_iter()
+                        .map(of_now)
+                        .collect::<Vec<_>>();
+                    let mut wanted = before_over(before, list, low, high)
+                        .into_iter()
+                        .map(of_before)
+                        .collect::<Vec<_>>();
+                    found.sort_unstable();
+                    wanted.sort_unstable();
+                    if list == List::Surface {
+                        wanted.dedup();
+                    }
+                    assert_eq!(found, wanted, "{list:?} at {centre:?} half {half}");
+                    compared += found.len();
+                }
+                for &(record, at) in &before_over(before, List::Walls, low, high)
+                    .into_iter()
+                    .map(of_before)
+                    .collect::<Vec<_>>()
+                {
+                    let base = world.span_of(record).expect("resident").start;
+                    let source = before.span_of(record).expect("resident").start;
+                    let (a, b) = (&world.triangles[base + at], &before.triangles[source + at]);
+                    assert_eq!(a.p, b.p);
+                    assert_eq!(a.collision_source, b.collision_source);
+                }
             }
-            assert_eq!(under(&world, point), expected, "lookup at {point:?}");
-            looked += 1;
+            // A point's own walk, in the order the reference's took: the
+            // fine cell's, the coarse cell's, then the global ones.
+            let mut fine_first = world.drive_surface_grid.at(centre).collect::<Vec<_>>();
+            let mut whole = now_over(world, List::Ground, centre, centre);
+            fine_first.sort_unstable();
+            whole.sort_unstable();
+            assert_eq!(fine_first, whole);
         }
-        assert!(looked > 100, "only {looked} lookups compared");
-    }
-
-    /// Two evictions side by side make one hole, and a record neither could
-    /// take alone fits it without growing the array.
-    #[test]
-    fn neighbouring_holes_join_and_take_a_bigger_record() {
-        let first = part(30, 400);
-        let a = part(31, 100);
-        let b = part(32, 100);
-        let last = part(33, 400);
-        let mid = part(34, 180);
-        let mut world = MergedPhysics::default();
-        world
-            .update(&[first.clone(), a.clone(), b.clone(), last.clone()])
-            .expect("seed");
-        let before = world.triangles.len();
-        world
-            .update(&[first.clone(), b.clone(), last.clone()])
-            .expect("evict a");
-        world
-            .update(&[first.clone(), last.clone()])
-            .expect("evict b");
-        assert_eq!(world.hole_triangles(), 200, "the two holes did not join");
-        world
-            .update(&[first.clone(), last.clone(), mid.clone()])
-            .expect("fit");
+        assert_eq!(world.records, before.records);
+        assert_eq!(
+            world.original_collision_triangles,
+            before.original_collision_triangles
+        );
+        assert_eq!(
+            world.drive_surface_grid.triangle_count,
+            before.drive_surface_grid.triangle_count
+        );
+        assert_eq!(
+            world.collision_grid.triangle_count,
+            before.collision_grid.triangle_count
+        );
         assert_eq!(
             world.triangles.len(),
-            before,
-            "the joined hole was not used"
+            before.triangles.len() - before.hole_triangles()
         );
-        assert_matches_full_build(&world, &[first, last, mid]);
-    }
-
-    /// Evicting the record at the end shortens the array instead of leaving a
-    /// hole there, so the next append lands where it was.
-    #[test]
-    fn a_hole_at_the_end_is_cut_off() {
-        let first = part(40, 300);
-        let last = part(41, 200);
-        let mut world = MergedPhysics::default();
-        world.update(&[first.clone(), last.clone()]).expect("seed");
-        world.update(std::slice::from_ref(&first)).expect("evict");
-        assert_eq!(world.hole_triangles(), 0);
-        assert_eq!(world.triangles.len(), first.triangles.len());
-        assert_eq!(
-            world.drive_surface_grid.normals.len(),
-            world.triangles.len()
-        );
-        assert_matches_full_build(&world, &[first]);
-    }
-
-    /// A reserve that fails rebuilds from the live triangles instead of losing
-    /// the merge, which is what run 0035's failure at t=1321 should have done.
-    #[test]
-    fn a_failed_reserve_falls_back_to_a_rebuild() {
-        let first = part(50, 300);
-        let second = part(51, 200);
-        let mut world = MergedPhysics::default();
-        world.update(std::slice::from_ref(&first)).expect("seed");
-        world.fail_appends = true;
-        world
-            .update(&[first.clone(), second.clone()])
-            .expect("the fallback should have rebuilt");
-        assert_eq!(world.reserve_fallbacks, 1);
-        assert_eq!(world.compactions, 1);
-        assert_matches_full_build(&world, &[first, second]);
-    }
-
-    /// A record reloaded with fresh triangles is replaced, not kept, even
-    /// though its number did not change.
-    #[test]
-    fn a_reloaded_record_replaces_its_span() {
-        let first = part(9, 100);
-        let moved = PhysicsPart {
-            record: 9,
-            triangles: Arc::new(
-                first
-                    .triangles
-                    .iter()
-                    .map(|triangle| {
-                        let mut triangle = triangle.clone();
-                        triangle.p[0][0] += 500.0;
-                        triangle.p[1][0] += 500.0;
-                        triangle.p[2][0] += 500.0;
-                        triangle
-                    })
-                    .collect(),
-            ),
-            names: Arc::clone(&first.names),
-        };
-        let mut world = MergedPhysics::default();
-        world.update(&[first]).expect("first");
-        world.update(std::slice::from_ref(&moved)).expect("reload");
-        assert_eq!(world.changed_records, 2, "one evicted and one added");
-        assert_matches_full_build(&world, &[moved]);
-    }
-
-    /// Repeated churn compacts rather than growing without bound. Forty
-    /// visitors through a 400-triangle resident set is a few minutes of
-    /// driving.
-    #[test]
-    fn churn_compacts_instead_of_growing_for_ever() {
-        let mut world = MergedPhysics::default();
-        let resident = part(20, 400);
-        world.update(std::slice::from_ref(&resident)).expect("seed");
-        for round in 0..40 {
-            let visitor = part(100 + round, 30);
-            world.update(&[resident.clone(), visitor]).expect("add");
-            world.update(std::slice::from_ref(&resident)).expect("drop");
+        for hash in 0..60 {
+            assert_eq!(world.names.lookup(hash), before.names.lookup(hash));
         }
-        assert!(
-            world.triangles.len() < 2_000,
-            "array grew to {} for a 400-triangle resident set",
-            world.triangles.len()
-        );
-        assert_matches_full_build(&world, &[resident]);
+        compared
     }
 
-    /// A rebuild forced by a failed append reuses the array it had rather
-    /// than freeing it and asking the heap for another: run 0039's 21 lost
-    /// merges were that request failing.
+    /// The property the world rests on: over a long run of records coming,
+    /// going, coming back and being loaded again, it answers as the merge
+    /// until 2026-12-26 does over the same sets, with its two buffers taken
+    /// in turn as the runtime took them.
     #[test]
-    fn a_rebuild_keeps_the_block_it_had() {
-        let first = part(60, 300);
-        let second = part(61, 200);
-        let mut world = MergedPhysics::with_capacity(2_000).expect("capacity");
-        world.update(std::slice::from_ref(&first)).expect("seed");
-        let block = world.triangles.as_ptr();
-        world.fail_appends = true;
-        world
-            .update(&[first.clone(), second.clone()])
-            .expect("rebuild inside the block");
-        assert_eq!(world.triangles.as_ptr(), block, "the rebuild reallocated");
-        assert!(world.triangles.capacity() >= 2_000);
-        assert_matches_full_build(&world, &[first, second]);
-    }
-
-    /// A world made at capacity builds a set that fits without growing.
-    #[test]
-    fn a_world_at_capacity_builds_without_growing() {
-        let parts: Vec<PhysicsPart> = (1..=5).map(|r| part(r, 100 + r * 10)).collect();
-        let mut world = MergedPhysics::with_capacity(1_000).expect("capacity");
-        let block = world.triangles.as_ptr();
-        world.update(&parts).expect("build");
-        assert_eq!(world.triangles.as_ptr(), block);
-        assert_matches_full_build(&world, &parts);
-    }
-
-    /// A merge that fails outright leaves an empty world that still builds
-    /// the next set, in the same block: the Vita hands it back for reuse
-    /// instead of dropping it.
-    #[test]
-    fn a_failed_world_is_empty_and_builds_again() {
-        let first = part(70, 300);
-        let second = part(71, 200);
-        let mut world = MergedPhysics::with_capacity(2_000).expect("capacity");
-        world.update(std::slice::from_ref(&first)).expect("seed");
-        let block = world.triangles.as_ptr();
-        world.fail_appends = true;
-        world.fail_builds = true;
-        assert!(world.update(&[first.clone(), second.clone()]).is_err());
-        assert!(world.records.is_empty() && world.triangles.is_empty());
-        world.fail_appends = false;
-        world.fail_builds = false;
-        world
-            .update(&[first.clone(), second.clone()])
-            .expect("again");
-        assert_eq!(world.triangles.as_ptr(), block);
-        assert_matches_full_build(&world, &[first, second]);
-    }
-
-    /// Nothing resident is an empty world rather than a panic.
-    #[test]
-    fn an_empty_part_list_is_an_empty_world() {
+    fn a_long_drive_answers_as_the_old_merge() {
         let mut world = MergedPhysics::default();
-        world.update(&[]).expect("empty");
-        assert!(world.records.is_empty());
+        let mut buffers = [
+            merge_reference::MergedPhysics::default(),
+            merge_reference::MergedPhysics::default(),
+        ];
+        let mut set = Vec::<Both>::new();
+        let mut state = 7u32;
+        let mut next = |most: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize % most
+        };
+        let mut compared = 0;
+        for step in 0..120 {
+            for _ in 0..1 + next(3) {
+                let number = next(24);
+                match set.iter().position(|held| held.now.record == number) {
+                    // Loaded again, with other triangles now and then.
+                    Some(at) if next(5) == 0 => set[at] = record(number, 40 + next(300)),
+                    Some(at) => {
+                        set.remove(at);
+                    }
+                    None => set.push(record(number, 60 + number * 9)),
+                }
+            }
+            world.update(&now(&set)).expect("update");
+            let before = set.iter().map(|b| b.before.clone()).collect::<Vec<_>>();
+            buffers[step % 2].update(&before).expect("reference");
+            compared += assert_answers_alike(&world, &buffers[step % 2]);
+        }
+        assert!(compared > 100_000, "only {compared} compared");
+    }
+
+    /// Against the reference built in the order of the places, every list a
+    /// query makes is the same one, index for index: which record's of two
+    /// triangles alike a tie takes is the order of the world's records and
+    /// nothing else.
+    #[test]
+    fn a_query_lists_triangles_in_the_order_of_the_places() {
+        let set = (1..9).map(|r| record(r, 150 + r * 20)).collect::<Vec<_>>();
+        let mut world = MergedPhysics::default();
+        world.update(&now(&set)).expect("update");
+        // Two out and one in: it takes the first place free.
+        let mut set = set;
+        set.remove(5);
+        set.remove(2);
+        world.update(&now(&set)).expect("update");
+        set.push(record(20, 210));
+        world.update(&now(&set)).expect("update");
+        assert_eq!(world.span_of(20).unwrap().start, 2 * RECORD_TRIANGLES);
+        let mut placed = set.clone();
+        placed.sort_by_key(|both| world.span_of(both.now.record).unwrap().start);
+        let mut before = merge_reference::MergedPhysics::default();
+        before
+            .update(&placed.iter().map(|b| b.before.clone()).collect::<Vec<_>>())
+            .expect("reference");
+        let renumber = |index: usize| {
+            placed
+                .iter()
+                .find_map(|both| {
+                    let from = before.span_of(both.now.record)?;
+                    from.contains(&index)
+                        .then(|| world.span_of(both.now.record).unwrap().start + index - from.start)
+                })
+                .unwrap()
+        };
+        let mut out = Vec::new();
+        for k in 0..200usize {
+            let low = [
+                ((k * 67) % 900) as f32 - 250.0,
+                ((k * 101) % 1_100) as f32 - 350.0,
+            ];
+            let high = [low[0] + (k % 9) as f32 * 4.0, low[1] + (k % 5) as f32 * 7.0];
+            let mut walls = before_over(&before, List::Walls, low, high);
+            walls.sort_unstable();
+            walls.dedup();
+            world.collision_grid.gather(low, high, &mut out);
+            assert_eq!(out, walls.iter().map(|&i| renumber(i)).collect::<Vec<_>>());
+            // A point's walk is unsorted: the cells' own order.
+            let ground = before_over(&before, List::Ground, low, low);
+            assert_eq!(
+                world.drive_surface_grid.at(low).collect::<Vec<_>>(),
+                ground.iter().map(|&i| renumber(i)).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// A record that stays keeps its triangles' numbers whatever comes and
+    /// goes round it, and a number whose record has left is a triangle that
+    /// is part of nothing, by index too: a contact's history may still ask.
+    #[test]
+    fn a_number_outlives_its_record_harmlessly() {
+        let (a, b, c) = (record(3, 140), record(4, 90), record(5, 210));
+        let mut world = MergedPhysics::default();
+        world
+            .update(&now(&[a.clone(), b.clone(), c.clone()]))
+            .expect("three");
+        let (stays, leaves) = (world.span_of(5).unwrap(), world.span_of(4).unwrap());
+        world.update(&now(&[a.clone(), c.clone()])).expect("two");
+        assert_eq!(world.changed_records, 1);
+        assert_eq!(world.span_of(5), Some(stays));
+        assert_eq!(world.span_of(4), None);
+        assert!(world.triangles.get(leaves.start).is_none());
+        assert_eq!(world.triangles[leaves.start].p, PhysicsTri::inert().p);
+        assert!(world.triangles.get(usize::MAX).is_none());
+        // Past the end of a record that is there, too.
+        assert!(world.triangles.get(world.span_of(3).unwrap().end).is_none());
+        // Its room is free for the next, and nothing else moved.
+        let d = record(6, 30);
+        world.update(&now(&[a, c, d])).expect("three again");
+        assert_eq!(world.span_of(6).unwrap().start, leaves.start);
+        assert_eq!(world.changed_records, 1);
+    }
+
+    /// A record loaded again is another record: the old one out, the new
+    /// one in, though the number is the same; and an update with the same
+    /// set changes nothing.
+    #[test]
+    fn a_reloaded_record_replaces_its_triangles() {
+        let first = record(9, 100);
+        let mut world = MergedPhysics::default();
+        world.update(&now(std::slice::from_ref(&first))).unwrap();
+        world.update(&now(std::slice::from_ref(&first))).unwrap();
+        assert_eq!(world.changed_records, 0);
+        let again = record(9, 160);
+        world.update(&now(std::slice::from_ref(&again))).unwrap();
+        assert_eq!(world.changed_records, 2, "one evicted and one added");
+        assert_eq!(world.evicted_records, 1);
+        assert_eq!(world.triangles.len(), 160);
+        assert_eq!(world.triangles.iter().count(), 160);
+        world.update(&[]).unwrap();
+        assert!(world.records.is_empty() && world.triangles.len() == 0);
         assert_eq!(world.original_collision_triangles, 0);
-        assert_matches_full_build(&world, &[]);
+        assert_eq!(world.drive_surface_grid.at([0.0, 0.0]).count(), 0);
+    }
+
+    /// Records with no collision, one triangle or none near them, alone and
+    /// among others, first and last: as the old merge answers.
+    #[test]
+    fn records_with_no_collision_are_no_trouble() {
+        let sets: [&[(usize, usize)]; 7] = [
+            &[],
+            &[(3, 0)],
+            &[(3, 1)],
+            &[(3, 0), (4, 0)],
+            &[(3, 0), (5, 200), (4, 0)],
+            &[(5, 200), (4, 0), (7, 1)],
+            &[(4, 0)],
+        ];
+        let mut world = MergedPhysics::default();
+        for set in sets {
+            let set = set.iter().map(|&(r, n)| record(r, n)).collect::<Vec<_>>();
+            world.update(&now(&set)).expect("update");
+            let mut before = merge_reference::MergedPhysics::default();
+            before
+                .update(&set.iter().map(|b| b.before.clone()).collect::<Vec<_>>())
+                .expect("reference");
+            assert_answers_alike(&world, &before);
+            for both in &set {
+                let number = both.now.record;
+                assert_eq!(
+                    world.span_of(number).map(|span| span.len()),
+                    before.span_of(number).map(|span| span.len()),
+                    "record {number}"
+                );
+            }
+        }
+    }
+
+    /// The world holds the records' own triangles and no copy: an evicted
+    /// record's memory goes with it.
+    #[test]
+    fn an_evicted_records_memory_is_free_at_once() {
+        let a = record(1, 100).now;
+        let held = Arc::downgrade(&a.physics);
+        let mut world = MergedPhysics::default();
+        world.update(std::slice::from_ref(&a)).unwrap();
+        drop(a);
+        assert!(held.upgrade().is_some());
+        world.update(&[]).unwrap();
+        assert!(held.upgrade().is_none(), "something still holds it");
     }
 }

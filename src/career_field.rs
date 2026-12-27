@@ -12,8 +12,8 @@
 //!   Celica, a TT and a GTO.
 //! - **The skill** (`0x610510`, the descriptor's byte `+0x901`): the
 //!   difficulty byte the race's difficulty (`0x89E7F4`) picks, which the
-//!   driver takes as its skill row, 0 to 9. The port has no difficulty
-//!   setting: normal's byte is taken (ours).
+//!   driver takes as its skill row, 0 to 9: a career race's the profile's
+//!   Career Difficulty ([`difficulty`]).
 //! - **The pace** (`0x425AB0`, `0x783A28`): the shared driver's multiplier
 //!   by the event's driver table (`+0x7D`, `0x89E804`): 0.93, 0.97, 1, 1.
 //! - **The grid**: each car takes the track's slot of its role, which
@@ -33,7 +33,7 @@
 //! (`ai_test_race::Opponent`), its place on the race's route, its progress,
 //! laps and finish.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ai_mellow::Ground;
 use crate::ai_nitrous;
@@ -413,11 +413,12 @@ pub struct Car<'a> {
 /// One opponent's race: its mover and racer, and what the race reads of it.
 #[derive(Clone)]
 pub struct Entrant {
-    /// A LAN race's other player (ours, item 203): its mover placed from
-    /// the network before each step (`Opponent::place_remote`), its
-    /// controller not run; its progress, laps and finish read as any
-    /// racer's.
-    pub remote: bool,
+    /// A LAN race's other player (item 203): what its console sent, set by
+    /// the caller before each step and moved on it (`Opponent::
+    /// remote_frame`), its controller not run; its progress and laps read as
+    /// any racer's, its finish its own console's to say (DRIVERFINISH), never
+    /// judged here.
+    pub remote: Option<ai_test_race::RemoteInput>,
     /// Its slot on the track's grid, from 0 the pole: its role less one
     /// (`race_grid`).
     pub grid: usize,
@@ -502,17 +503,30 @@ pub struct Step {
     /// ticks from the go rounded to 0.01 s (`+0x198`,
     /// `race_board::hundredths`).
     pub finished: Option<(u8, u32)>,
+    /// That finish while its ordinal waits on the racers before it
+    /// ([`Entrant::advance`], [`Step::settle`]).
+    pub crossed: Option<u32>,
     /// Its nitrous began or let go this frame (item 89).
     pub nitrous: Option<ai_nitrous::Event>,
     /// Its controller took a new action this frame: its type and target.
     pub action: Option<(i32, Option<i32>)>,
 }
 
+impl Step {
+    /// The finish racer `racer`'s step came to given its ordinal.
+    pub fn settle(&mut self, racer: usize, standings: &mut Standings) {
+        self.finished = self
+            .crossed
+            .take()
+            .map(|stamped| (standings.finished(racer), stamped));
+    }
+}
+
 impl Entrant {
     /// The opponent `pick` at grid slot `grid`, its mover not made yet.
     pub fn new(grid: usize, pick: &Pick) -> Entrant {
         Entrant {
-            remote: false,
+            remote: None,
             grid,
             driver: pick.driver.clone(),
             car: pick.car.clone(),
@@ -566,7 +580,7 @@ impl Entrant {
         normalisers: &crate::car_ratings::Normalisers,
         car: Car,
         mode: Mode,
-        file: Rc<RouteFile>,
+        file: Arc<RouteFile>,
         grid: ([f32; 3], f32),
         seed: u32,
         role: Role,
@@ -722,6 +736,24 @@ impl Entrant {
         standings: &mut Standings,
         ground: &dyn Ground,
     ) -> Step {
+        let mut step = self.advance(frame, racer, standings, ground);
+        step.settle(racer, standings);
+        step
+    }
+
+    /// [`Self::step`] but its finish's ordinal, [`Step::settle`]'s to give
+    /// (ours, item 62: the racers' steps on the spare cores). It reads the
+    /// standings for its own place and result alone, and another racer's
+    /// finish changes neither before the sort, so the racers of a frame come
+    /// to the same whatever order, and on whatever threads, they are
+    /// advanced, once they are settled in their order.
+    pub fn advance(
+        &mut self,
+        frame: &Frame,
+        racer: usize,
+        standings: &Standings,
+        ground: &dyn Ground,
+    ) -> Step {
         let Some(drive) = self.drive.as_mut() else {
             return Step::default();
         };
@@ -729,9 +761,7 @@ impl Entrant {
         self.clock += frame.dt;
         let mut step = Step {
             five_seconds: (self.clock / 5.0) as i32 > logged,
-            finished: None,
-            nitrous: None,
-            action: None,
+            ..Step::default()
         };
         // `0x5EF2E0`: the countdown's seconds left, or since the go, negated
         // (N76 T03: since the go, not since the clock began, which counts
@@ -776,15 +806,20 @@ impl Entrant {
             backward: frame.setup.backward,
         };
         let before = drive.racer.action.as_ref().map(|a| (a.kind, a.start));
-        if !self.remote {
-            drive.frame(
+        match self.remote.as_ref() {
+            Some(input) => {
+                drive.remote_frame(frame.dt, self.clock, !frame.holding, input, ground);
+            }
+            None => drive.frame(
                 frame.dt,
                 self.clock,
                 if frame.holding { 3 } else { 4 },
                 countdown,
                 ground,
-            );
+            ),
         }
+        // Whether this console judges its finish.
+        let judged = self.remote.is_none();
         for (k, spinner) in self.spinners.iter_mut().enumerate() {
             spinner.step(drive.wheel_spin(k), frame.dt);
         }
@@ -815,10 +850,11 @@ impl Entrant {
                     // their forward start's marker, facing back up the
                     // strip, and their racers never finished.
                     self.progress.update(route, checkpoints, &self.place);
-                    if !standings.has_finished(racer)
+                    if judged
+                        && !standings.has_finished(racer)
                         && self.progress.most >= i32::from(setup.laps.max(1))
                     {
-                        step.finished = Some((standings.finished(racer), stamped));
+                        step.crossed = Some(stamped);
                     }
                     let share = crate::race_route::Progress::fraction(
                         route,
@@ -836,10 +872,11 @@ impl Entrant {
                     if let (Some(before), Some(finish)) =
                         (self.previous, frame.track.finish.as_ref())
                     {
-                        if !standings.has_finished(racer)
+                        if judged
+                            && !standings.has_finished(racer)
                             && finish.crossing(before, at) == Some(true)
                         {
-                            step.finished = Some((standings.finished(racer), stamped));
+                            step.crossed = Some(stamped);
                         }
                     }
                     strip_progress(frame.track, at)
@@ -899,8 +936,8 @@ impl Entrant {
             // A drift's racers finish their laps too: the first to finish
             // starts the countdown (N32, `0x606FA4`); the place is the
             // points'.
-            if !standings.has_finished(racer) && self.laps >= i32::from(setup.laps) {
-                step.finished = Some((standings.finished(racer), stamped));
+            if judged && !standings.has_finished(racer) && self.laps >= i32::from(setup.laps) {
+                step.crossed = Some(stamped);
             }
         }
         step
@@ -962,6 +999,23 @@ impl Entrant {
             drive.handbrake,
             self.laps,
             self.progress.value,
+        )
+    }
+
+    /// What its planning did this frame, for a slow step's line; nothing on
+    /// a frame it only drove.
+    pub fn plan_note(&self) -> String {
+        let Some(racer) = self.drive.as_ref().map(|drive| &drive.racer) else {
+            return String::new();
+        };
+        if !racer.full_plan {
+            return String::new();
+        }
+        format!(
+            ", planned: action {}, {} paths, {} states searched",
+            racer.action.as_ref().map_or(0, |action| action.kind),
+            racer.work.paths,
+            racer.work.states
         )
     }
 }
@@ -1333,7 +1387,7 @@ pub(crate) mod tests {
     struct Field<'a> {
         globalb: &'a [u8],
         normalisers: &'a crate::car_ratings::Normalisers,
-        file: &'a Rc<RouteFile>,
+        file: &'a Arc<RouteFile>,
         track: &'a Track,
         cars: usize,
         pace: f32,
@@ -1357,7 +1411,7 @@ pub(crate) mod tests {
                     full: None,
                 },
                 Mode::Circuit,
-                Rc::clone(self.file),
+                Arc::clone(self.file),
                 self.track.grid[entrant.grid],
                 pick.seed,
                 role,
@@ -1417,7 +1471,7 @@ pub(crate) mod tests {
             Some(track.start.point),
             track.finish.map(|line| line.point),
         );
-        let file = Rc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
+        let file = Arc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
         let normalisers = crate::car_ratings::Normalisers::parse(&globalb).unwrap();
         // The route's own heights under the cars (item 180: the racers'
         // locator weighs a height ten times a metre across).
@@ -1628,7 +1682,7 @@ pub(crate) mod tests {
             Some(track.start.point),
             track.finish.map(|line| line.point),
         );
-        let file = Rc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
+        let file = Arc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
         let normalisers = crate::car_ratings::Normalisers::parse(&globalb).unwrap();
         let ground = crate::ai_racer::route_surface::RouteSurface::of(&file);
         let race = race(&catalogue, &globalb, "S2_CIRCUIT_2");
@@ -1879,7 +1933,7 @@ pub(crate) mod tests {
             Checkpoints::of(&drag_route, Some(track.start.point), Some(finish.point));
         let setup = crate::test_track::setup(1);
         assert!(setup.sprint() && setup.mode == Mode::Drag);
-        let file = Rc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
+        let file = Arc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
         let normalisers = crate::car_ratings::Normalisers::parse(&globalb).unwrap();
         let ground = Flat(track.grid[1].0[2]);
         // The drag career's events, against the canon 240SX.
@@ -1904,7 +1958,7 @@ pub(crate) mod tests {
                     full: Some((crate::vita_vehicle::tests::canon_config(), 0.0)),
                 },
                 Mode::Drag,
-                Rc::clone(&file),
+                Arc::clone(&file),
                 track.grid[entrant.grid],
                 pick.seed,
                 // A drag builds its race route (`0x57A6CB`), as the game's
@@ -2025,7 +2079,7 @@ pub(crate) mod tests {
             Some(track.start.point),
             track.finish.map(|line| line.point),
         );
-        let file = Rc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
+        let file = Arc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
         let normalisers = crate::car_ratings::Normalisers::parse(&globalb).unwrap();
         let ground = Flat(track.grid[1].0[2]);
         let race = race(&catalogue, &globalb, "S2_CIRCUIT_2");
@@ -2046,7 +2100,7 @@ pub(crate) mod tests {
                     full: Some((crate::vita_vehicle::tests::canon_config(), 0.0)),
                 },
                 Mode::Drift,
-                Rc::clone(&file),
+                Arc::clone(&file),
                 track.grid[entrant.grid],
                 pick.seed,
                 entrant.role(index + 1, picks.len() + 1, 1.0, true),
@@ -2056,6 +2110,11 @@ pub(crate) mod tests {
             entrants.push(entrant);
         }
         let mut standings = Standings::new(1 + entrants.len());
+        // The same field advanced on helpers, on the stack the runtime gives
+        // them (item 62): the full-physics cars to the bit too.
+        let pool =
+            crate::fork_join::ForkJoin::new(2, crate::fork_join::HELPER_STACK, Arc::new(|_| {}));
+        let (mut twins, mut twin_standings) = (entrants.clone(), standings.clone());
         let dt = 1.0 / 60.0;
         let mut game = 0.0f32;
         for _ in 0..(60 * 60) {
@@ -2075,11 +2134,33 @@ pub(crate) mod tests {
             // moves, is not on the road.
             let tick = (entrants.first().map_or(0.0, |e| e.clock) * 4000.0) as u32;
             let about = others(&entrants, None, tick);
+            let mut turns: Vec<_> = twins
+                .iter_mut()
+                .map(|twin| (twin, Step::default()))
+                .collect();
+            pool.each(&mut turns, &|index, (twin, result)| {
+                if let Some(drive) = twin.drive.as_mut() {
+                    drive.others.clone_from(&about);
+                }
+                *result = twin.advance(&step, index + 1, &twin_standings, &ground);
+            });
+            let mut helped: Vec<Step> = turns.into_iter().map(|(_, result)| result).collect();
+            for (index, result) in helped.iter_mut().enumerate() {
+                result.settle(index + 1, &mut twin_standings);
+            }
             for (index, entrant) in entrants.iter_mut().enumerate() {
                 if let Some(drive) = entrant.drive.as_mut() {
                     drive.others.clone_from(&about);
                 }
                 let result = entrant.step(&step, index + 1, &mut standings, &ground);
+                assert_eq!(helped[index], result);
+                let bits = |entrant: &Entrant| {
+                    let drive = entrant.drive.as_ref().unwrap();
+                    let [x, y, z] = drive.position();
+                    let [vx, vy, vz] = drive.velocity();
+                    [x, y, z, vx, vy, vz, drive.rpm(), entrant.standing].map(f32::to_bits)
+                };
+                assert_eq!(bits(&twins[index]), bits(entrant), "at {game}");
                 if let Some((ordinal, ticks)) = result.finished {
                     let clock = crate::race_board::tick_seconds(ticks);
                     println!("{} finished {ordinal} at {clock:.1} s", entrant.car);
@@ -2091,6 +2172,8 @@ pub(crate) mod tests {
             }
             game += dt;
         }
+        assert_eq!(twin_standings, standings);
+        assert!(pool.take_helped() > 1000);
         // Each drove most of a lap of the track's (a progress past one and a
         // half, the grid being the lap's end) or made it.
         for (index, entrant) in entrants.iter().enumerate() {
@@ -2185,7 +2268,7 @@ pub(crate) mod tests {
             Some(track.start.point),
             track.finish.map(|line| line.point),
         );
-        let file = Rc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
+        let file = Arc::new(crate::ai_route::parse_route_file(&routes).expect("its lines"));
         // The heights the route file holds: a Bayview circuit is not flat.
         let heights: Vec<f32> = file
             .network
@@ -2231,7 +2314,7 @@ pub(crate) mod tests {
                     full: None,
                 },
                 Mode::Circuit,
-                Rc::clone(&file),
+                Arc::clone(&file),
                 track.grid[entrant.grid],
                 pick.seed,
                 entrant.role(index + 1, picks.len() + 1, 1.0, true),

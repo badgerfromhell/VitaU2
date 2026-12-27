@@ -16,8 +16,10 @@
 //! A supplement object (a record above index 280, with no topology) belongs
 //! to the record whose rectangle contains the centre of its bounds, decided
 //! by `VitaResidencyIndex::target_record_at_position`; an object no
-//! rectangle contains goes to the lowest-indexed record its bounds touch.
-//! Every triangle on the map is therefore in exactly one file.
+//! rectangle contains goes to the lowest-indexed record its bounds touch,
+//! and a stray, whose bounds touch none, to the nearest record, which draws
+//! it and lets nothing collide with it ([`stray_owner`]). Every triangle on
+//! the map is therefore in exactly one file.
 //!
 //! A held record's are not (item 90, N5, [`cook_held`]): a panorama and a
 //! far row's world objects are drawn from their own record, which the
@@ -129,12 +131,16 @@ pub const COOKED_RECORD_VERSION: u32 = 1;
 /// `v24` for the build after v75: Region B's trams as animated parts
 /// (item 31, group 55).
 ///
+/// `v25` for the build after v91.4: the scenery and the posts no record
+/// held, and the cutouts in one band (`COOKED_SCHEMA_VERSION` 23). Its
+/// stream excerpt holds the scenery's wooshes too.
+///
 /// Moved from `v3` to `v4` for v48. `COOKED_SCHEMA_VERSION` 2 already makes
 /// the fingerprint, and so the filename, different, so v47's files would
 /// simply never be matched. Moving the directory as well means the old set
 /// can be deleted as a folder instead of leaving 279 MiB of unreachable
 /// files sitting beside the new ones.
-pub const COOKED_RECORD_DIRECTORY: &str = concat!(env!("NFSU2_DATA_ROOT"), "/cooked/v24");
+pub const COOKED_RECORD_DIRECTORY: &str = concat!(env!("NFSU2_DATA_ROOT"), "/cooked/v25");
 /// A record is a few megabytes; anything past this is a corrupt length.
 pub const COOKED_RECORD_MAXIMUM_BYTES: usize = 64 * 1024 * 1024;
 /// How far past the record's own rectangle the neighbours it resolves solids
@@ -679,6 +685,27 @@ fn supplement_owner(
     })
 }
 
+/// The record drawing a supplement object that touches no record's
+/// rectangle ([`supplement_owner`] has none for it): the nearest one, the
+/// lowest-indexed on a tie. Forty of Bayview's objects are strays, up to
+/// 59 m off (four walls of trees, the Averson Hotel's sign, the casino's
+/// searchlights and lit windows), and the grass, the concrete and the far
+/// buildings round the test tracks; the original draws them, its sections'
+/// visible lists naming their containers whatever their collision covers.
+///
+/// Nothing collides with one: past every record's collision rectangle the
+/// original has no polygon, so no car of its stands there.
+fn stray_owner(
+    residency_index: &crate::vita_residency::VitaResidencyIndex,
+    object: &world_scene::SceneObject,
+) -> Option<usize> {
+    let bounds = world_semantics::bounds_xy(object.bounds_min, object.bounds_max)?;
+    residency_index
+        .nearest_record(bounds)
+        .filter(|&(_, away)| away > 0.0)
+        .map(|(record, _)| record)
+}
+
 /// What a record is cooked from: its region, and every triangle it emits
 /// with the terrain closure already applied. [`cook_record`] turns this into
 /// the file; a probe reads it to see exactly what the cook saw.
@@ -691,7 +718,8 @@ pub struct RecordSources {
     pub triangles: Vec<SourceTri>,
     pub names: CollisionSourceNames,
     /// How many of `triangles` came from the record's own sections; the
-    /// supplement objects it owns follow them.
+    /// supplement objects it owns follow them, and then the strays it draws
+    /// ([`stray_owner`]).
     pub primary_triangles: usize,
     /// `region.sections[..own_sections]` are the record's own, and
     /// `[own_sections..resolve_sections]` its neighbours'; the supplements
@@ -749,7 +777,8 @@ pub fn record_sources(inputs: &PrepareInputs<'_>, record: usize) -> Result<Recor
         .bounds();
 
     // Inputs: this record first, then every neighbour it may borrow a solid
-    // from, then the supplements that reach into its rectangle.
+    // from, then the supplements that reach into its rectangle or hold a
+    // stray nearest it.
     let target_bytes = vita_stream::read_stream_record(inputs.stream_path, target)?;
     let neighbours = inputs
         .residency_index
@@ -767,10 +796,13 @@ pub fn record_sources(inputs: &PrepareInputs<'_>, record: usize) -> Result<Recor
             other_record,
         )?);
     }
-    let supplements =
-        inputs
-            .supplemental_index
-            .load_for_bounds(directory, inputs.stream_path, rect, 0.0)?;
+    let supplements = inputs.supplemental_index.load_for_record(
+        directory,
+        inputs.stream_path,
+        inputs.residency_index,
+        record,
+        inputs.visible,
+    )?;
 
     let mut region_inputs = Vec::<(&[u8], usize)>::new();
     let own_sections = world::scenery_container_count(&target_bytes).map_err(|e| e.to_string())?;
@@ -850,13 +882,21 @@ pub fn record_sources(inputs: &PrepareInputs<'_>, record: usize) -> Result<Recor
             && supplement_owner(residency_index, object) == Some(record)
             && shown(section_index, object, false)
     };
+    // Not a far row's, which its own record draws ([`cook_held`]).
+    let admit_stray = |section_index: usize, object: &world_scene::SceneObject| {
+        section_index >= resolve_sections
+            && !far[section_index]
+            && stray_owner(residency_index, object) == Some(record)
+            && shown(section_index, object, false)
+    };
     let capacity =
         region_cook::placed_triangle_upper_bound(&region, &admit_primary, inputs.animation)?
             + region_cook::placed_triangle_upper_bound(
                 &region,
                 &admit_supplement,
                 inputs.animation,
-            )?;
+            )?
+            + region_cook::placed_triangle_upper_bound(&region, &admit_stray, inputs.animation)?;
     let mut triangles = Vec::<SourceTri>::new();
     triangles.try_reserve_exact(capacity).map_err(|error| {
         format!(
@@ -910,6 +950,25 @@ pub fn record_sources(inputs: &PrepareInputs<'_>, record: usize) -> Result<Recor
         &mut names,
         &mut ignore,
     )?;
+    // The strays are drawn and no more.
+    let strays = triangles.len();
+    region_cook::extract_source_triangles(
+        &region,
+        &admit_stray,
+        breakables.as_ref(),
+        &mut triangles,
+        &mut props,
+        inputs.animation,
+        &mut anim_parts,
+        &mut CollisionSourceNames::default(),
+        &mut ignore,
+    )?;
+    for triangle in &mut triangles[strays..] {
+        triangle.drive_surface = false;
+        triangle.drive_surface_priority = 0;
+        triangle.body_collision = false;
+        triangle.route_partition = false;
+    }
 
     // Terrain faces the extraction opened provisionally are decided here,
     // against the ground on either side of each, and the original's fence is
@@ -1030,7 +1089,10 @@ pub fn record_sources(inputs: &PrepareInputs<'_>, record: usize) -> Result<Recor
                     )
                     .map(|placed| placed.is_some())
                 };
-                if admitted(&admit_primary)? || admitted(&admit_supplement)? {
+                if admitted(&admit_primary)?
+                    || admitted(&admit_supplement)?
+                    || admitted(&admit_stray)?
+                {
                     flares.extend(crate::world_flares::marker_flares(
                         solid,
                         object.position,
@@ -1387,6 +1449,14 @@ pub fn cook_held(
         .map(|section| section.section_number as u16)
         .collect();
     let far = far_sections(&numbers, 0, inputs.visible);
+    // A far row's own aggregate of distant materials is drawn as the
+    // original draws it, where a visible list names it: Bayview's `Object01`
+    // (`C97`), the far shore across the water, a kilometre wide. A primary
+    // record still leaves one out: drawn from there it stood as a sheet over
+    // `D24`'s garden path.
+    for (section, &far) in region.sections.iter_mut().zip(&far) {
+        section.distant_aggregates = far;
+    }
     let admit = |section_index: usize, object: &world_scene::SceneObject| {
         (world_semantics::is_drawable_backdrop(&object.scenery_name)
             || (far[section_index] && world_semantics::is_local_world_object(&object.scenery_name)))
@@ -3312,6 +3382,72 @@ mod tests {
             0
         );
         assert!(cook(Some(&visible), record_of("A41")).render_triangle_count > 0);
+    }
+
+    /// Region G's strays, the ground and the buildings round the test tracks
+    /// that touch no record's rectangle: a supplement object has an owner or
+    /// is a stray, never both, the nearest record reads the strays' sections
+    /// and draws them, and nothing collides with one.
+    #[test]
+    fn region_g_draws_its_strays_from_the_nearest_record() {
+        const BUNDLE: &str = "../nfsu2/TRACKS/L4RG.BUN";
+        const STREAM_G: &str = "../nfsu2/TRACKS/STREAML4RG.BUN";
+        let Ok(bundle) = fs::read(BUNDLE) else {
+            return;
+        };
+        let directory = track_streamer::parse_track_streamer(&bundle).expect("directory");
+        let residency_index =
+            vita_residency::VitaResidencyIndex::build_range(&directory, STREAM_G, 6..=31)
+                .expect("index");
+        let supplemental_index = vita_supplements::VitaSupplementIndex::build(&directory, STREAM_G)
+            .expect("supplements");
+        let y0_bytes = region_cook::read_y0(&directory, STREAM_G).expect("Y0");
+        let auxiliary = region_cook::read_auxiliary_banks(&directory, STREAM_G).expect("banks");
+        let auxiliary_inputs = auxiliary.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let visible = crate::drivable_sections::DrivableSections::parse(&bundle).expect("visible");
+        let inputs = PrepareInputs {
+            directory: &directory,
+            residency_index: &residency_index,
+            supplemental_index: &supplemental_index,
+            stream_path: STREAM_G,
+            y0_bytes: &y0_bytes,
+            auxiliary_tpk_bytes: &auxiliary_inputs,
+            global_tpk_bytes: &[],
+            routes: None,
+            scenery: None,
+            animation: None,
+            barriers: None,
+            visible: Some(&visible),
+        };
+        // `R28`, the nearest to 8,321 faces of them.
+        let sources = record_sources(&inputs, 14).expect("sources");
+        let supplements = &sources.region.sections[sources.resolve_sections..];
+        let mut strays = 0;
+        for object in supplements.iter().flat_map(|section| &section.objects) {
+            let stray = stray_owner(&residency_index, object);
+            assert!(stray.is_none() || supplement_owner(&residency_index, object).is_none());
+            strays += usize::from(stray == Some(14));
+        }
+        assert!(strays > 0);
+        // They are the last of the record's faces.
+        let last = &sources.triangles[sources.triangles.len() - 8000..];
+        for triangle in last {
+            let axis = |axis: usize, pick: fn(f32, f32) -> f32| {
+                triangle
+                    .p
+                    .iter()
+                    .map(|point| point[axis])
+                    .reduce(pick)
+                    .unwrap()
+            };
+            let bounds = (
+                [axis(0, f32::min), axis(1, f32::min)],
+                [axis(0, f32::max), axis(1, f32::max)],
+            );
+            let (_, away) = residency_index.nearest_record(bounds).expect("a record");
+            assert!(away > 0.0);
+            assert!(!triangle.drive_surface && !triangle.body_collision);
+        }
     }
 
     /// Every primary triangle of a neighbourhood is in exactly one of its

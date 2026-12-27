@@ -24,10 +24,17 @@
 //! look-at with the world's up, the noise rotation (`0x441340`), the near
 //! plane, the letterbox, and the depth of field.
 //!
-//! Not built: the world and car constraints (`0x444190`, `0x44AC10`, set on
-//! 71 and 70 keys of the 296, none in the six race intros' cameras), the
-//! committed readback's derivatives (`0x447280`), the smooth entry (every
-//! installed key's is 0) and the FX call (every installed intensity is 0).
+//! **The other modes.** The same format holds the instant replay's
+//! cameras: the generic groups (mode 2) and the regions' own, one a road of
+//! the race route's file (`0x8003B200` in `TRACKS/L4R?.BUN`, mode 1). Their
+//! choice, their time, the captured orientation, the lag and the
+//! constraints against the world and the cars (`0x444190`, `0x44AC10`,
+//! `camera_constraint`) are `replay_shots`'. None of the race intros'
+//! keys (mode 0) asks for a constraint.
+//!
+//! Left out, as no installed key asks for them: the smooth entry (every
+//! key's is 0) and the FX call (every intensity is 0). Not built: the
+//! committed readback's derivatives (`0x447280`).
 
 use crate::ai_driver::sine16;
 use crate::ai_planner::{asin16, heading16};
@@ -154,6 +161,8 @@ pub struct CamTrack {
     /// Where its header is in the file.
     pub offset: usize,
     pub name: String,
+    /// `+0x0C`: how long a generic track lasts, seconds.
+    pub length: f32,
     pub keys: Vec<Key>,
 }
 
@@ -221,6 +230,7 @@ pub fn parse_groups(bytes: &[u8]) -> Vec<Group> {
                 tracks.push(CamTrack {
                     offset: p,
                     name,
+                    length: f32_at(bytes, p + 0x0C).unwrap_or(0.0),
                     keys,
                 });
                 p += 32 + KEY_BYTES * keys_count as usize;
@@ -270,6 +280,26 @@ pub fn key_time(times: &[f32], i: i32) -> f32 {
     }
 }
 
+impl CamTrack {
+    /// [`key_index`] on the track's own keys.
+    pub fn index_at(&self, t: f32) -> i32 {
+        let mut i = self.keys.len() as i32 - 1;
+        while i > 0 && !(self.keys[i as usize].time <= t) {
+            i -= 1;
+        }
+        i
+    }
+
+    /// [`key_time`] on the track's own keys.
+    pub fn time_of(&self, i: i32) -> f32 {
+        if i < 0 {
+            0.0
+        } else {
+            self.keys.get(i as usize).map_or(1.0, |key| key.time)
+        }
+    }
+}
+
 /// `0x4418E0`: the address of key `i` of a track at `base` of `count` keys,
 /// `None` unless `i` is `min(max(i, 0), count - 1)` (a track with no keys
 /// and index -1 passes, as the original's literal compare does).
@@ -306,13 +336,12 @@ pub fn resolve(groups: &[Group], hash: u32, camera: u32, t: f32) -> Resolved<'_>
     }
     match group.track(camera) {
         Some(track) => {
-            let times: Vec<f32> = track.keys.iter().map(|k| k.time).collect();
-            let index = key_index(&times, t);
+            let index = track.index_at(t);
             Resolved::Track {
                 track,
                 index,
-                start: key_time(&times, index),
-                end: key_time(&times, index + 1),
+                start: track.time_of(index),
+                end: track.time_of(index + 1),
             }
         }
         None => {
@@ -425,7 +454,7 @@ pub struct Tangent {
 
 /// `0x44A160`/`0x4434F0`: whether the neighbour continues the curve at the
 /// end `end` of `key` (its `nend`).
-fn compatible(key: &Key, end: bool, next: &Key, nend: bool) -> bool {
+pub fn compatible(key: &Key, end: bool, next: &Key, nend: bool) -> bool {
     if key.kind != next.kind || key.eye_space != next.eye_space || key.look_space != next.look_space
     {
         return false;
@@ -498,9 +527,8 @@ pub fn tangents(track: &CamTrack, i: usize, end: bool, mirror: bool, ground: Gro
         };
     }
     let next = next.expect("a blend has a neighbour");
-    let times: Vec<f32> = keys.iter().map(|k| k.time).collect();
-    let d = f(w(key_time(&times, i as i32 + 1)) - w(key_time(&times, i as i32)));
-    let dn = w(key_time(&times, j + 1)) - w(key_time(&times, j));
+    let d = f(w(track.time_of(i as i32 + 1)) - w(track.time_of(i as i32)));
+    let dn = w(track.time_of(j + 1)) - w(track.time_of(j));
     let mut r = d / (dn + d);
     let weight = 1.0 - r;
     if f(dn) > EPSILON64 {
@@ -978,8 +1006,18 @@ pub fn finish(
     clock: i32,
     mode: i32,
 ) -> Finished {
-    let eye = space(ch.eye, key.eye_space, car, scene);
-    let look = space(ch.look, key.look_space, car, scene);
+    finish_at(
+        ch,
+        space(ch.eye, key.eye_space, car, scene),
+        space(ch.look, key.look_space, car, scene),
+        clock,
+        mode,
+    )
+}
+
+/// The finish from the eye and look in the world's space (the driving
+/// cameras' lag is taken off them first, `replay_shots`).
+pub fn finish_at(ch: &Channels, eye: [f32; 3], look: [f32; 3], clock: i32, mode: i32) -> Finished {
     let between = sub3(look, eye).map(w);
     let distance = f(dot3(between, between).sqrt()) as f32;
     let view = look_at(eye, look, [0.0, 0.0, 1.0]);
@@ -1002,21 +1040,45 @@ pub fn finish(
     }
 }
 
+/// How far `t` is through key `i`, from its start to the next's (`+0x6C`,
+/// `+0x70`).
+pub fn share(track: &CamTrack, i: usize, t: f32) -> f64 {
+    let start = w(track.time_of(i as i32));
+    let end = w(track.time_of(i as i32 + 1));
+    if end > start {
+        f((w(t) - start) / (end - start))
+    } else {
+        0.0
+    }
+}
+
+impl Finished {
+    /// The camera as the frame uses it (`0x447280`).
+    pub fn view(&self) -> View {
+        let (eye, forward, look) = recover(&self.noise.view, self.distance);
+        View {
+            matrix: self.noise.view,
+            eye,
+            look,
+            forward,
+            up: [self.noise.view[1], self.noise.view[5], self.noise.view[9]],
+            distance: self.distance,
+            fov_word: self.effects.lens_word,
+            near: self.effects.near,
+            letterbox: self.effects.letterbox,
+            dof: self.effects.dof,
+        }
+    }
+}
+
 /// The camera at normalised time `t` of `track`; `None` outside 0 to 1.
 pub fn evaluate(track: &CamTrack, t: f32, inputs: &Inputs) -> Option<View> {
     if !(0.0..=1.0).contains(&t) || track.keys.is_empty() {
         return None;
     }
-    let times: Vec<f32> = track.keys.iter().map(|k| k.time).collect();
-    let i = key_index(&times, t).max(0) as usize;
+    let i = track.index_at(t).max(0) as usize;
     let key = &track.keys[i];
-    let start = w(key_time(&times, i as i32));
-    let end = w(key_time(&times, i as i32 + 1));
-    let u = if end > start {
-        f((w(t) - start) / (end - start))
-    } else {
-        0.0
-    };
+    let u = share(track, i, t);
     // The scene-space ends follow the ground (`0x4427C0`): the world point
     // under each end, through the scene's matrix, less its origin's height.
     let origin = inputs.scene[14];
@@ -1031,19 +1093,7 @@ pub fn evaluate(track: &CamTrack, t: f32, inputs: &Inputs) -> Option<View> {
     };
     let ch = channels(track, i, u, inputs.mirror, &ground);
     let done = finish(&ch, key, &inputs.car, &inputs.scene, inputs.clock, 0);
-    let (eye, forward, look) = recover(&done.noise.view, done.distance);
-    Some(View {
-        matrix: done.noise.view,
-        eye,
-        look,
-        forward,
-        up: [done.noise.view[1], done.noise.view[5], done.noise.view[9]],
-        distance: done.distance,
-        fov_word: done.effects.lens_word,
-        near: done.effects.near,
-        letterbox: done.effects.letterbox,
-        dof: done.effects.dof,
-    })
+    Some(done.view())
 }
 
 // ---------------------------------------------------------------------------

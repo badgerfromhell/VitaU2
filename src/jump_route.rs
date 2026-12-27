@@ -338,6 +338,7 @@ mod tests {
         let world = TrackerWorld {
             network: &file.network,
             order: &order,
+            index: None,
             intersections: &file.intersections,
             endpoints: &file.endpoints,
             stacks: &file.stacks,

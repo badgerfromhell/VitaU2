@@ -35,7 +35,7 @@
 //! intermediates with an `f32` store wherever the instructions store.
 
 use crate::ai_driver::sine16;
-use crate::regional_grid::{Grid, Query};
+use crate::regional_grid::Grid;
 use crate::sky::bstring_hash;
 
 /// The resource's name (`0x7A9408`) and `bStringHash`.
@@ -123,23 +123,24 @@ pub fn oscillator(x: f64, time: f64, disabled: bool, forced: bool) -> Oscillator
 /// What `0x61E380` found at a point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
-    pub query: Query,
+    /// The grid's row there.
+    pub row: usize,
     pub oscillator: Oscillator,
     pub value: f64,
 }
 
 /// `0x61E380`: the grid's row at `(x, y)` gated by the oscillator.
 pub fn target(grid: &Grid, x: f64, y: f64, time: f64, disabled: bool, forced: bool) -> Target {
-    let query = grid.query(x, y);
+    let found = grid.row_at(x, y);
     let oscillator = oscillator(x, time, disabled, forced);
-    let row = grid.row(query.row);
+    let row = grid.row(found);
     let value = if row[1] >= oscillator.value {
         row[0]
     } else {
         0.0
     };
     Target {
-        query,
+        row: found,
         oscillator,
         value,
     }

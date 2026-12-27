@@ -22,9 +22,9 @@
 //! caller hands the node.
 
 use crate::ai_collection::{
-    bridge, cached, cleanup, curve, envelope, extend, goal, i8_of, lane_progress, process_corners,
-    prune, seed_speeds, Collection, Connection, ConnectionPolicy, Element, ExtendInput, GoalInput,
-    LaneProgress, Network, ProgressInput, Segment, Thresholds, LANES,
+    bridge_with, cached, cleanup, envelope, extend, goal, i8_of, lane_progress, process_corners,
+    prune, seed_speeds, turn, Collection, Connection, ConnectionPolicy, Element, ExtendInput,
+    GoalInput, LaneProgress, Network, ProgressFacts, Segment, Thresholds, LANES,
 };
 use crate::ai_planner::{
     extent, heading16, lane_fallback, lane_step, locate_by, lookahead, mapped, path_append,
@@ -53,14 +53,21 @@ pub struct RouteFile {
     /// node (`+0x06`): the node `0x5D3F80` returns whatever the type, which
     /// the cache's cleanup looks for in the collection (`0x41D0E0`).
     pub endpoints: Vec<[i16; 2]>,
-    /// Each connection's race coordinate and stacked ends by id, which the
-    /// human's controller reads for a section stacked over another
-    /// (`0x418620`).
+    /// The connections' race coordinates and stacked ends, in their order,
+    /// which the human's controller reads for a section stacked over another
+    /// (`0x418620`): those with both ends on a node, and none in a file with
+    /// no race coordinates.
     pub stacks: Vec<Stack>,
     /// Each connection by id: its flags (`+0x0C`) and its two ends, the
     /// nodes (`+0x04`, `+0x06`) and the routes (`+0x08`, `+0x0A`), which the
     /// speeds' build links across (`route_speeds`).
     pub links: Vec<(u32, [i16; 4])>,
+    /// The chase's search's tables over the network, made once: it searches
+    /// at every full planning.
+    pub roads: crate::ai_chase::Roads,
+    /// Each route's extents in the network's order, kept together: a racer
+    /// that lost its route asks every one of them ([`acquire_near`]).
+    pub extents: Vec<Extent>,
 }
 
 /// A connection record's race coordinate (`+0x00`, 0 in free roam's file)
@@ -198,7 +205,10 @@ pub fn parse_route_file(data: &[u8]) -> Result<RouteFile, String> {
         .iter()
         .map(|(_, [_, point_b, _, route_b])| [*route_b, *point_b])
         .collect();
-    let stacks = chunks
+    // Only those with both ends on a loaded node can be taken, and only by a
+    // race coordinate: free roam's file has none, and its 3,289 were walked
+    // every frame by the player's tracker (ours, item 62).
+    let mut stacks: Vec<Stack> = chunks
         .get(&CONNECTIONS)
         .map(|payload| {
             payload
@@ -213,10 +223,20 @@ pub fn parse_route_file(data: &[u8]) -> Result<RouteFile, String> {
                         second: [s(0x1A), s(0x1E)],
                     }
                 })
+                .filter(|stack| {
+                    [stack.first, stack.second]
+                        .iter()
+                        .all(|end| Stack::end(&network, *end).is_some())
+                })
                 .collect()
         })
         .unwrap_or_default();
+    if stacks.iter().all(|stack| stack.coord == 0.0) {
+        stacks = Vec::new();
+    }
     Ok(RouteFile {
+        roads: crate::ai_chase::Roads::new(&network),
+        extents: network.iter().map(|(id, s)| Extent::new(*id, s)).collect(),
         network,
         intersections,
         endpoints,
@@ -981,7 +1001,7 @@ pub fn refresh_collection(
     );
     collection.special_coord = extended.stamp;
     seed_speeds(&mut collection.elements, &input.tuning.acceleration);
-    bridge(&mut collection.elements, old_count as i64 - 1);
+    bridge_with(&mut collection.elements, old_count as i64 - 1, |_| {});
     process_corners(
         &mut collection.elements,
         &mut collection.records,
@@ -989,12 +1009,12 @@ pub fn refresh_collection(
         input.tuning.braking,
         &input.tuning.acceleration,
     );
-    let progress_inputs: Vec<ProgressInput> = collection
-        .elements
-        .iter()
-        .map(|e| progress_input(e, input.network, input.intersections))
-        .collect();
-    route.progress = lane_progress(&collection.elements, &progress_inputs, collection.ad);
+    let facts = RoadFacts {
+        network: input.network,
+        intersections: input.intersections,
+        last: None,
+    };
+    route.progress = lane_progress(&collection.elements, facts, collection.ad);
     apply_envelope(collection, input.car);
     let count = collection.elements.len() as i64;
     if count == 0 {
@@ -1013,33 +1033,60 @@ pub fn refresh_collection(
 
 /// What `0x418AE0` reads of an element: its segment's centre-line bytes, an
 /// active intersection at its node (`0x5D8920`, `0x410BF0`: both crossing
-/// routes loaded) and its node's connections' flags.
-fn progress_input(e: &Element, network: &Network, intersections: &[[i16; 2]]) -> ProgressInput {
-    let segment = network.get(&e.segment);
-    let side =
-        |r: usize| segment.is_some_and(|s| s.available(0x74 + 8 * r) || s.available(0x75 + 8 * r));
-    let at = ((e.node.flags >> 19) & 63) as usize;
-    let intersection_active = at != 63
-        && intersections.get(at).is_some_and(|routes| {
-            routes.iter().all(|route| {
-                *route >= 0
-                    && network
-                        .get(&i32::from(*route))
-                        .is_some_and(|s| s.flags & (1 << 6) != 0)
+/// routes loaded) and its node's connections' flags. The segment last looked
+/// up is kept: a collection has one or two.
+struct RoadFacts<'a> {
+    network: &'a Network,
+    intersections: &'a [[i16; 2]],
+    last: Option<(i32, Option<&'a Segment>)>,
+}
+
+impl<'a> RoadFacts<'a> {
+    fn segment(&mut self, id: i32) -> Option<&'a Segment> {
+        match self.last {
+            Some((last, segment)) if last == id => segment,
+            _ => {
+                let segment = self.network.get(&id);
+                self.last = Some((id, segment));
+                segment
+            }
+        }
+    }
+}
+
+impl ProgressFacts for RoadFacts<'_> {
+    fn lanes(&mut self, _: usize, e: &Element) -> ([bool; 2], [bool; 10]) {
+        let segment = self.segment(e.segment);
+        let side = |r: usize| {
+            segment.is_some_and(|s| s.available(0x74 + 8 * r) || s.available(0x75 + 8 * r))
+        };
+        // `0x411CE0`: lanes 2 to 5 by the segment's bytes (`+0x82`), not the
+        // node's lane offsets.
+        let lanes = std::array::from_fn(|k| segment.is_some_and(|s| s.available(0x82 + k)));
+        ([side(0), side(1)], lanes)
+    }
+
+    fn intersection(&mut self, _: usize, e: &Element) -> bool {
+        let at = ((e.node.flags >> 19) & 63) as usize;
+        at != 63
+            && self.intersections.get(at).is_some_and(|routes| {
+                routes.iter().all(|route| {
+                    *route >= 0
+                        && self
+                            .network
+                            .get(&i32::from(*route))
+                            .is_some_and(|s| s.flags & (1 << 6) != 0)
+                })
             })
-        });
-    let connection_flags = segment
-        .and_then(|s| s.connections.get(&e.index))
-        .map(|list| list.iter().map(|c| c.flags).collect())
-        .unwrap_or_default();
-    // `0x411CE0`: lanes 2 to 5 by the segment's bytes (`+0x82`), not the
-    // node's lane offsets.
-    let lanes = std::array::from_fn(|k| segment.is_some_and(|s| s.available(0x82 + k)));
-    ProgressInput {
-        side: [side(0), side(1)],
-        lanes,
-        intersection_active,
-        connection_flags,
+    }
+
+    fn connections(&mut self, _: usize, e: &Element, each: &mut dyn FnMut(u32)) {
+        if let Some(list) = self
+            .segment(e.segment)
+            .and_then(|s| s.connections.get(&e.index))
+        {
+            list.iter().for_each(|c| each(c.flags));
+        }
     }
 }
 
@@ -1052,13 +1099,14 @@ fn apply_envelope(collection: &mut Collection, car: [f32; 3]) {
     }
     let found = locate_elements(elements, 0, car, 0, 0.0, 0);
     let start = found.index.max(0) as usize;
-    let coords: Vec<f64> = elements.iter().map(|e| c(e.coord)).collect();
-    let lane_points: Vec<[f32; 2]> = elements.iter().map(|e| e.lane_point(0)).collect();
-    let (value, _) = curve(&coords, &lane_points, start, -1.0);
-    let bounds = envelope(elements, value);
-    for (e, bounds) in elements.iter_mut().zip(bounds) {
-        e.bounds = bounds;
-    }
+    let (value, _) = turn(
+        elements.len(),
+        |i| c(elements[i].coord),
+        |i| elements[i].lane_point(0),
+        start,
+        -1.0,
+    );
+    envelope(elements, value);
 }
 
 /// An element's lateral step length (`virtual18`, `0x40B050`): back to its
@@ -1181,35 +1229,64 @@ pub fn extend_path(
     car: &PlanCar,
     modes: &RaceModes,
 ) {
-    let elements = &collection.elements;
+    if let Some(from) = extension_start(path, &collection.elements, row, request.lane) {
+        let margin = (c(row.half_width) + c(tolerance)) as f32;
+        extend_on(path, collection, network, from, request, margin, car, modes);
+    }
+}
+
+/// Where a path goes on from: the next element and the last point's offset
+/// from the lane's line there; `None` where it cannot.
+fn extension_start(
+    path: &Path,
+    elements: &[Element],
+    row: &OwnRow,
+    lane: i32,
+) -> Option<(usize, f32)> {
     if elements.is_empty() || path.nodes.len() >= PATH_CAPACITY {
-        return;
+        return None;
     }
+    let Some(&last) = path.nodes.last() else {
+        let next = ((row.index + 1) as usize).min(elements.len() - 1);
+        return Some((next, row.offset(lane)));
+    };
+    let found = locate_elements(elements, lane, last, 1, t::NEXT_TOLERANCE, 0);
+    if found.index < 0 {
+        return None;
+    }
+    let previous = locate_elements(elements, lane, last, 0, 0.0, (found.index - 1).max(0));
+    let previous = &elements[previous.index.max(0) as usize];
+    let old = previous.offset([c(last[0]), c(last[1])], lane) as f32;
+    Some((found.index as usize, old))
+}
+
+/// [`extend_path`] from its start on.
+#[allow(clippy::too_many_arguments)]
+fn extend_on(
+    path: &mut Path,
+    collection: &Collection,
+    network: &Network,
+    (next, mut old): (usize, f32),
+    request: &Request,
+    margin: f32,
+    car: &PlanCar,
+    modes: &RaceModes,
+) {
+    let elements = &collection.elements;
     let mut lane = request.lane;
-    let mut old: f32;
-    let next: usize;
-    if path.nodes.is_empty() {
-        old = row.offset(lane);
-        next = ((row.index + 1) as usize).min(elements.len() - 1);
-    } else {
-        let last = *path.nodes.last().unwrap();
-        let found = locate_elements(elements, lane, last, 1, t::NEXT_TOLERANCE, 0);
-        if found.index < 0 {
-            return;
-        }
-        let previous = locate_elements(elements, lane, last, 0, 0.0, (found.index - 1).max(0));
-        old =
-            elements[previous.index.max(0) as usize].offset([c(last[0]), c(last[1])], lane) as f32;
-        next = found.index as usize;
-    }
-    let margin = (c(row.half_width) + c(tolerance)) as f32;
     let drag_child = modes.drag && car.child;
     let special = !modes.drag && (modes.alternate || modes.drift) && car.child;
     let mut slope = request.slope;
     let path_car = car.path_car();
     for k in next..elements.len() {
+        // A full path takes no more (ours, item 62: the original steps the
+        // lane on to the collection's end for nothing).
+        if path.nodes.len() >= PATH_CAPACITY {
+            break;
+        }
         let e = &elements[k];
-        if !drag_child {
+        // Lanes 2 to 5 alone fall back.
+        if !drag_child && (2..=5).contains(&lane) {
             if let Some(segment) = network.get(&e.segment) {
                 let mut availability = [false; 10];
                 for (m, open) in availability.iter_mut().enumerate() {
@@ -1245,39 +1322,36 @@ pub fn extend_path(
         let new = step.offset;
         slope = step.slope;
         old = new;
-        if path.nodes.len() < PATH_CAPACITY {
-            let point = e.point(e.coord, new, lane);
-            if path_append(
-                &mut path.nodes,
-                point,
-                Some(&path_car),
-                true,
-                &mut path.first_flag,
-            ) {
-                path.meta.push(PathMeta {
-                    segment: e.segment,
-                    index: e.index,
-                    lane,
-                });
-            }
+        let point = e.point(e.coord, new, lane);
+        if path_append(
+            &mut path.nodes,
+            point,
+            Some(&path_car),
+            true,
+            &mut path.first_flag,
+        ) {
+            path.meta.push(PathMeta {
+                segment: e.segment,
+                index: e.index,
+                lane,
+            });
         }
     }
 }
 
-/// The path planned for a request (`0x420D40`): kept and trimmed to
-/// `max(0.5 v, 30)` m (a drag's `0.25 v`), or cleared when the lane has
-/// moved, then extended. `driver_active` is the driver's `+0x1D9`.
+/// [`plan`]'s path kept and trimmed, or cleared, before it is extended; the
+/// tolerance it is extended with.
 #[allow(clippy::too_many_arguments)]
-pub fn plan(
-    route: &mut Route,
-    network: &Network,
+fn trim(
+    path: &mut Path,
+    elements: &[Element],
     row: &OwnRow,
     request: &Request,
     car: &PlanCar,
     modes: &RaceModes,
     driver_active: bool,
     forced: bool,
-) {
+) -> f32 {
     let mut tolerance = if (c(request.slope) - c(t::UNSET_999)).abs() <= c(t::EPSILON) {
         0.0
     } else {
@@ -1286,8 +1360,6 @@ pub fn plan(
     if !modes.drag && (modes.alternate || modes.drift) && car.child {
         tolerance = 5.0;
     }
-    let elements = &route.collection.elements;
-    let path = &mut route.path;
     if needs_refresh(path, elements, row, request, modes, forced) {
         path.clear();
     } else if driver_active {
@@ -1313,17 +1385,40 @@ pub fn plan(
     } else {
         path.clear();
     }
-    extend_path(
-        &mut route.path,
-        &route.collection,
-        network,
+    tolerance
+}
+
+/// The path planned for a request (`0x420D40`): kept and trimmed to
+/// `max(0.5 v, 30)` m (a drag's `0.25 v`), or cleared when the lane has
+/// moved, then extended. `driver_active` is the driver's `+0x1D9`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan(
+    route: &mut Route,
+    network: &Network,
+    row: &OwnRow,
+    request: &Request,
+    car: &PlanCar,
+    modes: &RaceModes,
+    driver_active: bool,
+    forced: bool,
+) {
+    let Route {
+        collection, path, ..
+    } = route;
+    let tolerance = trim(
+        path,
+        &collection.elements,
         row,
         request,
-        tolerance,
         car,
         modes,
+        driver_active,
+        forced,
     );
-    route.path.valid = true;
+    extend_path(
+        path, collection, network, row, request, tolerance, car, modes,
+    );
+    path.valid = true;
 }
 
 /// `0x43C390`: the paired sine and cosine of an angle word, their higher
@@ -1507,6 +1602,73 @@ pub fn plan_copy(
     std::mem::replace(&mut route.path, driver)
 }
 
+/// Requests of one lane planned one after another from the same car and
+/// route, by their offsets and slopes alone (the avoid search's trials,
+/// `0x428FD0`, up to some fifty in a step). The original plans each whole
+/// ([`plan_copy`]); what they share, the path kept and where it goes on
+/// from, is found once here (ours, item 62).
+pub struct Trials<'a> {
+    collection: &'a Collection,
+    network: &'a Network,
+    car: &'a PlanCar,
+    modes: &'a RaceModes,
+    kept: Path,
+    from: Option<(usize, f32)>,
+    margin: f32,
+}
+
+impl<'a> Trials<'a> {
+    pub fn new(
+        route: &'a Route,
+        network: &'a Network,
+        row: &OwnRow,
+        lane: i32,
+        car: &'a PlanCar,
+        modes: &'a RaceModes,
+    ) -> Self {
+        let elements = &route.collection.elements;
+        let mut kept = route.path.clone();
+        let request = Request {
+            lane,
+            offset: 0.0,
+            slope: 0.0,
+        };
+        let tolerance = trim(&mut kept, elements, row, &request, car, modes, true, false);
+        let from = extension_start(&kept, elements, row, lane);
+        Self {
+            collection: &route.collection,
+            network,
+            car,
+            modes,
+            kept,
+            from,
+            margin: (c(row.half_width) + c(tolerance)) as f32,
+        }
+    }
+
+    /// `request`, of the trials' lane and any slope but the unset one,
+    /// planned into `path`.
+    pub fn plan(&self, request: &Request, path: &mut Path) {
+        path.nodes.clone_from(&self.kept.nodes);
+        path.meta.clone_from(&self.kept.meta);
+        path.first_flag = self.kept.first_flag;
+        path.cached_index = self.kept.cached_index;
+        if let Some(from) = self.from {
+            extend_on(
+                path,
+                self.collection,
+                self.network,
+                from,
+                request,
+                self.margin,
+                self.car,
+                self.modes,
+            );
+        }
+        path.valid = true;
+    }
+}
+
 /// The lateral the car lies outside a lane's raw bounds (`0x40ADA0`).
 pub fn clearance(e: &Element, lateral: f32, lane: i32) -> f64 {
     let [lower, upper] = e.raw_bounds(lane);
@@ -1618,6 +1780,16 @@ fn header_f32(segment: &Segment, at: usize) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// A road's race coordinates (`+0x38`, `+0x3C`) and whether it is driven
+/// backwards (`+0x70` bit 1), as the replay's cameras find their own
+/// (`0x4429C0`, `0x5D4540`).
+pub fn camera_road(segment: &Segment) -> ([f32; 2], bool) {
+    (
+        [header_f32(segment, 0x38), header_f32(segment, 0x3C)],
+        segment.flags >> 1 & 1 == 1,
+    )
+}
+
 /// A node's position as the searches take it: its height `+0x12` shifted
 /// up 13 bits over 65,536, an eighth of a metre (`0x5E2F39`).
 pub fn node_position(node: &Node) -> [f32; 3] {
@@ -1655,8 +1827,15 @@ pub fn has_lanes(segment: &Segment, forward: bool) -> bool {
 
 /// `0x43D410` on the route's bounds (`+0x60` to `+0x68`) widened by a margin.
 fn within_bounds(segment: &Segment, p: [f32; 3], margin: f32) -> bool {
-    let (x0, y0) = (header_f32(segment, 0x60), header_f32(segment, 0x64));
-    let (x1, y1) = (header_f32(segment, 0x68), header_f32(segment, 0x6C));
+    in_bounds(&bounds(segment), p, margin)
+}
+
+/// The route's bounds: the least `x` and `y`, then the most.
+pub fn bounds(segment: &Segment) -> [f32; 4] {
+    [0x60, 0x64, 0x68, 0x6C].map(|at| header_f32(segment, at))
+}
+
+pub fn in_bounds(&[x0, y0, x1, y1]: &[f32; 4], p: [f32; 3], margin: f32) -> bool {
     x0 - margin <= p[0] && p[0] <= margin + x1 && y0 - margin <= p[1] && p[1] <= margin + y1
 }
 
@@ -1846,35 +2025,181 @@ pub fn acquire(
     mask: u32,
     forward: bool,
 ) -> Option<(i32, i32)> {
-    let mut best = SEARCH_DISTANCE;
+    let search = Search {
+        network,
+        car,
+        mode,
+        off_road,
+        mask,
+        forward,
+    };
     for pass in 0..2 {
+        let mut best = SEARCH_DISTANCE;
         let mut found = None;
         for id in order {
-            let Some(segment) = network.get(id) else {
-                continue;
-            };
-            if pass == 0 && !holds_coordinate(segment, car.coord) {
-                continue;
-            }
-            if mode == 2 && !has_lanes(segment, forward) {
-                continue;
-            }
-            let Some(k) = nearest_node(segment, car.position, SEARCH_DISTANCE, mask) else {
-                continue;
-            };
-            let node = &segment.nodes[k];
-            // Stored `f32` before the comparison (`0x413719`).
-            let d = distance3(node_position(node), car.position) as f32;
-            let p = [car.position[0], car.position[1]];
-            let previous = k.checked_sub(1).map(|j| &segment.nodes[j]);
-            let outside = outside_across(node, p) > 0.0 || outside_along(node, previous, p) > 0.0;
-            if ((off_road && pass > 0) || !outside) && d < best {
+            if let Some((d, k)) = search.on(*id, pass).filter(|(d, _)| *d < best) {
                 best = d;
-                found = Some((*id, k as i32));
+                found = Some((*id, k));
             }
         }
         if found.is_some() {
             return found;
+        }
+    }
+    None
+}
+
+/// [`acquire`]'s arguments.
+struct Search<'a> {
+    network: &'a Network,
+    car: &'a SearchCar,
+    mode: u8,
+    off_road: bool,
+    mask: u32,
+    forward: bool,
+}
+
+impl Search<'_> {
+    /// One route's node in a pass, and how far it is.
+    fn on(&self, id: i32, pass: usize) -> Option<(f32, i32)> {
+        let car = self.car;
+        let segment = self.network.get(&id)?;
+        if pass == 0 && !holds_coordinate(segment, car.coord) {
+            return None;
+        }
+        if self.mode == 2 && !has_lanes(segment, self.forward) {
+            return None;
+        }
+        let k = nearest_node(segment, car.position, SEARCH_DISTANCE, self.mask)?;
+        let node = &segment.nodes[k];
+        // Stored `f32` before the comparison (`0x413719`).
+        let d = distance3(node_position(node), car.position) as f32;
+        let p = [car.position[0], car.position[1]];
+        let previous = k.checked_sub(1).map(|j| &segment.nodes[j]);
+        let outside = || outside_across(node, p) > 0.0 || outside_along(node, previous, p) > 0.0;
+        (self.off_road && pass > 0 || !outside()).then_some((d, k as i32))
+    }
+}
+
+/// Where a route lies (ours, item 62).
+#[derive(Clone, Copy, Debug)]
+pub struct Extent {
+    id: i32,
+    /// About its nodes.
+    nodes: [f32; 4],
+    /// About every place one of its nodes' roads holds ([`outside_across`],
+    /// [`outside_along`]).
+    roads: [f32; 4],
+}
+
+impl Extent {
+    fn new(id: i32, segment: &Segment) -> Self {
+        let mut extent = Self {
+            id,
+            nodes: [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
+            roads: [f32::MAX, f32::MAX, f32::MIN, f32::MIN],
+        };
+        let grow = |b: &mut [f32; 4], [x, y]: [f32; 2], by: f32| {
+            *b = [
+                b[0].min(x - by),
+                b[1].min(y - by),
+                b[2].max(x + by),
+                b[3].max(y + by),
+            ];
+        };
+        let mut before = 0;
+        for (k, node) in segment.nodes.iter().enumerate() {
+            // The road's far corner from the node, over the length of its
+            // direction as filed, and a metre for the sums' rounding.
+            let along = node.length.max(if k == 0 { node.length } else { before });
+            let across = node.widths[0].max(node.widths[1]);
+            let unit = f32::from(node.direction[0]).hypot(f32::from(node.direction[1])) / 32767.0;
+            let corner = (f32::from(along) / 256.0).hypot(f32::from(across) / 256.0);
+            grow(&mut extent.nodes, node.xy, 0.0);
+            let corner = if unit > 0.5 {
+                corner / unit + 1.0
+            } else {
+                f32::INFINITY
+            };
+            grow(&mut extent.roads, node.xy, corner);
+            before = node.length;
+        }
+        extent
+    }
+
+    /// How far a point lies from the box about the nodes, none of them
+    /// nearer.
+    fn away(&self, p: [f32; 3]) -> f32 {
+        let [x0, y0, x1, y1] = self.nodes;
+        let dx = (x0 - p[0]).max(p[0] - x1).max(0.0);
+        let dy = (y0 - p[1]).max(p[1] - y1).max(0.0);
+        dx.hypot(dy)
+    }
+}
+
+/// How far out [`acquire_near`] asks the routes, one ring after another, and
+/// the share of a ring a node must lie within to be the answer (the boxes
+/// are measured in `f32`).
+const RINGS: [f32; 4] = [0.0, 50.0, 200.0, f32::INFINITY];
+const RING_SHARE: f32 = 0.999;
+
+/// [`acquire`] over a file's routes ([`RouteFile::extents`]), the same
+/// answer: a pass that takes only a node whose road holds the car asks the
+/// routes whose roads can, the other the nearest first, until none left out
+/// could be nearer (of equals the first in order, as there). The whole one
+/// asks all of free roam's 855 routes twice when the car is on none.
+pub fn acquire_near(
+    network: &Network,
+    routes: &[Extent],
+    car: &SearchCar,
+    mode: u8,
+    off_road: bool,
+    mask: u32,
+    forward: bool,
+) -> Option<(i32, i32)> {
+    let search = Search {
+        network,
+        car,
+        mode,
+        off_road,
+        mask,
+        forward,
+    };
+    let p = car.position;
+    for pass in 0..2 {
+        let mut best = SEARCH_DISTANCE;
+        let mut found: Option<(usize, i32)> = None;
+        let mut ask = |at: usize| {
+            if let Some((d, k)) = search.on(routes[at].id, pass) {
+                if d < best || d == best && found.is_some_and(|(first, _)| at < first) {
+                    best = d;
+                    found = Some((at, k));
+                }
+            }
+            best
+        };
+        if off_road && pass > 0 {
+            for ring in RINGS.windows(2) {
+                let mut nearest = SEARCH_DISTANCE;
+                for (at, route) in routes.iter().enumerate() {
+                    let away = route.away(p);
+                    if ring[0] <= away && away < ring[1] {
+                        nearest = ask(at);
+                    }
+                }
+                if nearest < ring[1] * RING_SHARE {
+                    break;
+                }
+            }
+        } else {
+            for (at, route) in routes.iter().enumerate() {
+                if in_bounds(&route.roads, p, 0.0) {
+                    ask(at);
+                }
+            }
+        }
+        if let Some((at, k)) = found {
+            return Some((routes[at].id, k));
         }
     }
     None
@@ -2096,6 +2421,51 @@ mod tests {
             velocity: [heading[0] * speed, heading[1] * speed],
             heading,
             speed,
+        }
+    }
+
+    /// [`acquire_near`] comes to [`acquire`]'s node wherever the car is: on
+    /// a road, beside one, far off them all.
+    #[test]
+    fn the_nearer_search_finds_the_same_node() {
+        for (region, name) in [("G", "Routes4705F.bin"), ("A", "RoutesFreeRoam.bin")] {
+            let Some(file) = route_file(region, name) else {
+                return;
+            };
+            let network = &file.network;
+            let order: Vec<i32> = network.keys().copied().collect();
+            let nodes: Vec<&Node> = network.values().flat_map(|s| &s.nodes).collect();
+            let mut seed = 11u64;
+            let mut draw = |n: usize| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) as usize % n
+            };
+            let mut found = [0; 3];
+            for _ in 0..2000 {
+                let node = nodes[draw(nodes.len())];
+                let mut car = search_car(node, 10.0, draw(2) == 0);
+                let off = [0, 4, 30, 200, 3000][draw(5)] as f32;
+                for k in 0..2 {
+                    car.position[k] += off * (draw(201) as f32 / 100.0 - 1.0);
+                }
+                car.coord = [0.0, node.coord][draw(2)];
+                let mode = [1, 1, 2][draw(3)];
+                let mask = [NODE_FLAG_800, NODE_FLAG_2000000, 0][draw(3)];
+                let (off_road, forward) = (draw(4) > 0, draw(2) == 0);
+                let whole = acquire(network, &order, &car, mode, off_road, mask, forward);
+                assert_eq!(
+                    acquire_near(network, &file.extents, &car, mode, off_road, mask, forward),
+                    whole,
+                    "{name} {car:?} mode {mode} off road {off_road} mask {mask:x} {forward}"
+                );
+                let on = whole.is_some()
+                    && acquire(network, &order, &car, mode, false, mask, forward) == whole;
+                found[usize::from(whole.is_some()) + usize::from(on)] += 1;
+            }
+            // None at all, one off its road, one on it.
+            assert!(found[1] > 200 && found[2] > 200, "{name} {found:?}");
         }
     }
 

@@ -22,6 +22,11 @@
 //! - **The notice**: at each even second left, `|r - trunc(r)|` under the
 //!   frame's time, "Hurry!" (`0x862A0519`) is queued for 1.5 s (6,000
 //!   ticks).
+//! - **A network race** (`0x606EC0`, `0x4EBEC0`; item 203): every mode's
+//!   first finisher starts it, 30 seconds of its own (`0x7A5690`); the
+//!   online HUD shows it instead (`lan_hud`), and `Hurry_Counter` stays
+//!   hidden. Neither the start nor the end (`0x607B9D`) asks the race's
+//!   mode: a drag's slow racer is timed out as any other's.
 //! - **The end** (R3's `0x607C80`): once `(now - start) tick >= limit`, with
 //!   a positive limit and a start set, each racer still running gets result
 //!   `0xB`; the race closes as N30 has it.
@@ -94,6 +99,20 @@ impl Hurry {
         }
         self.start = f.finish_ticks.wrapping_add(f.race_start);
         self.limit = limit;
+        true
+    }
+
+    /// A network race's start (`0x606EC0`): in every mode, a drag's too, a
+    /// player's first place taken with a finish starts it, once, at that
+    /// finish; whether it did. Each console ends its own player's race when
+    /// it runs out (`0x607C80`; `0x602000` keeps it off the others').
+    pub fn network_finish(&mut self, result: u8, rank: u32, finish_ticks: u32) -> bool {
+        let unset = self.start == 0 || self.start == UNSET;
+        if !(result == 1 && rank == 1 && unset) {
+            return false;
+        }
+        self.start = finish_ticks;
+        self.limit = LIMIT_SECONDS;
         true
     }
 

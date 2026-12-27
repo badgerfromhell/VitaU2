@@ -37,8 +37,8 @@
 //! rows 0 and 3 `F(F(p0+p1)+F(p2+p3))`, rows 1 and 2
 //! `F(F(F(p0+p1)+p2)+p3)` over `f32` products), the one the packets'
 //! fixtures were made with; the port need not emulate the original's CPU
-//! probes. The entity's ground following, the camera shift and the
-//! velocity (`0x436050`) are `nis_actor_entity`'s.
+//! probes. The entity's ground following is `nis_intro`'s; its camera
+//! shift and velocity (`0x436050`) are not built.
 
 use crate::nis_bundle::{u32_at, SceneBundle};
 use crate::nis_frames::{Node, Track};

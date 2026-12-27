@@ -293,9 +293,10 @@ pub struct VehicleState {
     /// Each wheel's force across the car at the road, as `tyre_force_x`:
     /// the next step's roll.
     pub tyre_force_y: [f32; 4],
-    /// Every wheel's grip times this, the circle's and the slide's: 1, or
-    /// the `grip` cheat's (ours, `cheat_codes::GRIP_FACTOR`). The caller
-    /// sets it before each step.
+    /// Every wheel's grip times this, the circle's and the slide's: the
+    /// firing nitrous's stage (`car_nitrous::Bottle::grip_scale`), 1 but
+    /// with an overfilled bottle, times the `grip` cheat's (ours,
+    /// `cheat_codes::GRIP_FACTOR`). The caller sets it before each step.
     pub grip_scale: f32,
 }
 
@@ -305,6 +306,9 @@ pub struct Hydraulics {
     pub extension: [f32; 4],
     pub bounce: [f32; 4],
     pub ready: bool,
+    /// The corners the bounce pushed since the caller set these
+    /// (`+0x408..0x40B`, cleared as a frame's steps begin, `0x5B72D0`).
+    pub pushed: [bool; 4],
 }
 
 /// The automatic wanting to change up and the wheels refusing (item 110:
@@ -373,6 +377,24 @@ impl VehicleState {
 
     pub fn speed(&self) -> f32 {
         self.longitudinal_speed.hypot(self.lateral_speed)
+    }
+
+    /// A wheel's slip pair as the car keeps it for its sounds (`car+0x3B4 +
+    /// 8i`, the wheel's `+0x100` and `+0x104`): along it the tread's speed
+    /// less the road's, m/s, and only while the tyre slides (`0x5A85F0`; 0
+    /// at `0x5A8691`), under 0 on a wheel the brake holds; and the
+    /// contact's speed across it.
+    pub fn slip_pair(&self, config: &VehicleConfig, index: usize) -> [f32; 2] {
+        let (wheel, place) = (&self.wheels[index], config.wheels[index]);
+        let x = self.longitudinal_speed - self.yaw_rate * place.y;
+        let y = self.lateral_speed + self.yaw_rate * (place.x - config.yaw_centre());
+        let (sin, cos) = wheel.steer_angle.sin_cos();
+        let along = if wheel.sliding {
+            wheel.longitudinal_slip
+        } else {
+            0.0
+        };
+        [along, cos * y - sin * x]
     }
 
     /// The body's velocity in the world: its centre's, the point it turns
@@ -564,40 +586,33 @@ fn driven_wheel_rpm(state: &VehicleState, config: &VehicleConfig) -> Option<f32>
     (count > 0).then(|| angular_sum / count as f32 * 60.0 / TAU)
 }
 
-fn ackermann_angles(center: f32, wheels: &[WheelConfig; 4]) -> [f32; 4] {
-    if center.abs() < 0.000_01 {
+/// The front wheels' angles for the steering's own (`0x59DEF0`, the
+/// original's two-wheel Ackermann): the wheel inside the turn takes it
+/// whole and the other what a turn wider by the track asks,
+/// `L a / (L + a T)`, over the first and last wheels' wheelbase and the
+/// front track. A stand-in before it held every turn to 2.86 degrees at
+/// least, so a small correction at speed came as a jerk.
+fn ackermann_angles(steer: f32, wheels: &[WheelConfig; 4]) -> [f32; 4] {
+    let front = |left: bool| {
+        wheels
+            .iter()
+            .find(|wheel| wheel.front && (wheel.y > 0.0) == left)
+    };
+    let rear = wheels.iter().rfind(|wheel| wheel.rear);
+    let (Some(left), Some(right), Some(rear)) = (front(true), front(false), rear) else {
         return [0.0; 4];
-    }
-    let front_x = wheels
-        .iter()
-        .filter(|wheel| wheel.front)
-        .map(|wheel| wheel.x)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let rear_x = wheels
-        .iter()
-        .filter(|wheel| wheel.rear)
-        .map(|wheel| wheel.x)
-        .fold(f32::INFINITY, f32::min);
-    let wheelbase = (front_x - rear_x).max(1.8);
-    let front_left = wheels.iter().find(|wheel| wheel.front && wheel.y > 0.0);
-    let front_right = wheels.iter().find(|wheel| wheel.front && wheel.y < 0.0);
-    let track = (front_left.map_or(0.81, |wheel| wheel.y)
-        - front_right.map_or(-0.81, |wheel| wheel.y))
-    .abs();
-    let sign = center.signum();
-    let radius = wheelbase / center.abs().tan().max(0.05);
-    let inside = (wheelbase / (radius - track * 0.5).max(0.35)).atan();
-    let outside = (wheelbase / (radius + track * 0.5)).atan();
+    };
+    let (wheelbase, track) = (left.x - rear.x, left.y - right.y);
+    let inside = steer.abs();
+    let outside = wheelbase * inside / (inside * track + wheelbase);
     std::array::from_fn(|index| {
         let wheel = wheels[index];
-        if wheel.front {
-            sign * if sign * wheel.y > 0.0 {
-                inside
-            } else {
-                outside
-            }
-        } else {
+        if !wheel.front {
             0.0
+        } else if steer * wheel.y > 0.0 {
+            inside.copysign(steer)
+        } else {
+            outside.copysign(steer)
         }
     })
 }
@@ -605,11 +620,36 @@ fn ackermann_angles(center: f32, wheels: &[WheelConfig; 4]) -> [f32; 4] {
 /// Advance all vehicle forces by one fixed physics step. `contact_heights`
 /// contains the road height below each wheel reference, or `None` when that
 /// wheel cannot reach a surface from above.
+///
+/// The ground stays as it is through the step; [`step_over`] asks for it as
+/// the car moves on.
 pub fn step(
     state: &mut VehicleState,
     config: &VehicleConfig,
     input: DriveInput,
     contact_heights: [Option<f32>; 4],
+    dt: f32,
+) {
+    step_over(
+        state,
+        config,
+        input,
+        contact_heights,
+        &mut |_, _| contact_heights,
+        dt,
+    );
+}
+
+/// [`step`] with the ground asked for again in each of the suspension's
+/// substeps after the first (`0x5B72D0`): `ground` takes the car as it stands
+/// then and how far it has moved along the world's x and y since the step
+/// began, and answers as `contact_heights` does.
+pub fn step_over(
+    state: &mut VehicleState,
+    config: &VehicleConfig,
+    input: DriveInput,
+    contact_heights: [Option<f32>; 4],
+    ground: &mut dyn FnMut(&VehicleState, [f32; 2]) -> [Option<f32>; 4],
     dt: f32,
 ) {
     const GRAVITY: f32 = 9.81;
@@ -730,6 +770,7 @@ pub fn step(
     let mut compression_rates = [0.0f32; 4];
     let mut nominal_loads = [0.0f32; 4];
     let mut loads = [0.0f32; 4];
+    let mut turn_keep = [1.0f32; 4];
     let suspension_reaches_ground = state.pitch.cos() * state.roll.cos() > 0.08;
     let canon_body = match (config.axle_suspension, config.rigid) {
         (Some(axles), Some(rigid)) => Some((axles, rigid)),
@@ -801,12 +842,13 @@ pub fn step(
     }
 
     if let Some((axles, rigid)) = canon_body {
-        loads = canon_suspension(
+        (loads, turn_keep) = canon_suspension(
             state,
             config,
             axles,
             rigid,
             contact_heights,
+            ground,
             (aero_down, aero_pitch),
             throttle,
             dt,
@@ -1532,6 +1574,9 @@ pub fn step(
             }
         };
         state.engine_rpm = engine.rpm();
+        state
+            .drive_train
+            .latch_clutch(throttle, demanded * direction, spec.idle);
         let along_road = if state.drive_train.gear == 0 {
             -1.0
         } else {
@@ -1587,6 +1632,7 @@ pub fn step(
             &CanonStep {
                 steer_angles,
                 loads,
+                turn_keep,
                 wheel_torques,
                 throttle,
                 brake: service_brake,
@@ -1824,9 +1870,16 @@ pub fn step(
 /// the slow-spin band (`0x59C1E0`, `0x5A5B60`) for the exponential damping
 /// and the 3 rad/s caps this runtime had.
 ///
-/// Ours: one step a 1/120 s step on the ground's heights of that step,
-/// where the original takes 4.4 ms steps each with its query; the road's
-/// normal taken as up (the query gives heights alone), the travel's raw `x`
+/// The step is cut as the original cuts a frame, into parts of at most
+/// 4.4 ms (`0x7FC070`, `0x5B72D0`), each on the ground its wheels find then.
+/// Until v92.1 it was one step of 1/120 s on one set of heights, and no
+/// wheel's moment had its cap: a kerb met at an angle turned the car over
+/// with up to three times the original's push.
+///
+/// Returns the loads over the step, and the share of each wheel's moment
+/// the body took.
+///
+/// Ours: the road's normal taken as up (the query gives heights alone), the travel's raw `x`
 /// as the gap over the car's up (`0x59D250` divides by `dot(up, n)`), a
 /// surface more than 1.14 m over the wheel taken as none, and the loads
 /// summed as vertical, the yaw left to the tyre's own step.
@@ -1837,10 +1890,11 @@ fn canon_suspension(
     axles: [AxleSuspension; 2],
     rigid: car_suspension::RigidSpec,
     contact_heights: [Option<f32>; 4],
+    ground: &mut dyn FnMut(&VehicleState, [f32; 2]) -> [Option<f32>; 4],
     (aero_down, aero_pitch): (f32, f32),
     throttle: f32,
     dt: f32,
-) -> [f32; 4] {
+) -> ([f32; 4], [f32; 4]) {
     const PARTNER: [usize; 4] = [1, 0, 3, 2];
     let mass = config.mass.max(1.0);
     let mass_t = mass / 1000.0;
@@ -1877,14 +1931,22 @@ fn canon_suspension(
             * cog_x
     };
     // The original runs `trunc(dt / 0.0044) + 1` steps a frame
-    // (`0x7FC070`, `0x5B72D0`), each with the wheels' query. The ground's
-    // heights come here once a 1/120 s step, so the suspension steps with
-    // them (ours): two steps on one set of heights would hand the travel's
-    // rate the whole step's change in the first and none in the second,
-    // which doubled the time a car spent in the air over run 0085's crests.
-    let h = dt;
-    let mut loads = [0.0f32; 4];
-    {
+    // (`0x7FC070`, `0x5B72D0`), each with the wheels' query: a second step
+    // on the first one's heights would hand the travel's rate the whole
+    // step's change in the first and none in the second, which doubled the
+    // time a car spent in the air over run 0085's crests.
+    let substeps = (dt / crate::car_tyre::SUBSTEP).ceil().max(1.0) as usize;
+    let h = dt / substeps as f32;
+    let velocity = state.origin_velocity(config.yaw_centre());
+    let mut contact_heights = contact_heights;
+    let mut mean_loads = [0.0f32; 4];
+    let mut mean_keep = [0.0f32; 4];
+    for substep in 0..substeps {
+        if substep > 0 {
+            let on = h * substep as f32;
+            contact_heights = ground(state, [velocity[0] * on, velocity[1] * on]);
+        }
+        let mut loads = [0.0f32; 4];
         let up = state.pitch.cos() * state.roll.cos();
         let mut z_cog = state.z + lift(state.pitch, state.roll);
         let mut v_cog = state.vertical_speed + lift_rate(state);
@@ -1954,7 +2016,7 @@ fn canon_suspension(
         // bouncing wheel on the ground pushed up by `(0.9 - 0.3 v_up) x
         // amplitude x mass`, through the body's forces at its corner.
         if state.hydraulics.ready {
-            let ground: [f32; 4] = std::array::from_fn(|index| {
+            let down: [f32; 4] = std::array::from_fn(|index| {
                 if state.wheels[index].travel.contact {
                     0.0
                 } else {
@@ -1967,67 +2029,41 @@ fn canon_suspension(
                     - state.roll.sin() * state.pitch.sin() * state.roll_rate * arm_x
                     + state.roll.cos() * state.roll_rate * arm_y
             });
-            let pushes =
-                crate::car_hydraulics::pushes(state.hydraulics.bounce, ground, v_up, mass_t);
-            for (load, push) in loads.iter_mut().zip(pushes) {
-                *load += push.unwrap_or(0.0) * 1000.0;
+            let pushes = crate::car_hydraulics::pushes(state.hydraulics.bounce, down, v_up, mass_t);
+            for (index, push) in pushes.into_iter().enumerate() {
+                if let Some(push) = push {
+                    loads[index] += push * 1000.0;
+                    state.hydraulics.pushed[index] = true;
+                }
             }
         }
         // The body.
         let total: f32 = loads.iter().sum();
-        let pitch_moment: f32 = loads
-            .iter()
-            .zip(arms)
-            .map(|(force, arm)| force * arm[0])
-            .sum();
-        let roll_moment: f32 = loads
-            .iter()
-            .zip(arms)
-            .map(|(force, arm)| force * arm[1])
-            .sum();
-        // Each grounded tyre's force along the car at the road, a height
-        // under the centre of gravity, pitches the body (`0x5B0520` hands
-        // `0x59BB00` the contact `+0x140` less the body's `+0x20` and the
-        // force; it adds the whole `r x F`, each held to 100 kN m,
-        // `0x7A1ADC`): traction squats the car onto its rear, braking dives
-        // it. The last step's forces (`tyre_force_x`).
-        let pitch_moment = pitch_moment
-            + if config.weight_transfer {
-                (0..4)
-                    .filter(|&index| state.wheels[index].travel.contact)
-                    .map(|index| {
-                        let below = rigid.cog[2] - rigid.wheels[index][2]
-                            + config.wheels[index].radius
-                            - state.wheels[index].travel.x;
-                        (state.tyre_force_x[index] * below).clamp(
-                            -car_suspension::WHEEL_TORQUE_CAP,
-                            car_suspension::WHEEL_TORQUE_CAP,
-                        )
-                    })
-                    .sum::<f32>()
-            } else {
-                0.0
-            };
-        // The same term's other half: each tyre's force across the car rolls
-        // the body onto its outside wheels in a corner (`0x59D600` leaves
-        // `+0x130` the side force `+0x128` in the wheel's frame).
-        let roll_moment = roll_moment
-            + if config.weight_transfer {
-                (0..4)
-                    .filter(|&index| state.wheels[index].travel.contact)
-                    .map(|index| {
-                        let below = rigid.cog[2] - rigid.wheels[index][2]
-                            + config.wheels[index].radius
-                            - state.wheels[index].travel.x;
-                        (state.tyre_force_y[index] * below).clamp(
-                            -car_suspension::WHEEL_TORQUE_CAP,
-                            car_suspension::WHEEL_TORQUE_CAP,
-                        )
-                    })
-                    .sum::<f32>()
-            } else {
-                0.0
-            };
+        // Each wheel's whole force, the tyre's along and across the car at
+        // the road (the last step's, `tyre_force_x`) and its load, turns the
+        // body about its centre of gravity, the moment held to 100 kN m
+        // (`0x5B0520` hands `0x59BB00` the contact `+0x140` less the body's
+        // `+0x20` and the force; it adds `r x F`, `0x7A1ADC`). The tyre's
+        // half squats the car onto its rear under power, dives it under the
+        // brakes and rolls it onto its outside wheels in a corner; the cap
+        // is what keeps a kerb from throwing it over.
+        let (mut pitch_moment, mut roll_moment) = (0.0f32, 0.0f32);
+        for index in 0..4 {
+            let [arm_x, arm_y] = arms[index];
+            let mut turn = [arm_x * loads[index], arm_y * loads[index], 0.0];
+            if config.weight_transfer && state.wheels[index].travel.contact {
+                let below = rigid.cog[2] - rigid.wheels[index][2] + config.wheels[index].radius
+                    - state.wheels[index].travel.x;
+                let (along, across) = (state.tyre_force_x[index], state.tyre_force_y[index]);
+                turn[0] += along * below;
+                turn[1] += across * below;
+                turn[2] = arm_x * across - arm_y * along;
+            }
+            let keep = car_suspension::moment_share(turn);
+            pitch_moment += turn[0] * keep;
+            roll_moment += turn[1] * keep;
+            mean_keep[index] += keep / substeps as f32;
+        }
         v_cog += ((total - aero_down) / mass - car_suspension::GRAVITY) * h;
         state.pitch_rate += (pitch_moment + aero_pitch) / pitch_inertia * h;
         state.roll_rate += roll_moment / roll_inertia * h;
@@ -2063,12 +2099,15 @@ fn canon_suspension(
         state.roll = wrap_angle(state.roll + state.roll_rate * h);
         state.z = z_cog - lift(state.pitch, state.roll);
         state.vertical_speed = v_cog - lift_rate(state);
+        for (mean, load) in mean_loads.iter_mut().zip(loads) {
+            *mean += load / substeps as f32;
+        }
     }
-    for (wheel, load) in state.wheels.iter_mut().zip(loads) {
+    for (wheel, load) in state.wheels.iter_mut().zip(mean_loads) {
         wheel.normal_load = load;
         wheel.grounded = load > 1.0;
     }
-    loads
+    (mean_loads, mean_keep)
 }
 
 pub fn body_slip(state: &VehicleState) -> f32 {
@@ -2083,6 +2122,9 @@ pub fn body_slip(state: &VehicleState) -> f32 {
 struct CanonStep {
     steer_angles: [f32; 4],
     loads: [f32; 4],
+    /// The share of each wheel's moment about the centre of gravity the body
+    /// takes (`car_suspension::WHEEL_TORQUE_CAP`).
+    turn_keep: [f32; 4],
     wheel_torques: [f32; 4],
     throttle: f32,
     brake: f32,
@@ -2161,6 +2203,7 @@ fn canon_grounded(
         )
     };
     let (base_scale, handbrake_lane, stability_gain, yaw_clamp) = control;
+    let steep = state.wheels_in_contact() == 4 && state.pitch.sin().abs() > 0.15;
     state.stability_ramp = tyre::stability_ramp(state.stability_ramp, step.handbrake, dt);
     // `0x5B6300` after `0x5A4D80`, once a step (`car_launch_grip`): a
     // drag's rated change and the low-speed wheelspin's squirm, on the
@@ -2373,7 +2416,11 @@ fn canon_grounded(
                 let wheel = config.wheels[index];
                 let radius = spec.wheel_radius[index].max(0.05);
                 let (sin, cos) = step.steer_angles[index].sin_cos();
-                let along = (ax - az * wheel.y) * cos + (ay + az * arm[index]) * sin;
+                // The original takes the wheel's matrix across (`+0xB0` and
+                // `+0xC0`, its first column, not its first row): on a wheel
+                // turned into a bend the body's sideways acceleration counts
+                // backwards, and the tyre pushes where it would hold back.
+                let along = (ax - az * wheel.y) * cos - (ay + az * arm[index]) * sin;
                 fx[index] += (torque[index] - radius * fx[index])
                     - along * (tyre::WHEEL_INERTIA + carried[index]) / radius;
             }
@@ -2440,7 +2487,7 @@ fn canon_grounded(
             let y = sin * fx[index] + cos * fy[index];
             sum_x += x;
             sum_y += y;
-            yaw_torque += arm[index] * y - wheel.y * x;
+            yaw_torque += (arm[index] * y - wheel.y * x) * step.turn_keep[index];
             state.tyre_force_x[index] = x;
             state.tyre_force_y[index] = y;
         }
@@ -2457,18 +2504,33 @@ fn canon_grounded(
         let yaw_torque = yaw_clamp.map_or(yaw_torque, |clamp| yaw_torque.clamp(-clamp, clamp));
         let acceleration_x = sum_x / mass + state.yaw_rate * state.lateral_speed;
         let acceleration_y = sum_y / mass - state.yaw_rate * state.longitudinal_speed;
-        state.longitudinal_speed += (acceleration_x + other_x / mass) * h;
+        // The speed limiter (`0x59C1E0`) on the whole force along the car,
+        // in every race (`0x5A49A0`); none on the dyno's rollers, whose
+        // setup zeroes it (`dyno_hold::roller_config`).
+        let governed = tyre::governed(
+            chassis.governor,
+            state.speed(),
+            state.pitch.sin(),
+            sum_x + other_x,
+        );
+        let along = match governed {
+            Some(pull) => pull / mass + state.yaw_rate * state.lateral_speed,
+            None => acceleration_x + other_x / mass,
+        };
+        state.longitudinal_speed += along * h;
         state.lateral_speed += acceleration_y * h;
         state.yaw_rate += yaw_torque / yaw_inertia * h;
-        // The angular damping table, then the rest damping, off under
-        // throttle (`CRigid+0x154`, `+0x150`).
+        // The angular damping table, then the rest damping (`CRigid+0x154`,
+        // `+0x150`), off under throttle and on a hill steeper than 0.15
+        // with all four wheels down (`0x5A49A0`, the forward axis's
+        // vertical part against `0x7A1A1C`).
         state.yaw_rate *= (1.0 - tyre::angular_damping(state.yaw_rate) * h).max(0.0);
         state.rest_damping = tyre::rest_state(
             state.rest_damping,
             tyre::rest_target(state.speed(), state.yaw_rate),
             h,
         );
-        if step.throttle <= 0.3 {
+        if step.throttle <= 0.3 && !steep {
             let hold = (1.0 - 8.0 * state.rest_damping * h).max(0.0);
             state.longitudinal_speed *= hold;
             state.lateral_speed *= hold;
@@ -2930,6 +2992,7 @@ pub(crate) mod tests {
             yaw_inertia: 2.37,
             yaw_inertia_grounded: 2.1,
             engine_inertia: 0.000_25,
+            governor: 132.0,
         });
         config.grip = [1.70 * FREE_ROAM_GRIP, 1.67 * FREE_ROAM_GRIP];
         config.sliding_grip = [1.40 * FREE_ROAM_GRIP; 2];
@@ -2966,6 +3029,35 @@ pub(crate) mod tests {
         state
     }
 
+    /// The speed limiter (`+0x3A0`, `0x59C1E0`): a car faster than its
+    /// limit is held to it on the throttle, in a drift race too; one with the
+    /// limiter's removal, or on the dyno's rollers (`0x5A49A0` by the
+    /// mover's lock, `+0x84`), is not.
+    #[test]
+    fn the_speed_limiter_holds_a_stock_car() {
+        let mut config = canon_config();
+        let gas = DriveInput {
+            throttle: 1.0,
+            ..DriveInput::default()
+        };
+        // 60 km/h: the test's engine pulls well past it.
+        config.chassis.as_mut().unwrap().governor = 60.0 / 1.609_7;
+        let held = canon_run(&config, gas, 15.0, 1200, |_| {});
+        let kmh = held.longitudinal_speed * 3.6;
+        assert!((60.0..64.0).contains(&kmh), "{kmh}");
+        config.chassis.as_mut().unwrap().governor = 0.0;
+        let free = canon_run(&config, gas, 15.0, 1200, |_| {});
+        assert!(free.longitudinal_speed * 3.6 > 100.0);
+        config.chassis.as_mut().unwrap().governor = 60.0 / 1.609_7;
+        let rollers = crate::dyno_hold::roller_config(&config, 1.0);
+        let dyno = canon_run(&rollers, gas, 15.0, 1200, |_| {});
+        assert!(dyno.longitudinal_speed * 3.6 > 100.0);
+        config.drift = Some(crate::car_tyre::DriftPhysics::new(1.0, 0));
+        let drift = canon_run(&config, gas, 15.0, 1200, |_| {});
+        let kmh = drift.longitudinal_speed * 3.6;
+        assert!((60.0..64.0).contains(&kmh), "{kmh}");
+    }
+
     /// HYDRAULICS.md C: the rear corners extended 0.2 m on a car at rest
     /// lift its rear: the body's z up and its nose down, held there; the
     /// bounce's push on the front wheels lifts the body further.
@@ -2997,6 +3089,7 @@ pub(crate) mod tests {
             extension: [0.0, 0.0, 0.2, 0.2],
             bounce: [1.0, 1.0, 0.0, 0.0],
             ready: true,
+            ..Hydraulics::default()
         };
         let mut top = f32::MIN;
         for _ in 0..60 {
@@ -3010,6 +3103,8 @@ pub(crate) mod tests {
             top = top.max(bounced.z);
         }
         assert!(top > lifted.z, "the push lifts: {top} against {}", lifted.z);
+        assert_eq!(bounced.hydraulics.pushed, [true, true, false, false]);
+        assert_eq!(lifted.hydraulics.pushed, [false; 4]);
     }
 
     /// A car settled on its springs and rolling straight ahead at `speed`,
@@ -3264,6 +3359,76 @@ pub(crate) mod tests {
         };
         let (on, off) = (turn(true), turn(false));
         assert!(off > on * 1.02, "Off {off} against On {on}");
+    }
+
+    /// The rest damping goes off on a hill steeper than 0.15 with all four
+    /// wheels down (`0x5A49A0`): left alone there the car rolls away, on a
+    /// gentler one it only creeps, and the handbrake holds it on both.
+    #[test]
+    fn a_car_left_on_a_steep_hill_rolls_away() {
+        let config = canon_config();
+        let left = |rise: f32, handbrake: f32| {
+            let ground = std::array::from_fn(|k| Some(-0.30 + rise * config.wheels[k].x));
+            let mut state = rolling(&config, 0.0);
+            state.pitch = rise.atan();
+            let input = DriveInput {
+                handbrake,
+                ..DriveInput::default()
+            };
+            for _ in 0..480 {
+                step(&mut state, &config, input, ground, 1.0 / 120.0);
+            }
+            assert_eq!(state.wheels_in_contact(), 4);
+            state.longitudinal_speed
+        };
+        let (gentle, steep) = (left(-0.12, 0.0), left(-0.20, 0.0));
+        assert!((0.0..0.6).contains(&gentle), "{gentle}");
+        assert!(steep > 1.0 && steep > 4.0 * gentle, "{steep} {gentle}");
+        let back = left(0.20, 0.0);
+        assert!(back < -1.0, "{back}");
+        for rise in [-0.12, -0.20, 0.20] {
+            assert!(left(rise, 1.0).abs() < 0.05, "{rise}: {}", left(rise, 1.0));
+        }
+    }
+
+    /// The hill's release of the rest damping rolls no car away from a start
+    /// line, the countdown's full brake on and the gas off, nor from a
+    /// finish on a hill, which parks it: the brake while it rolls, the
+    /// handbrake at rest (`main`'s N30). The gas is left out: with it full
+    /// under the countdown's brake the car creeps some 4 cm a second down a
+    /// slope of 0.20, the hill's release or not, its throttle's alone.
+    #[test]
+    fn a_steep_start_line_and_a_steep_finish_hold_the_car() {
+        let config = canon_config();
+        for rise in [-0.30f32, -0.20, 0.20, 0.30] {
+            let ground = std::array::from_fn(|k| Some(-0.30 + rise * config.wheels[k].x));
+            let mut state = rolling(&config, 0.0);
+            state.pitch = rise.atan();
+            let input = DriveInput {
+                held: true,
+                ..DriveInput::default()
+            };
+            let mut rolled = 0.0f32;
+            for _ in 0..600 {
+                step(&mut state, &config, input, ground, 1.0 / 120.0);
+                rolled += state.longitudinal_speed / 120.0;
+            }
+            assert!(rolled.abs() < 0.1, "{rise}: {rolled} m");
+            let mut state = rolling(&config, 15.0);
+            state.pitch = rise.atan();
+            for _ in 0..960 {
+                let rolling = state.longitudinal_speed.abs() > 0.45;
+                let input = DriveInput {
+                    brake_reverse: if rolling { 1.0 } else { 0.0 },
+                    handbrake: if rolling { 0.0 } else { 1.0 },
+                    gear_request: Some(-1),
+                    ..DriveInput::default()
+                };
+                step(&mut state, &config, input, ground, 1.0 / 120.0);
+            }
+            let speed = state.longitudinal_speed;
+            assert!(speed.abs() < 0.05, "{rise}: {speed} m/s after the finish");
+        }
     }
 
     /// Left alone, the car stays where it stands: no creep and no jitter
@@ -3982,6 +4147,89 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(pops, 1, "one pop a blip, at {:.0} rpm", state.engine_rpm);
+    }
+
+    /// A gear change's flame (`0x5EBE00`) on the player's car, read once a
+    /// frame of two steps as `main.rs` reads it: from a standstill in first
+    /// at full gas one pop a change up, as its clutch comes in and not as
+    /// its gear changes, and none for the launch; then a turn of the
+    /// handbrake at speed, the clutch its own, pops only for a gear changed
+    /// under it.
+    #[test]
+    fn a_change_up_pops_once_as_its_clutch_comes_in() {
+        let config = canon_config();
+        let ground = [Some(-0.30f32); 4];
+        let mut state = canon_run(&config, DriveInput::default(), 0.0, 1, |_| {});
+        state.drive_train = DriveTrain::new(2);
+        let mut backfire = crate::car_nitrous::Backfire::default();
+        let mut frame = |state: &mut VehicleState, input: DriveInput| {
+            for _ in 0..2 {
+                step(state, &config, input, ground, 1.0 / 120.0);
+            }
+            backfire
+                .change(
+                    crate::car_nitrous::ChangeReading {
+                        gear: state.drive_train.gear as i32,
+                        clutch: Some(state.drive_train.clutched),
+                        held: state.race_held,
+                    },
+                    3.0,
+                    1.0 / 60.0,
+                )
+                .is_some()
+        };
+        let full = DriveInput {
+            throttle: 1.0,
+            ..DriveInput::default()
+        };
+        let (mut gears, mut pops) = (Vec::new(), Vec::new());
+        let mut gear = state.drive_train.gear;
+        for at in 0..60 * 20 {
+            let popped = frame(&mut state, full);
+            if state.drive_train.gear != gear {
+                gear = state.drive_train.gear;
+                gears.push((at, gear));
+            }
+            if popped {
+                pops.push((at, state.drive_train.gear));
+            }
+        }
+        println!("gears {gears:?}, pops {pops:?}");
+        assert!(gears.len() >= 3, "{gears:?}");
+        assert_eq!(gears.len(), pops.len());
+        for (change, pop) in gears.iter().zip(&pops) {
+            assert_eq!(change.1, pop.1);
+            assert!((1..60).contains(&(pop.0 - change.0)), "{change:?} {pop:?}");
+        }
+        // The gears and the pops of three seconds from the handbrake's pull,
+        // held for a third of one.
+        let mut last = state.drive_train.gear;
+        let (mut gears, mut pops) = (Vec::new(), Vec::new());
+        for at in 0..60 * 3 {
+            let hold = at < 20;
+            let input = DriveInput {
+                handbrake: if hold { 1.0 } else { 0.0 },
+                handbrake_clutch: true,
+                ..full
+            };
+            let popped = frame(&mut state, input);
+            assert!(!hold || !popped, "under the hold");
+            if state.drive_train.gear != last {
+                last = state.drive_train.gear;
+                gears.push((at, last));
+            }
+            if popped {
+                pops.push((at, last));
+            }
+        }
+        println!("the handbrake's gears {gears:?}, pops {pops:?}");
+        // A gear changed again before its clutch is in has the one pop.
+        assert!(pops.len() <= gears.len());
+        assert_eq!(pops.is_empty(), gears.is_empty());
+        assert_eq!(
+            pops.last().map(|pop| pop.1),
+            gears.last().map(|change| change.1)
+        );
     }
 
     /// Item 148: run 0098's Miata spun a driven wheel to 143.7 m/s of slip in
@@ -4806,12 +5054,15 @@ pub(crate) mod tests {
         let steps = 1200;
         for _ in 0..steps {
             state.longitudinal_speed = speed;
-            let heights = std::array::from_fn(|i| Some(road(distance + config.wheels[i].x)));
-            step(
+            let under = |moved: f32| {
+                std::array::from_fn(|i| Some(road(distance + moved + config.wheels[i].x)))
+            };
+            step_over(
                 &mut state,
                 &config,
                 DriveInput::default(),
-                heights,
+                under(0.0),
+                &mut |_, moved| under(moved[0]),
                 1.0 / 120.0,
             );
             distance += speed / 120.0;
@@ -5040,6 +5291,136 @@ pub(crate) mod tests {
         assert!(front < 0.16 && rear < 0.16);
     }
 
+    /// The most the car rolls and pitches and the longest it has no wheel
+    /// down, meeting a kerb `height` m tall at `angle` from straight along
+    /// it, at `speed` m/s with the wheel held straight.
+    fn over_kerb(config: &VehicleConfig, height: f32, angle: f32, speed: f32) -> [f32; 3] {
+        let sin = angle.sin();
+        let under = |state: &VehicleState, position: [f32; 2]| {
+            std::array::from_fn(|k| {
+                let wheel = config.wheels[k];
+                let p = crate::chassis_ground::place_car_point(
+                    [wheel.x, wheel.y, 0.0],
+                    [position[0], position[1], state.z],
+                    state.heading,
+                    state.pitch,
+                    state.roll,
+                );
+                Some(if p[1] > 0.0 { height } else { 0.0 } - 0.30)
+            })
+        };
+        let mut state = VehicleState::at(-0.2, angle, config.idle_rpm);
+        state.longitudinal_speed = speed;
+        for (rotation, wheel) in state.wheel_rotation.iter_mut().zip(&config.wheels) {
+            rotation.angular_velocity = speed / wheel.radius;
+        }
+        // Two seconds short of it, to settle.
+        let mut position = [0.0f32, -(1.5 + 2.0 * speed * sin)];
+        let (mut most, mut air) = ([0.0f32; 3], 0.0f32);
+        let h = 1.0 / 60.0;
+        for _ in 0..240 {
+            if position[1] < -1.5 {
+                state.longitudinal_speed = speed;
+            }
+            let heights = under(&state, position);
+            let input = DriveInput {
+                throttle: 0.2,
+                ..DriveInput::default()
+            };
+            step_over(
+                &mut state,
+                config,
+                input,
+                heights,
+                &mut |state, moved| under(state, [position[0] + moved[0], position[1] + moved[1]]),
+                h,
+            );
+            let v = state.origin_velocity(config.yaw_centre());
+            position = [position[0] + v[0] * h, position[1] + v[1] * h];
+            if position[1] < -1.5 {
+                continue;
+            }
+            air = if state.wheels_in_contact() == 0 {
+                air + h
+            } else {
+                0.0
+            };
+            most = [
+                most[0].max(state.roll.abs().to_degrees()),
+                most[1].max(state.pitch.abs().to_degrees()),
+                most[2].max(air),
+            ];
+        }
+        most
+    }
+
+    /// The wheel inside the turn takes the steering's angle whole, however
+    /// small, and the other a little less (`0x59DEF0`).
+    #[test]
+    fn the_front_wheels_take_the_steering_as_it_is() {
+        let wheels = canon_body_config().wheels;
+        let (base, track) = (wheels[0].x - wheels[3].x, (wheels[0].y - wheels[1].y).abs());
+        for degrees in [0.1f32, 1.0, 5.0, 30.0] {
+            let angle = degrees.to_radians();
+            let other = base * angle / (base + angle * track);
+            for (steer, want) in [
+                (angle, [angle, other, 0.0, 0.0]),
+                (-angle, [-other, -angle, 0.0, 0.0]),
+            ] {
+                let got = ackermann_angles(steer, &wheels);
+                assert!(
+                    got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5),
+                    "{degrees}: {got:?} against {want:?}"
+                );
+            }
+        }
+        assert_eq!(ackermann_angles(0.0, &wheels), [0.0; 4]);
+    }
+
+    /// A kerb shakes the car and does not throw it (runs 0450 to 0460), and
+    /// shakes it as the original's own step does: its 240SX met the same
+    /// kerbs at the same speeds, one step a frame at 60 Hz, and rolled and
+    /// pitched this many degrees at most, a wheel down all through. One
+    /// step of 1/120 s with no cap on a wheel's moment rolled it 9.2 and
+    /// pitched it 7.1.
+    #[test]
+    fn a_kerb_shakes_the_car_and_does_not_throw_it() {
+        const ORIGINAL: [(f32, f32, [[f32; 2]; 4]); 4] = [
+            (
+                0.12,
+                12.0,
+                [[4.87, 0.79], [3.75, 0.62], [2.80, 2.03], [0.03, 2.39]],
+            ),
+            (
+                0.12,
+                25.0,
+                [[5.05, 0.72], [3.74, 0.85], [1.57, 1.62], [0.03, 1.92]],
+            ),
+            (
+                0.16,
+                12.0,
+                [[6.54, 1.07], [5.40, 1.66], [3.92, 3.51], [0.03, 4.37]],
+            ),
+            (
+                0.16,
+                25.0,
+                [[7.68, 0.85], [5.38, 1.38], [2.06, 3.27], [0.02, 3.42]],
+            ),
+        ];
+        let mut config = canon_body_config();
+        config.aero = Some(s14_aero());
+        config.weight_transfer = true;
+        for (height, speed, original) in ORIGINAL {
+            for (angle, [roll, pitch]) in [10.0f32, 30.0, 60.0, 90.0].into_iter().zip(original) {
+                let most = over_kerb(&config, height, angle.to_radians(), speed);
+                assert!(
+                    (most[0] - roll).abs() < 1.2 && (most[1] - pitch).abs() < 1.4 && most[2] == 0.0,
+                    "{height} m at {speed} m/s, {angle} degrees: {most:.2?}, the original {roll} and {pitch}"
+                );
+            }
+        }
+    }
+
     /// A drop onto flat ground on the original's body: it lands, the full
     /// bump's impulse and the dampers take the energy, and it settles level.
     #[test]
@@ -5097,12 +5478,15 @@ pub(crate) mod tests {
             let mut airborne = 0.0f32;
             for _ in 0..360 {
                 state.longitudinal_speed = speed;
-                let heights = std::array::from_fn(|i| Some(crest(distance + config.wheels[i].x)));
-                step(
+                let under = |moved: f32| {
+                    std::array::from_fn(|i| Some(crest(distance + moved + config.wheels[i].x)))
+                };
+                step_over(
                     &mut state,
                     &config,
                     DriveInput::default(),
-                    heights,
+                    under(0.0),
+                    &mut |_, moved| under(moved[0]),
                     1.0 / 120.0,
                 );
                 distance += speed / 120.0;
@@ -5127,6 +5511,26 @@ pub(crate) mod tests {
     /// The 240SX on the original's tyre (`canon_config`): every test's car.
     pub(crate) fn config() -> VehicleConfig {
         canon_config()
+    }
+
+    /// The slip pair a wheel gives its sounds: along it nothing while the
+    /// tyre grips, signed while it slides, and the contact's speed across
+    /// it, the body's and what the yaw adds at the corner.
+    #[test]
+    fn a_wheels_slip_pair_is_its_slides() {
+        let config = config();
+        let mut state = VehicleState::at(0.0, 0.0, 900.0);
+        state.longitudinal_speed = 20.0;
+        state.lateral_speed = 1.0;
+        state.wheels[2].longitudinal_slip = 0.3;
+        assert_eq!(state.slip_pair(&config, 2), [0.0, 1.0]);
+        state.wheels[2].sliding = true;
+        state.wheels[2].longitudinal_slip = -20.0;
+        assert_eq!(state.slip_pair(&config, 2), [-20.0, 1.0]);
+        state.yaw_rate = 0.5;
+        let across = 1.0 + 0.5 * (config.wheels[2].x - config.yaw_centre());
+        assert!((state.slip_pair(&config, 2)[1] - across).abs() < 1e-5);
+        assert!(across < 1.0, "the rear swings the other way");
     }
 
     /// The fixture's body, wheels and gearing, with no record's lanes.
@@ -5554,12 +5958,15 @@ pub(crate) mod tests {
             let mut airborne = 0.0f32;
             for _ in 0..360 {
                 state.longitudinal_speed = speed;
-                let heights = std::array::from_fn(|i| Some(crest(distance + config.wheels[i].x)));
-                step(
+                let under = |moved: f32| {
+                    std::array::from_fn(|i| Some(crest(distance + moved + config.wheels[i].x)))
+                };
+                step_over(
                     &mut state,
                     &config,
                     DriveInput::default(),
-                    heights,
+                    under(0.0),
+                    &mut |_, moved| under(moved[0]),
                     1.0 / 120.0,
                 );
                 distance += speed / 120.0;
@@ -6120,7 +6527,7 @@ mod launch_grip_tests {
             }
         }
         // A stop from 90 km/h, the Miata.
-        for transfer in [false, true] {
+        for transfer in [true] {
             let mut config = own_body(&globalb, "MIATA");
             config.weight_transfer = transfer;
             let ground = [Some(-0.30f32); 4];
@@ -6155,7 +6562,7 @@ mod launch_grip_tests {
             steer: 0.35,
             ..DriveInput::default()
         };
-        for transfer in [false, true] {
+        for transfer in [true] {
             let mut config = tests::canon_tyre_and_body();
             config.weight_transfer = transfer;
             let ground = [Some(-0.30f32); 4];

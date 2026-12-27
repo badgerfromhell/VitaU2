@@ -21,11 +21,15 @@
 //!   `+0x44`, `%$d`) and the longest drift (`+0x40` seconds, as ticks in
 //!   flags 0).
 //!
+//! The heading's label is the mode's name, "Drag" or "Drift"
+//! (`0x4DB055`, `0x4DB30F`), over the package's "Drag Stats".
+//!
 //! The samplers (`0x5F7410`, from `0x6016A0`): the 0-to-60 at the first
 //! positive tick the speed (`car+0x42C`) times 2.237 reaches 60, in either
 //! units (the metric label reads the same sample); the quarter at 400 m
-//! along the route (`0x5F7513`; ours: along the strip from the start line,
-//! the drag's route not built), its ticks and speed once; the burnout
+//! along the route (`0x5F7513`: from the start line along the drag's route,
+//! N84, or along the strip where its paths give none), its ticks and speed
+//! once; the burnout
 //! (`0x5F770B`) waiting at -1, armed at 0 while the driven wheels' mean slip
 //! (`0x592870`, `C+0x3B4`) is over 0.5 within 5 s of the start, and the
 //! distance driven (`car+0x410`) once it falls under 0.5.
@@ -35,6 +39,9 @@ use crate::race_hud::time_text;
 
 /// The panel's group.
 pub const PANEL_GROUP: u32 = 0xD292_009B;
+/// The heading's keys, "Drag" and "Drift".
+const DRAG_KEY: u32 = 0x3510_2EDF;
+const DRIFT_KEY: u32 = 0xD716_2CFA;
 const LABELS: [u32; 3] = [0xC8D5_0791, 0xC8D5_0792, 0xC8D5_0793];
 const VALUES: [u32; 3] = [0xF382_8848, 0xF382_8849, 0xF382_884A];
 /// The drag rows' units; only the first's is shown (`0x4DAF10`).
@@ -248,6 +255,9 @@ pub fn drag_panel(drag: &Drag, speed: f32, kmh: bool, strings: &Strings) -> Chan
     let mut set = |hash: u32, text: String| {
         changes.by_hash.entry(hash).or_default().text = Some(text);
     };
+    if let Some(text) = strings.get(DRAG_KEY) {
+        set(crate::race_hud::STATS_HEADING, text.to_string());
+    }
     if let Some(text) = strings.get(BURNOUT_DISTANCE) {
         set(LABELS[0], text.to_string());
     }
@@ -274,6 +284,11 @@ pub fn drag_panel(drag: &Drag, speed: f32, kmh: bool, strings: &Strings) -> Chan
     for hidden in &UNITS[1..] {
         changes.by_hash.entry(*hidden).or_default().hidden = Some(true);
     }
+    // The panel has the speed, so a test run's gauges hide theirs
+    // (`0x4C71DB`).
+    for name in ["3RDPERSONSPEED", "3RDPERSONSPEEDUNITS"] {
+        changes.object(name).hidden = Some(true);
+    }
     changes.only = Some([PANEL_GROUP].into_iter().collect());
     changes
 }
@@ -285,6 +300,9 @@ pub fn drift_panel(laps: &[f32], best: f32, longest: f32, strings: &Strings) -> 
     let mut set = |hash: u32, text: String| {
         changes.by_hash.entry(hash).or_default().text = Some(text);
     };
+    if let Some(text) = strings.get(DRIFT_KEY) {
+        set(crate::race_hud::STATS_HEADING, text.to_string());
+    }
     let best_lap = laps.iter().fold(0.0f32, |most, &lap| most.max(lap));
     for (row, key) in [BEST_LAP, BEST_DRIFT, LONGEST_DRIFT]
         .into_iter()
@@ -298,6 +316,7 @@ pub fn drift_panel(laps: &[f32], best: f32, longest: f32, strings: &Strings) -> 
     set(VALUES[1], crate::feng::money(best.max(0.0) as u32));
     let ticks = (f64::from(longest) * 4000.0 + 0.5) as i64;
     set(VALUES[2], time_text(ticks, 0));
+    crate::race_hud::hide_unlisted(&mut changes);
     changes.only = Some([PANEL_GROUP].into_iter().collect());
     changes
 }
@@ -313,6 +332,8 @@ const FINISH_LABELS: [(u32, u32); 5] = [
 ];
 /// "TEST RUN".
 const TEST_RUN: u32 = 0x6950_EC05;
+/// "DRAG RACE PERFORMANCE".
+const PERFORMANCE: u32 = 0xF77E_6402;
 /// `0x784258 x 0x7950B8`: the finish's feet a metre (100 x 1/26.4), not
 /// the live row's 3.3.
 const FINISH_FEET_PER_METRE: f64 = 100.0 * 0.037_878_787_878_787_87;
@@ -384,6 +405,12 @@ pub fn finish_values(drag: &Drag, top: f32, kmh: bool, strings: &Strings) -> [St
 pub fn drag_finish(drag: &Drag, top: f32, kmh: bool, strings: &Strings) -> Changes {
     let mut changes = Changes::default();
     changes.object("HEADER_TEXT").text = Some(strings.resolve(TEST_RUN).to_string());
+    // The racers' columns' headers (`0x4A3F89..0x4A3FD2`): the first names
+    // the table, the other two hidden.
+    changes.object("HEADER_TEXT_1").text = Some(strings.resolve(PERFORMANCE).to_string());
+    for name in ["HEADER_TEXT_2", "HEADER_TEXT_3"] {
+        changes.object(name).hidden = Some(true);
+    }
     let values = finish_values(drag, top, kmh, strings);
     for (row, (&(imperial, metric), value)) in FINISH_LABELS.iter().zip(values).enumerate() {
         let n = row + 1;
@@ -490,6 +517,7 @@ mod tests {
         let at = |name: &str| &changes.by_hash[&crate::feng::feng_hash(name)];
         // No file: the default string's text (`0x4FFA80`), none here.
         assert_eq!(at("HEADER_TEXT").text.as_deref(), Some(""));
+        assert_eq!(at("HEADER_TEXT_1").text.as_deref(), Some(""));
         for n in 1..=5 {
             assert_eq!(at(&format!("PLAYER_DATA_{n}")).hidden, Some(false));
             assert_eq!(at(&format!("TIME_DATA_{n}")).hidden, Some(false));
@@ -501,6 +529,8 @@ mod tests {
             "PLAYER_DATA_6",
             "RANKING_DATA_1",
             "Car_Data_1",
+            "HEADER_TEXT_2",
+            "HEADER_TEXT_3",
         ] {
             assert_eq!(at(name).hidden, Some(true), "{name}");
         }

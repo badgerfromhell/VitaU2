@@ -19,6 +19,9 @@
 //! tier, and the map totals; that report is what decides how much card the
 //! whole map needs. `--dry-run` cooks and reports without writing.
 //!
+//! The region's stream excerpt (`STREAML4RA.vsx`) is written beside its
+//! records: a card without the original streams reads nothing else.
+//!
 //! Region G's `L4RG.BUN` and `STREAML4RG.BUN` (the test tracks, item 80)
 //! cook the same way: the records default to the region's own sections
 //! (`track_region`), its own routes decide the terrain, and its fingerprint
@@ -69,6 +72,9 @@ mod region_geometry;
 mod route_network;
 #[path = "../scenery_groups.rs"]
 mod scenery_groups;
+#[path = "../scenery_woosh.rs"]
+#[allow(dead_code)]
+mod scenery_woosh;
 #[path = "../sky.rs"]
 mod sky;
 #[path = "../smokeables.rs"]
@@ -288,6 +294,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         },
     );
+
+    if !options.dry_run {
+        println!(
+            "stream excerpt: {} KiB",
+            inputs.write_excerpt(Path::new(&options.out_dir))? / 1024
+        );
+    }
 
     if options.report {
         print_report(&reports);

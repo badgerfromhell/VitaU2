@@ -32,7 +32,8 @@
 //!   each car whose sphere it is in, in the vehicle list's order, until
 //!   none; then framed again about the car's own position (`+0x50`). The
 //!   chase views pass the class filter (`0x453570`'s 1), so only traffic
-//!   (descriptor type 3, `+0x14 -> +4`) lifts them; the NIS takes every car.
+//!   (descriptor type 3, `+0x14 -> +4`) lifts them; the instant replay's
+//!   authored cameras (`replay_shots`) take every car.
 //!
 //! **Not built**: a polygon flagged `+0xA & 2`, whose radius is its owner's
 //! virtual `+0x30`, takes 0.7 here (no static world polygon is an owner's);
@@ -209,6 +210,12 @@ fn closest_crossing(start: P, end: P, grow: f32, polys: &[CamPoly]) -> f32 {
     closest
 }
 
+/// `0x5D3920`: whether the segment crosses a polygon, either face, the box
+/// grown by `grow` (the replay's shot test asks it with [`PROBE_GROW`]).
+pub fn crosses(start: P, end: P, grow: f32, polys: &[CamPoly]) -> bool {
+    length(sub(end, start)) > closest_crossing(start, end, grow, polys)
+}
+
 /// `0x5D39F0` mode 1: the eye pulled in to `SEGMENT_BACKOFF` short of the
 /// closest polygon the segment from `target` crosses; `None` with none
 /// nearer than the eye.
@@ -238,9 +245,7 @@ pub const PROBE_GROW: f32 = 0.5;
 /// 0.5, 1)` on the car's own query, `+0x5C4`, true when the closest
 /// crossing is nearer than the segment's end).
 pub fn roofed(start: P, up: P, polys: &[CamPoly]) -> bool {
-    let end = add(start, scale(up, PROBE_REACH));
-    let span = length(sub(end, start));
-    span > closest_crossing(start, end, PROBE_GROW, polys)
+    crosses(start, add(start, scale(up, PROBE_REACH)), PROBE_GROW, polys)
 }
 
 /// What the world did to the eye.
@@ -422,8 +427,20 @@ pub fn lift_over_cars(
     own: Option<Own>,
     traffic_only: bool,
 ) -> (P, Vec<usize>) {
-    let mut eye = eye;
     let mut lifted = Vec::new();
+    let eye = lift(eye, cars, own, traffic_only, &mut |car| lifted.push(car));
+    (eye, lifted)
+}
+
+/// [`lift_over_cars`] with each car lifted over handed to `each`: no heap.
+pub fn lift(
+    eye: P,
+    cars: &[OtherCar],
+    own: Option<Own>,
+    traffic_only: bool,
+    each: &mut dyn FnMut(usize),
+) -> P {
+    let mut eye = eye;
     for _ in 0..LIFT_PASSES {
         let Some((index, radius_squared)) = car_in_the_way(eye, cars, own, traffic_only) else {
             break;
@@ -431,9 +448,9 @@ pub fn lift_over_cars(
         let centre = cars[index].position;
         let (dx, dy) = (eye[0] - centre[0], eye[1] - centre[1]);
         eye[2] = (radius_squared + LIFT_MARGIN - (dx * dx + dy * dy)).sqrt() + centre[2];
-        lifted.push(index);
+        each(index);
     }
-    (eye, lifted)
+    eye
 }
 
 /// The sphere about the polygons the query takes (`0x5E6FA0`): the eye's and

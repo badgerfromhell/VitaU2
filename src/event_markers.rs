@@ -162,16 +162,27 @@ impl Default for Nearest {
     }
 }
 
+/// The squared distance from `car` to a zone's centre in x and y, where it
+/// is strictly within 200 m ([`Nearest::consider`]). A zone out of reach is
+/// never marked, so what else it takes to be one need not be asked (ours,
+/// item 62: until 2026-12-26 every tip zone of the city looked its message
+/// up in the whole career's list, every frame).
+pub fn in_reach(centre: [f32; 2], car: [f32; 2]) -> Option<f64> {
+    let dx = f64::from(centre[0]) - f64::from(car[0]);
+    let dy = f64::from(centre[1]) - f64::from(car[1]);
+    let distance2 = dx * dx + dy * dy;
+    (distance2 < f64::from(SELECT_RADIUS * SELECT_RADIUS)).then_some(distance2)
+}
+
 impl Nearest {
     /// `0x5F0C90`: takes `zone` when its centre is strictly within 200 m of
     /// `car` in x and y and the slot is empty or strictly farther. The x87
     /// keeps the sum wide against the stored float.
     pub fn consider(&mut self, zone: MarkerZone, car: [f32; 2]) -> bool {
-        let dx = f64::from(zone.centre[0]) - f64::from(car[0]);
-        let dy = f64::from(zone.centre[1]) - f64::from(car[1]);
-        let distance2 = dx * dx + dy * dy;
-        let limit = f64::from(SELECT_RADIUS * SELECT_RADIUS);
-        if distance2 < limit && (self.zone.is_none() || distance2 < f64::from(self.distance2)) {
+        let Some(distance2) = in_reach(zone.centre, car) else {
+            return false;
+        };
+        if self.zone.is_none() || distance2 < f64::from(self.distance2) {
             self.zone = Some(zone);
             self.distance2 = distance2 as f32;
             true
@@ -543,5 +554,50 @@ mod tests {
 
     fn no_ground(_: [f32; 2]) -> Option<f32> {
         None
+    }
+
+    /// A list with the zones out of reach left out gives the nearest the
+    /// whole list gives, from anywhere, on the 200 m circle too.
+    #[test]
+    fn the_zones_in_reach_give_the_same_nearest() {
+        let mut state = 0x2026_1226u32;
+        let mut draw = |span: f32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 16_777_216.0 - 0.5) * span
+        };
+        let mut zones: Vec<MarkerZone> = (0..56)
+            .map(|_| MarkerZone {
+                centre: [draw(2_000.0), draw(2_000.0)],
+                height: 10.0,
+            })
+            .collect();
+        zones.push(MarkerZone {
+            centre: [SELECT_RADIUS, 0.0],
+            height: 10.0,
+        });
+        let mut found = 0;
+        for step in 0..2_000 {
+            let car = if step == 0 {
+                [0.0, 0.0]
+            } else {
+                [draw(2_400.0), draw(2_400.0)]
+            };
+            let nearest = |list: &mut dyn Iterator<Item = &MarkerZone>| {
+                let mut slot = Nearest::default();
+                for &zone in list {
+                    slot.consider(zone, car);
+                }
+                (slot.zone, slot.distance2.to_bits())
+            };
+            let whole = nearest(&mut zones.iter());
+            let near = nearest(
+                &mut zones
+                    .iter()
+                    .filter(|zone| in_reach(zone.centre, car).is_some()),
+            );
+            assert_eq!(whole, near);
+            found += usize::from(whole.0.is_some());
+        }
+        assert!(found > 500 && found < 2_000, "{found}");
     }
 }

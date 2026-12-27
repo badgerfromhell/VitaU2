@@ -54,6 +54,12 @@ pub struct PropModel {
     /// `+0xD4`: its collision surface's name hash (`0x5B0E30` makes it the
     /// surface table's row by `0x5D7B50`; item 211's sparks).
     pub surface: u32,
+    /// `+0x84`, `+0x88`: the effect groups' name hashes it fires when its
+    /// anchor gives (`0x5A8D50`) and at its first strike (`0x5ADF90`), 0
+    /// for none: `BARREL_WATERA` for a crash barrel, `GLASSWALLA` for a
+    /// greenhouse door.
+    pub torn_effect: u32,
+    pub struck_effect: u32,
 }
 
 /// One placed breakable prop.
@@ -191,6 +197,8 @@ pub fn parse_models(l4ra: &[u8]) -> Result<Vec<PropModel>, String> {
                 friction: f32_at(record, 0xE0),
                 material: u32_at(record, 0xDC),
                 surface: u32_at(record, 0xD4),
+                torn_effect: u32_at(record, 0x84),
+                struck_effect: u32_at(record, 0x88),
             }
         })
         .collect())

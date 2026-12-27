@@ -7,6 +7,12 @@
 //! The device's link wraps the C library's `open` (`build.rs`), which every
 //! `std::fs` open goes through; the wrapper notes the path here before it
 //! opens. `stat` and directory reads are not opens and are not noted.
+//!
+//! And the files opened to be read and closed without a byte of them
+//! ([`Unread`]), for the `files_unread` lines. A whole-file read the heap has
+//! no block for ends that way, and most callers go on without the file and
+//! say nothing: run 0449 opened the spinners' 11.7 MB bundle at each preview
+//! and drew the stock wheels.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -68,6 +74,78 @@ pub fn lines(paths: &[String], per_line: usize) -> Vec<String> {
         .collect()
 }
 
+/// The game files closed unread since the last line. Kept in place: it is
+/// noted as the heap refuses, so it asks the heap for nothing.
+pub struct Unread {
+    paths: [[u8; Unread::BYTES]; Unread::KEPT],
+    lens: [usize; Unread::KEPT],
+    count: usize,
+}
+
+impl Unread {
+    /// The paths kept for a line, the first of them; the rest are counted.
+    pub const KEPT: usize = 8;
+    /// A path's bytes kept, its last.
+    const BYTES: usize = 64;
+
+    pub const fn new() -> Self {
+        Self {
+            paths: [[0; Self::BYTES]; Self::KEPT],
+            lens: [0; Self::KEPT],
+            count: 0,
+        }
+    }
+
+    /// `path` closed unread, one of the game's.
+    pub fn note(&mut self, path: &[u8]) {
+        let inside =
+            path.len() > ROOT.len() && path[..ROOT.len()].eq_ignore_ascii_case(ROOT.as_bytes());
+        if !inside {
+            return;
+        }
+        if self.count < Self::KEPT {
+            let rest = &path[ROOT.len()..];
+            let rest = &rest[rest.len().saturating_sub(Self::BYTES)..];
+            self.paths[self.count][..rest.len()].copy_from_slice(rest);
+            self.lens[self.count] = rest.len();
+        }
+        self.count += 1;
+    }
+
+    /// The line for those noted since the last call, if any.
+    pub fn take(&mut self) -> Option<String> {
+        let count = std::mem::take(&mut self.count);
+        if count == 0 {
+            return None;
+        }
+        let paths = self
+            .paths
+            .iter()
+            .zip(self.lens)
+            .take(count)
+            .map(|(path, len)| String::from_utf8_lossy(&path[..len]).to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        Some(format!(
+            "{count} opened and closed with nothing read: {}",
+            paths.join(" ")
+        ))
+    }
+}
+
+static UNREAD: Mutex<Unread> = Mutex::new(Unread::new());
+
+/// [`Unread::note`] on the run's; the close wrapper's call.
+pub fn closed_unread(path: &[u8]) {
+    if let Ok(mut unread) = UNREAD.lock() {
+        unread.note(path);
+    }
+}
+
+/// [`Unread::take`] on the run's.
+pub fn take_unread() -> Option<String> {
+    UNREAD.lock().ok()?.take()
+}
+
 static CENSUS: Mutex<Census> = Mutex::new(Census::new());
 
 /// The wrapper's call: never panics, as it runs inside the C library's
@@ -95,6 +173,30 @@ pub fn take() -> (Vec<String>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file closed with nothing read is named, one of ours or a ninth is
+    /// not, and each line starts anew.
+    #[test]
+    fn a_file_closed_unread_is_named() {
+        let mut unread = Unread::new();
+        assert_eq!(unread.take(), None);
+        unread.note(b"ux0:data/nfsu2/CARS/WHEELS/GEOMETRY_SPINNER.BIN");
+        unread.note(concat!(env!("NFSU2_DATA_ROOT"), "/settings.txt").as_bytes());
+        assert_eq!(
+            unread.take().as_deref(),
+            Some("1 opened and closed with nothing read: cars/wheels/geometry_spinner.bin")
+        );
+        assert_eq!(unread.take(), None);
+        for _ in 0..Unread::KEPT + 3 {
+            unread.note(b"ux0:data/nfsu2/A.BIN");
+        }
+        let line = unread.take().expect("a line");
+        assert!(line.starts_with("11 opened"), "{line}");
+        assert_eq!(line.matches("a.bin").count(), Unread::KEPT);
+        let long = [ROOT.as_bytes(), &[b'x'; 200], b".BIN"].concat();
+        unread.note(&long);
+        assert!(unread.take().expect("a line").ends_with("xx.bin"));
+    }
 
     #[test]
     fn a_game_file_is_noted_once_and_nothing_outside_the_folder() {

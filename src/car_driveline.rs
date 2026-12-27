@@ -1491,6 +1491,12 @@ pub struct DriveTrain {
     /// inertia on them (`vita_vehicle`'s `canon_grounded`). Set by the
     /// vehicle's step, cleared by any shift, neutral or a slipping launch.
     pub locked: bool,
+    /// `car+0x448` as its edges are the original's
+    /// ([`Self::latch_clutch`]), written each step.
+    pub clutched: bool,
+    /// The gear the handbrake's hold (ours) took the clutch out in, until
+    /// the clutch is in again.
+    hand_gear: Option<usize>,
 }
 
 /// A guard against a clutch that can never lock, which the retail code does
@@ -1542,6 +1548,8 @@ impl DriveTrain {
             window_scale: 1.0,
             kick_clock: None,
             locked: false,
+            clutched: false,
+            hand_gear: None,
         }
     }
 
@@ -1710,6 +1718,34 @@ impl DriveTrain {
     /// standstill are the launch clutch, whose lock is [`Self::locked`].
     pub fn clutch_in(self) -> bool {
         self.phase == ShiftPhase::Engaged && (self.gear == 1 || self.locked)
+    }
+
+    /// [`Self::clutch_in`] kept for a reader of its edges (a gear change's
+    /// flame, `0x5EBE00`), written each step as `0x5A592B` writes
+    /// `car+0x448`. The original's state 3 is left only by a change or by a
+    /// stall (`0x594E90`: the throttle under 0.3 with the driveline at or
+    /// under idle), and entered with the travel back and the engine matched.
+    /// What is ours is no edge: the lock's own threshold over idle
+    /// ([`Self::lockup`]), crossed without a stall, and the handbrake's hold
+    /// ([`Self::hold_clutch`]) let go in the gear it began in.
+    pub fn latch_clutch(&mut self, throttle: f32, driveline: f32, idle: f32) {
+        if self.clutch_in() {
+            self.hand_gear = None;
+            self.clutched = true;
+            return;
+        }
+        if self.phase == ShiftPhase::Held && !self.flag {
+            self.hand_gear.get_or_insert(self.gear);
+            return;
+        }
+        if self.phase == ShiftPhase::In && self.hand_gear == Some(self.gear) {
+            return;
+        }
+        let stalled = throttle < STALL_THROTTLE && driveline <= idle + STALL_EPSILON;
+        if self.phase != ShiftPhase::Engaged || stalled {
+            self.hand_gear = None;
+            self.clutched = false;
+        }
     }
 
     /// How much of the engine reaches the wheels, once the launch clutch is
@@ -3743,6 +3779,55 @@ mod n76_tests {
         assert!(neutral.clutch_in());
         neutral.phase = ShiftPhase::Out;
         assert!(!neutral.clutch_in());
+    }
+
+    /// The edges a gear change's flame reads (`0x5EBE00`): a change opens
+    /// the clutch and its lock closes it; a stall opens it; the lock lost
+    /// over idle does not, nor the handbrake's hold let go in the same gear,
+    /// where one let go in another gear does.
+    #[test]
+    fn the_clutchs_edges_are_a_changes_and_a_stalls() {
+        const IDLE: f32 = 80.0;
+        let mut train = DriveTrain::new(3);
+        let step = |t: &mut DriveTrain, throttle: f32, driveline: f32| {
+            t.latch_clutch(throttle, driveline, IDLE);
+            t.clutched
+        };
+        train.locked = true;
+        assert!(step(&mut train, 1.0, 300.0));
+        for phase in [ShiftPhase::Out, ShiftPhase::In] {
+            train.phase = phase;
+            train.locked = false;
+            assert!(!step(&mut train, 1.0, 300.0), "{phase:?}");
+        }
+        train.phase = ShiftPhase::Engaged;
+        assert!(!step(&mut train, 1.0, 300.0), "in, not yet locked");
+        train.locked = true;
+        assert!(step(&mut train, 1.0, 300.0));
+        // The lock lost at 1.4 idles, off the gas: still state 3.
+        train.locked = false;
+        assert!(step(&mut train, 0.0, 1.4 * IDLE));
+        assert!(step(&mut train, 0.3, IDLE), "on the gas, no stall");
+        assert!(!step(&mut train, 0.0, IDLE), "a stall");
+        assert!(!step(&mut train, 1.0, 1.4 * IDLE), "not until it locks");
+        train.locked = true;
+        assert!(step(&mut train, 1.0, 300.0));
+        // The handbrake's hold, let go in the gear it began in.
+        for gear in [3usize, 2] {
+            train.locked = false;
+            train.hold_clutch(true);
+            assert!(step(&mut train, 0.0, 0.0), "held");
+            train.gear = gear;
+            train.hold_clutch(false);
+            assert_eq!(train.phase, ShiftPhase::In);
+            assert_eq!(step(&mut train, 0.0, 0.0), gear == 3, "let go in {gear}");
+            train.phase = ShiftPhase::Engaged;
+            train.locked = true;
+            assert!(step(&mut train, 1.0, 300.0));
+        }
+        // The original's own flag (`T+0x74`) is state 1: out.
+        train.flag_clutch(true);
+        assert!(!step(&mut train, 1.0, 300.0));
     }
 }
 

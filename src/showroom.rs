@@ -232,18 +232,49 @@ impl IdleTour {
     }
 }
 
+/// Which way a step from row `from` to `to` turns the platform, `true` for
+/// RIGHT's: the crib's Car Select keeps the step's way (`0x4A7900`,
+/// GarageMain's `+0x148`), while the car lot never writes it (`0x4AFFA0`),
+/// so its cars all come round as RIGHT's do, the constructor's 0
+/// (`0x4EACF3`).
+pub fn browse_right(crib: bool, from: Option<usize>, to: usize) -> bool {
+    !crib || from.is_none_or(|from| to >= from)
+}
+
 /// Where the three discs' cars stand at rest (`0x7F45AC`), the platform's
 /// angle 0: disc 0 in front of the camera.
 pub const DISC_SPOTS: [[f32; 2]; 3] = [[0.0, 5.4], [4.7, -2.7], [-4.7, -2.7]];
 
+/// How high over its disc's place a padlock stands (`0x7F45A8`), metres.
+pub const LOCK_HEIGHT: f32 = 0.15;
+
 /// The platform (`0x8363F0`, GarageMain's state 2): its angle, degrees,
 /// counter-clockwise about the set's origin, the disc in front at rest,
-/// and the turn under way.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// and the turn under way; and, for the crib's Car Select, what stands on
+/// the discs (`0x4D82D0`'s state 3 with `+0x162` for an open slot, `+0x161`
+/// for a locked one).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Platform {
     pub angle: f32,
     pub front: usize,
     turn: Option<Turn>,
+    /// The disc the car stands on: the front one, the one before while a
+    /// turn to an empty disc takes it away, none once it has (`+0xB64` 0).
+    pub car: Option<usize>,
+    /// The discs that show the padlock (`+0x58`, `+0x60`).
+    pub locks: [bool; 3],
+}
+
+impl Default for Platform {
+    fn default() -> Self {
+        Self {
+            angle: 0.0,
+            front: 0,
+            turn: None,
+            car: Some(0),
+            locks: [false; 3],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -266,8 +297,8 @@ impl Platform {
         }
     }
 
-    /// Starts a third of a turn bringing the next disc to the front, and
-    /// returns it: RIGHT counter-clockwise, LEFT clockwise.
+    /// Starts a third of a turn bringing the next disc to the front with a
+    /// car on it, and returns it: RIGHT counter-clockwise, LEFT clockwise.
     pub fn start(&mut self, right: bool) -> usize {
         let to_disc = Self::next(self.front, right);
         let to = self.angle + if right { SPIN_DEGREES } else { -SPIN_DEGREES };
@@ -278,7 +309,42 @@ impl Platform {
             from_disc: self.front,
         });
         self.front = to_disc;
+        self.car = Some(to_disc);
+        self.locks[to_disc] = false;
         to_disc
+    }
+
+    /// The same with no car on the next disc, `locked` the padlock: the car
+    /// goes with its own disc, and is gone at the turn's end.
+    pub fn start_empty(&mut self, right: bool, locked: bool) -> usize {
+        let car = self.car;
+        let to_disc = self.start(right);
+        self.car = car;
+        self.locks[to_disc] = locked;
+        to_disc
+    }
+
+    /// Whether the front disc has no car: a car coming next turns in, even
+    /// one of the same model (`+0x163`, `+0x164`).
+    pub fn vacant(&self) -> bool {
+        self.car != Some(self.front)
+    }
+
+    /// The Car Select left: the car on the disc in front, at once (ours; the
+    /// crib's own car is the one in use).
+    pub fn car_back(&mut self) {
+        self.settle();
+        self.car = Some(self.front);
+        self.locks = [false; 3];
+    }
+
+    /// The turn over: what it took away is hidden, the car and the other
+    /// disc's padlock.
+    fn land(&mut self) {
+        self.car = self.car.filter(|&disc| disc == self.front);
+        for (disc, lock) in self.locks.iter_mut().enumerate() {
+            *lock &= disc == self.front;
+        }
     }
 
     /// The disc whose car is leaving while a turn runs.
@@ -300,7 +366,16 @@ impl Platform {
         }
         self.angle = turn.to.rem_euclid(360.0);
         self.turn = None;
+        self.land();
         true
+    }
+
+    /// The turn under way ended at once: the front disc in front.
+    pub fn settle(&mut self) {
+        if let Some(turn) = self.turn.take() {
+            self.angle = turn.to.rem_euclid(360.0);
+            self.land();
+        }
     }
 
     /// Where a car on `disc` stands in the set and how far the platform
@@ -312,6 +387,21 @@ impl Platform {
         let [x, y] = DISC_SPOTS[disc % 3];
         let yaw = (self.angle - SPIN_DEGREES * (disc % 3) as f32).to_radians();
         ([cos * x - sin * y, sin * x + cos * y], yaw)
+    }
+
+    /// Where a point `p` of `disc`'s padlock stands in the set, the
+    /// turntable at `heading` radians (`0x4A75F0` to `0x4A76E4`): turned by
+    /// it, moved to the disc's place and turned with the platform, with no
+    /// disc's own angle taken off as a car's is.
+    pub fn lock_point(&self, disc: usize, heading: f32, p: [f32; 3]) -> [f32; 3] {
+        let turn = |angle: f32, [x, y]: [f32; 2]| {
+            let (sin, cos) = angle.sin_cos();
+            [cos * x - sin * y, sin * x + cos * y]
+        };
+        let [x, y] = turn(heading, [p[0], p[1]]);
+        let [disc_x, disc_y] = DISC_SPOTS[disc % 3];
+        let [x, y] = turn(self.angle.to_radians(), [x + disc_x, y + disc_y]);
+        [x, y, p[2] + LOCK_HEIGHT]
     }
 }
 
@@ -419,6 +509,97 @@ mod tests {
         }
     }
 
+    /// The way a browse of the cars turns it.
+    #[test]
+    fn a_browse_turns_it_the_steps_way_in_the_crib_alone() {
+        assert!(browse_right(true, None, 2));
+        assert!(browse_right(true, Some(1), 2));
+        assert!(!browse_right(true, Some(2), 1));
+        assert!(browse_right(false, Some(2), 1), "the lot's one way");
+    }
+
+    /// The crib's Car Select over slots with no car (`0x4D82D0`, state 3).
+    #[test]
+    fn an_empty_slot_takes_the_car_away() {
+        let mut platform = Platform::default();
+        assert_eq!((platform.car, platform.vacant()), (Some(0), false));
+        // An open slot: the car leaves on its own disc, gone at the end.
+        assert_eq!(platform.start_empty(true, false), 1);
+        assert_eq!((platform.car, platform.vacant()), (Some(0), true));
+        assert!(!platform.advance(SPIN_SECONDS * 0.5));
+        assert_eq!(platform.car, Some(0));
+        assert!(platform.advance(SPIN_SECONDS));
+        assert_eq!((platform.car, platform.locks), (None, [false; 3]));
+        // A locked one after it, and another: the two padlocks both show
+        // while the second comes round.
+        platform.start_empty(true, true);
+        platform.settle();
+        assert_eq!((platform.car, platform.locks), (None, [false, false, true]));
+        platform.start_empty(true, true);
+        assert_eq!(platform.locks, [true, false, true]);
+        platform.settle();
+        assert_eq!(platform.locks, [true, false, false]);
+        // A car comes round, the padlock going with its disc.
+        assert_eq!(platform.start(false), 2);
+        assert_eq!((platform.car, platform.vacant()), (Some(2), false));
+        assert_eq!(platform.locks, [true, false, false]);
+        platform.settle();
+        assert_eq!((platform.car, platform.locks), (Some(2), [false; 3]));
+    }
+
+    /// Left on an empty slot, turning or at rest: the car stands in front.
+    #[test]
+    fn leaving_an_empty_slot_brings_the_car_back() {
+        let mut platform = Platform::default();
+        platform.start_empty(false, true);
+        platform.advance(SPIN_SECONDS * 0.3);
+        platform.car_back();
+        assert_eq!((platform.front, platform.car), (2, Some(2)));
+        assert_eq!((platform.leaving(), platform.locks), (None, [false; 3]));
+        // The three places are filed to a decimal, so a third of a turn
+        // brings one to within 2 cm of the first.
+        let ([x, y], _) = platform.place(2);
+        assert!(x.abs() < 0.02 && (y - 5.42).abs() < 0.01, "{x} {y}");
+        platform.start_empty(true, false);
+        platform.settle();
+        platform.car_back();
+        assert!(!platform.vacant());
+    }
+
+    /// The padlock stands on its disc, 0.15 m over the set's floor, turned
+    /// by the turntable and the platform.
+    #[test]
+    fn a_padlock_stands_on_its_disc() {
+        let mut platform = Platform::default();
+        platform.start_empty(true, true);
+        platform.settle();
+        let foot = platform.lock_point(1, 0.7, [0.0; 3]);
+        let ([x, y], _) = platform.place(1);
+        assert!((foot[0] - x).abs() < 1e-4 && (foot[1] - y).abs() < 1e-4);
+        assert_eq!(foot[2], LOCK_HEIGHT);
+        let side = platform.lock_point(1, 0.7, [1.0, 0.0, 0.0]);
+        let angle = (side[1] - foot[1]).atan2(side[0] - foot[0]);
+        let want = 0.7 + 120f32.to_radians();
+        assert!((angle - want).abs() < 1e-3, "{angle} {want}");
+    }
+
+    /// A turn cut short leaves its front disc in front.
+    #[test]
+    fn a_settled_platform_stands_at_rest() {
+        let mut platform = Platform::default();
+        platform.settle();
+        assert_eq!(platform, Platform::default());
+        for right in [true, false, false] {
+            let disc = platform.start(right);
+            platform.advance(0.1);
+            platform.settle();
+            assert_eq!((platform.front, platform.leaving()), (disc, None));
+            let ([x, y], yaw) = platform.place(disc);
+            assert!(x.abs() < 0.05 && (y - 5.4).abs() < 0.05, "{x} {y}");
+            assert!(yaw.sin().abs() < 1e-3 && yaw.cos() > 0.99, "{yaw}");
+        }
+    }
+
     /// A step brings the next disc round a third of a turn in 0.5 s; at
     /// rest the front disc's car stands at disc 0's spot facing the view,
     /// the one leaving turned off a third, and the new front holds.
@@ -493,6 +674,30 @@ mod tests {
             .expect("the set");
         assert_eq!(set.missing_textures, 0, "{:08X?}", set.missing);
         assert!(!set.triangles.is_empty() && !set.floor_triangles.is_empty());
+        // The orange lamps behind the car blink, 4 frames at 10 a second, and
+        // no other set has a texture that moves (the platforms' files).
+        assert_eq!(set.flipbooks.len(), 1);
+        let light = &set.flipbooks[0];
+        assert_eq!(light.animation.name, "SFX_BLINKORANGELIGHT");
+        assert_eq!((light.frames.len(), light.animation.fps), (4, 10.0));
+        assert_eq!(
+            [0, 5, 6, 12, 18, 24].map(|ticks| light.animation.phase_at_ticks(ticks)),
+            [0, 0, 1, 2, 3, 0]
+        );
+        let faces = set
+            .triangles
+            .iter()
+            .filter(|face| face.texture == Some(light.slot))
+            .count();
+        assert!(faces > 0);
+        for file in std::fs::read_dir(format!("{ROOT}/FRONTEND/PLATFORMS")).expect("the sets") {
+            let path = file.expect("a set").path();
+            let moving = std::fs::read(&path)
+                .map(|bytes| crate::texture_anim::parse(&bytes).len())
+                .unwrap_or(0);
+            let own = path.file_stem().is_some_and(|name| name == SET);
+            assert_eq!(moving, usize::from(own), "{}", path.display());
+        }
         let Some(frontb) = std::fs::read(format!("{ROOT}/FRONTEND/FrontB.lzc"))
             .ok()
             .and_then(|raw| gizmo_nfs::compression::decompress(&raw).ok())

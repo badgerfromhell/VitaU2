@@ -78,6 +78,25 @@ impl FeScene {
             FeScene::None => return None,
         })
     }
+
+    /// The scene of a shop record's file (`+0x40`, `0x46B330`).
+    pub fn of_file(name: &str) -> Self {
+        [
+            FeScene::CarLot,
+            FeScene::Crib,
+            FeScene::PaintShop,
+            FeScene::PartsShop,
+            FeScene::PerformanceShop,
+            FeScene::AudioShop,
+        ]
+        .into_iter()
+        .find(|scene| {
+            scene
+                .file()
+                .is_some_and(|file| file.eq_ignore_ascii_case(name))
+        })
+        .unwrap_or(FeScene::None)
+    }
 }
 
 /// What the game is doing, as the director reads it each frame.
@@ -119,6 +138,16 @@ impl Overlay {
     /// on.
     pub fn holds_music(self) -> bool {
         !matches!(self, Overlay::Engage | Overlay::Sms)
+    }
+
+    /// Whether the career's speech holds under it: `0x4810F0` pauses its
+    /// stream (`0x46C8D0`) for the pause menu's mode and skips it for 0xD
+    /// and 0x11 to 0x13 (`0x48111E`..`0x481128`), so a line plays on over
+    /// the engage dialogs, the SMS, the World Map and the status screen. A
+    /// shop, the car lot and the crib are no overlay: nothing pauses it
+    /// there, and their screens' own lines are asked in them (`0x5243D0`).
+    pub fn holds_speech(self) -> bool {
+        matches!(self, Overlay::PauseMenu)
     }
 }
 
@@ -735,6 +764,16 @@ mod tests {
         assert!(Overlay::Status.holds_music());
         assert!(!Overlay::Engage.holds_music());
         assert!(!Overlay::Sms.holds_music());
+        // The speech: the pause menu alone.
+        assert!(Overlay::PauseMenu.holds_speech());
+        for overlay in [
+            Overlay::Engage,
+            Overlay::Sms,
+            Overlay::WorldMap,
+            Overlay::Status,
+        ] {
+            assert!(!overlay.holds_speech(), "{overlay:?}");
+        }
     }
 
     /// `0x47B260` with the maps: a new row flags the crossfade and sets

@@ -1555,6 +1555,12 @@ impl Bindings {
             .all(|action| matches!(action, Action::Handbrake | Action::Engage))
     }
 
+    /// Whether a menu action's chord is down this frame: the button a shop
+    /// reads both edges of (`shop_purge`).
+    pub fn held_menu(&self, action: MenuAction, pad: &PadState) -> bool {
+        chord_down(self.menu_chord(action), &self.active.menu, pad)
+    }
+
     /// The buttons the menus test, set for each menu action whose chord went
     /// down this frame. With the defaults it is the buttons pressed.
     pub fn pressed_menu(&self, pad: &PadState, before: &PadState, taps: &Taps) -> u32 {

@@ -1806,14 +1806,15 @@ pub(crate) mod tests {
     }
 
     /// Item 89, run 0111's "The car wiggles while dri ijg in the lane": the
-    /// law run every physics step holds the lane at 60 m/s with the yaw
-    /// under 4 degrees a second, where once a frame at 30 frames a second
-    /// it wove at 12.5.
+    /// law holds the lane at 60 m/s with the yaw under 4 degrees a second,
+    /// run once a frame at 30 frames a second or every physics step. Once a
+    /// frame it wove at 12.5 while the front wheels never turned by less
+    /// than 2.86 degrees (`vita_vehicle::ackermann_angles`).
     #[test]
-    fn the_law_every_step_holds_the_lane_without_a_weave() {
+    fn the_law_holds_the_lane_without_a_weave() {
         let (_, _, _, _, frame_weave) = lane_change_at(60.0, 1.0 / 30.0, 4);
         let (held, settled, _, _, step_weave) = lane_change_at(60.0, 1.0 / 120.0, 1);
-        assert!(frame_weave > 10.0, "{frame_weave}");
+        assert!(frame_weave < 4.0, "{frame_weave}");
         assert!(step_weave < 4.0, "{step_weave}");
         assert!(settled.is_some_and(|seconds| seconds < 2.0), "{settled:?}");
         assert!(held.is_finite());

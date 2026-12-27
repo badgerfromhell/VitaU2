@@ -16,10 +16,10 @@
 //! [`LanTest::screen`] is what that screen shows.
 
 use crate::net_clock::Clock;
-use crate::net_node::{Client, ClientState, Event, Finder, Identity, Outgoing, Server};
+use crate::net_node::{logged, Client, ClientState, Event, Finder, Identity, Outgoing, Server};
+use crate::net_session::drain;
 use crate::net_wire::{CarBlock, Member, Refusal, MAX_SLOTS};
-use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 
 /// A status line in the run log this often.
 pub const STATUS_EVERY_MS: f64 = 2000.0;
@@ -109,25 +109,6 @@ fn send(socket: &UdpSocket, out: Vec<Outgoing>, errors: &mut u64) {
             *errors += 1;
         }
     }
-}
-
-/// Every datagram waiting on a non-blocking socket.
-fn drain(socket: &UdpSocket, errors: &mut u64) -> Vec<(SocketAddrV4, Vec<u8>)> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 2048];
-    loop {
-        match socket.recv_from(&mut buf) {
-            Ok((n, SocketAddr::V4(from))) => out.push((from, buf[..n].to_vec())),
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
-            Err(_) => {
-                *errors += 1;
-                break;
-            }
-        }
-    }
-    out
 }
 
 fn bound(ip: Ipv4Addr, port: u16) -> std::io::Result<UdpSocket> {
@@ -242,13 +223,15 @@ impl LanTest {
                 if let Some(first) = finder.servers(now_ms).first().cloned().filter(|_| ready) {
                     lines.push(format!(
                         "found \"{}\" at {} ({} racers); joining",
-                        first.name, first.addr, first.players
+                        first.name,
+                        logged(first.addr),
+                        first.players
                     ));
                     self.client =
                         Some(Client::new(self.me.clone(), first.addr, self.nonce, now_ms));
                 }
             } else if let (Mode::Direct(to), true) = (self.mode, ready) {
-                lines.push(format!("joining {to}"));
+                lines.push(format!("joining {}", logged(to)));
                 self.client = Some(Client::new(self.me.clone(), to, self.nonce, now_ms));
             }
         }
@@ -305,6 +288,10 @@ impl LanTest {
                     self.problem = None;
                     lines.push(format!("{:?}", Event::Connected { slot }));
                 }
+                // What it says may be a password or a chat line.
+                Event::Message { slot, message } => {
+                    lines.push(format!("message {:#04X} from {slot}", message.id()));
+                }
                 other => lines.push(format!("{other:?}")),
             }
         }
@@ -342,13 +329,13 @@ impl LanTest {
             (None, Some(client)) => format!(
                 "{:?} to {}, rtt {}ms loss {:.0}%, clock {}",
                 client.state,
-                client.server,
+                logged(client.server),
                 ms(client.rtt_ms()),
                 client.loss() * 100.0,
                 ms(self.clock.offset_ms())
             ),
             (None, None) => match self.mode {
-                Mode::Direct(to) => format!("waiting to join {to}"),
+                Mode::Direct(to) => format!("waiting to join {}", logged(to)),
                 Mode::List => "listing LAN servers".to_string(),
                 _ => "looking for LAN servers".to_string(),
             },

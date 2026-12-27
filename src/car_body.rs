@@ -26,9 +26,10 @@
 //! exhaust tips come from the owners the table `0x34607` names for the car
 //! (`car_parts_db::OwnerTable`): the car's own stock part, then a shared
 //! folder's (`CARS/SPOILER`, `CARS/ROOF`, `CARS/MIRRORS_POST` ...), whose
-//! solids the loader seats at the car's markers. Rims and carbon fibre are
-//! not built. Prices are the career's (`0x34A1C`) and not charged; every
-//! level is offered.
+//! solids the loader seats at the car's markers. Carbon fibre is
+//! `car_carbon`'s, the rims the rim browser's. Prices are the career's
+//! (`0x34A1C`, `shop_prices`), charged to the bank (`bank`); what a career's
+//! stage offers is `shop_access`'s.
 
 use std::collections::HashSet;
 
@@ -276,6 +277,10 @@ impl BodySlot {
 pub struct BodyOption {
     /// The database's display name: `STOCK`, `SNYPER`, `COPPERHEAD`.
     pub label: String,
+    /// Its `LANGUAGEHASH`, the label the browser shows in its place where it
+    /// has one (`0x545510` through `0x50E530`): "Stock Parts", the roof
+    /// scoops', the plain and carbon hoods'.
+    pub label_hash: Option<u32>,
     /// The part's own hash in the database (`+0`), which the original's
     /// customisation record stores for a fitted part (SAVES.md 3.2).
     pub hash: u32,
@@ -315,7 +320,7 @@ pub struct BodyOption {
 pub struct SplitHood {
     pub vertsplit: bool,
     pub copperhead: bool,
-    pub under_solid: Option<String>,
+    pub under_solids: [Option<String>; 2],
 }
 
 /// Every slot's options for one car, stock first.
@@ -323,8 +328,9 @@ pub struct SplitHood {
 pub struct Catalogue {
     pub slots: [Vec<BodyOption>; SLOT_COUNT],
     /// The roof panel's two model rows (database slot 8, `TOP KIT00`), each
-    /// four levels of detail by hash, where the car's geometry holds both:
-    /// the roof with its sunroof and the full roof. See [`select`].
+    /// four levels of detail by hash, where the car's geometry holds the
+    /// first: the roof, with its sunroof on the four cars that hold the
+    /// second, the full roof. See [`select`].
     pub roof: Option<[[u32; 4]; 2]>,
 }
 
@@ -500,6 +506,7 @@ fn shared_options(db: &PartsDatabase, slot: u8, car: &str, owner: &str) -> Vec<B
                 .collect();
             BodyOption {
                 label: db.name(part).to_string(),
+                label_hash: db.attribute(part, car_parts_db::attr::LANGUAGEHASH),
                 hash: part.hash,
                 level: part.level(),
                 pieces,
@@ -526,10 +533,12 @@ fn split_hood(db: &PartsDatabase, part: &Part, car: &str) -> Option<SplitHood> {
         ]
         .iter()
         .any(|name| bstring_hash(name) == part.hash),
-        under_solid: db
+        under_solids: db
             .attribute(part, bstring_hash("HOODUNDER"))
             .and_then(|hash| db.find(hash))
-            .and_then(|under| solid_name(db, under, car)),
+            .map_or([None, None], |under| {
+                [false, true].map(|secondary| db.lod_name(under, car, secondary, 0))
+            }),
     })
 }
 
@@ -566,6 +575,7 @@ impl Catalogue {
                             }
                             options.push(BodyOption {
                                 label: db.name(part).to_string(),
+                                label_hash: db.attribute(part, car_parts_db::attr::LANGUAGEHASH),
                                 hash: part.hash,
                                 level: part.level(),
                                 pieces,
@@ -605,7 +615,7 @@ impl Catalogue {
                     lods
                 });
                 let held = |lods: &[u32; 4]| lods.iter().any(|hash| solids.contains(hash));
-                (held(&rows[0]) && held(&rows[1])).then_some(rows)
+                held(&rows[0]).then_some(rows)
             });
         catalogue
     }
@@ -675,6 +685,7 @@ fn widebodies(db: &PartsDatabase, car: &str, solids: &HashSet<u32>) -> Vec<BodyO
             pieces.extend(doors("KIT00"));
             out.push(BodyOption {
                 label: db.name(part).to_string(),
+                label_hash: db.attribute(part, car_parts_db::attr::LANGUAGEHASH),
                 hash: part.hash,
                 level: 0,
                 pieces,
@@ -697,6 +708,7 @@ fn widebodies(db: &PartsDatabase, car: &str, solids: &HashSet<u32>) -> Vec<BodyO
         }
         out.push(BodyOption {
             label: db.name(part).to_string(),
+            label_hash: db.attribute(part, car_parts_db::attr::LANGUAGEHASH),
             hash: part.hash,
             level: part.level(),
             pieces: body,
@@ -738,13 +750,15 @@ pub fn part_hashes(names: &[&str], headers: &[SolidHeader]) -> Vec<u32> {
 /// The parts to draw, as indices into the parsed parts: `stock` (the runtime's
 /// stock selection) with every body slot rebuilt from the catalogue, at
 /// `fitted`'s choice. A slot's stock solids come out, whichever level of
-/// detail was kept, and each piece of the fitted option goes in at its
-/// highest detail, `triangles` deciding. A slot whose option resolves nothing
-/// keeps what it had. `skip` drops what the stock selection would.
+/// detail was kept, and each piece of the fitted option goes in at its level
+/// A, the one the original draws a car near the camera with (`0x634800`), or
+/// the first the geometry holds. Not the one of most triangles, which B is on
+/// seven cars: the Skyline's COBRA hood, the Civic's lamps. A slot whose
+/// option resolves nothing keeps what it had. `skip` drops what the stock
+/// selection would.
 pub fn select(
     stock: &[usize],
     hashes: &[u32],
-    triangles: &[usize],
     skip: &dyn Fn(usize) -> bool,
     catalogue: &Catalogue,
     fitted: &Fitted,
@@ -790,11 +804,10 @@ pub fn select(
         }
         let mut adding = Vec::new();
         for piece in &chosen.pieces {
-            let best = (0..hashes.len())
-                .filter(|&index| hashes[index] != 0 && piece.contains(&hashes[index]))
-                .filter(|&index| !skip(index))
-                .max_by_key(|&index| (triangles[index], usize::MAX - index));
-            adding.extend(best);
+            let nearest = piece.iter().filter(|hash| **hash != 0).find_map(|&hash| {
+                (0..hashes.len()).find(|&index| hashes[index] == hash && !skip(index))
+            });
+            adding.extend(nearest);
         }
         if adding.is_empty() {
             continue;
@@ -821,6 +834,17 @@ pub fn select(
             |lods: &[u32; 4], index: usize| hashes[index] != 0 && lods.contains(&hashes[index]);
         if keep.iter().any(|&index| held(&primary, index)) {
             keep.retain(|&index| !held(&secondary, index));
+        }
+        // And at its nearest level, as every piece: the 106's stock choice
+        // was the roof's B, sixteen faces more than its A.
+        for lods in [primary, secondary] {
+            let level = lods.iter().filter(|hash| **hash != 0).find_map(|&hash| {
+                (0..hashes.len()).find(|&index| hashes[index] == hash && !skip(index))
+            });
+            if let Some(level) = level.filter(|_| keep.iter().any(|&index| held(&lods, index))) {
+                keep.retain(|&index| !held(&lods, index));
+                keep.push(level);
+            }
         }
     }
     keep.sort_unstable();
@@ -978,6 +1002,7 @@ mod category_tests {
     fn taking_the_wide_body_off_puts_the_bumpers_back_to_stock() {
         let option = |label: &str, hash: u32, level: u8| BodyOption {
             label: label.to_string(),
+            label_hash: None,
             hash,
             level,
             pieces: Vec::new(),
@@ -1170,20 +1195,12 @@ mod tests {
                     .expect("from the list")
             })
             .collect();
-        let triangles: Vec<usize> = car.parts.iter().map(|part| part.triangle_count()).collect();
         let skip =
             |index: usize| gizmo_nfs::group_of(&car.parts[index].name) == gizmo_nfs::Grp::Skip;
-        select(
-            &stock,
-            &car.hashes,
-            &triangles,
-            &skip,
-            &car.catalogue,
-            fitted,
-        )
-        .into_iter()
-        .map(|index| car.parts[index].name.clone())
-        .collect()
+        select(&stock, &car.hashes, &skip, &car.catalogue, fitted)
+            .into_iter()
+            .map(|index| car.parts[index].name.clone())
+            .collect()
     }
 
     fn fit(car: &Car, slot: BodySlot, label: &str) -> Fitted {

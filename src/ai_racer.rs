@@ -10,7 +10,7 @@
 //!   (`ai_route::still_on`), or with none still on its node
 //!   (`ai_route::on_node`), keeps its node; otherwise the controller's
 //!   `virtual30(1)` (`0x42CDC0`) clears the collection and reacquires a node
-//!   and direction (`ai_route::acquire`, `reacquired_direction`). The
+//!   and direction (`ai_route::acquire_near`, `reacquired_direction`). The
 //!   collection is then refreshed (`0x428030`) to the racer's reach, and the
 //!   road goal's ordinary request planned into the path (`0x420D40`).
 //! - **Every frame**: the road goal's controls (`0x41C5E0`, the route's lane
@@ -43,7 +43,7 @@ use crate::ai_driver::{Driven, Driver, DriverInput};
 use crate::ai_pace::{dispatch, route_speed, AiTuning, SpeedElement, SpeedInput, SpeedRow};
 use crate::ai_planner::heading16;
 use crate::ai_route::{
-    acquire, on_node, own_row, reach, reacquired_direction, refresh_collection, search_mask,
+    acquire_near, on_node, own_row, reach, reacquired_direction, refresh_collection, search_mask,
     still_on, target, CollectionTuning, GoalContext, PlanCar, RaceModes, RefreshInput, Request,
     RoadPolicy, Route, SearchCar,
 };
@@ -201,10 +201,11 @@ impl RaceView {
 }
 
 /// What a racer shares with the race: the route network in its load order,
-/// its intersections, the AI tuning and its car's collection tuning.
+/// where its routes lie in that order (`RouteFile::extents`), its
+/// intersections, the AI tuning and its car's collection tuning.
 pub struct RacerWorld<'a> {
     pub network: &'a Network,
-    pub order: &'a [i32],
+    pub extents: &'a [crate::ai_route::Extent],
     pub intersections: &'a [[i16; 2]],
     pub tuning: &'a AiTuning,
     pub thresholds: &'a [Thresholds],
@@ -214,6 +215,16 @@ pub struct RacerWorld<'a> {
     /// Each connection's raw second end (`RouteFile::endpoints`), the
     /// cache's cleanup's (`0x41D0E0`).
     pub endpoints: &'a [[i16; 2]],
+    /// The network's tables (`RouteFile::roads`), the chase's.
+    pub roads: &'a crate::ai_chase::Roads,
+}
+
+/// How much a planning did, for a slow step's line in the runlog (ours, item
+/// 62): the paths tried and the states its road search took back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanWork {
+    pub paths: u32,
+    pub states: u32,
 }
 
 /// One racer: its route and planned path, its driver, its request and the
@@ -251,6 +262,8 @@ pub struct Racer {
     /// Block's fast frame), whose end chooses between the belt and the
     /// race's own mover (`0x42B259..0x42B2B5`, `ai_belt::far_belt`).
     pub full_plan: bool,
+    /// What this frame's planning did.
+    pub work: PlanWork,
     /// The element of its collection the car lies on (the own row's
     /// `+0x28`), when it has one: where nitrous's lane speeds are read from
     /// (`ai_nitrous`, `0x412220`).
@@ -338,6 +351,7 @@ impl Racer {
             delay: 0.0,
             replanned: false,
             full_plan: false,
+            work: PlanWork::default(),
             row_index: None,
             nitrous_band: 0,
             action: None,
@@ -428,9 +442,9 @@ impl Racer {
             self.route.path.clear();
             let search = car.search_car();
             let mode = if race.modes.drag { 2 } else { 1 };
-            let found = acquire(
+            let found = acquire_near(
                 network,
-                world.order,
+                world.extents,
                 &search,
                 mode,
                 true,
@@ -510,7 +524,9 @@ impl Racer {
             // of the car emptied the collection: the route lost, a reset
             // (the racers' sweep, 4141's three at node 1027:32).
             keep_behind: true,
-            decay_override: false,
+            // `0x40AA20` by `0x89E7E3` and `0x89010C`, as every other rule
+            // Street X changes. False until 2026-12-26.
+            decay_override: race.street,
             tuning: world.collection,
         };
         refresh_collection(&mut self.route, &input, &mut policy);
@@ -575,6 +591,7 @@ impl Racer {
     pub(crate) fn chase_hook(
         &mut self,
         network: &crate::ai_collection::Network,
+        roads: &crate::ai_chase::Roads,
         car: &RacerCar,
         s: &crate::ai_controller::Surroundings,
         target: i32,
@@ -583,14 +600,17 @@ impl Racer {
             return;
         };
         let forward = [car.heading.cos(), car.heading.sin()];
-        let Some(way) = crate::ai_chase::chase(
+        let (way, states) = crate::ai_chase::chase(
             network,
+            roads,
             car.position,
             [car.velocity[0], car.velocity[1]],
             forward,
             car.speed(),
             crate::ai_chase::aim(network, leader.node, leader.position),
-        ) else {
+        );
+        self.work.states += states;
+        let Some(way) = way else {
             return;
         };
         self.route.node = Some(way.start);
@@ -753,6 +773,7 @@ impl Racer {
     ) {
         self.replanned = false;
         self.full_plan = false;
+        self.work = PlanWork::default();
         if let Some((target, enabled)) = self.drag_prefix(world, race) {
             self.row_index = None;
             self.target_speed = target;
@@ -1417,6 +1438,78 @@ mod tests {
         }
     }
 
+    /// The centre line's own offset goes back to 0 at 0.2 m a metre in
+    /// Street X and 0.04 elsewhere (`0x40AA20`: `0x89E7E3` or `0x89010C`
+    /// takes `0x783CC0`, else `0x783CBC`), as the collection is extended.
+    #[test]
+    fn street_x_gives_the_centre_offset_back_five_times_faster() {
+        let Some(file) = route_file("G", "Routes4705F.bin") else {
+            return;
+        };
+        let Some(globalb) = game_file("nfsu2/GLOBAL/GLOBALB.BUN") else {
+            return;
+        };
+        let tuning = AiTuning::from_globalb(&globalb).expect("the tuning chunk");
+        let network = &file.network;
+        let (_, route) = network.iter().max_by_key(|(_, s)| s.nodes.len()).unwrap();
+        let curve = Curve {
+            min: 0.0,
+            reciprocal: 0.01,
+            values: vec![3.0, 3.0],
+        };
+        let collection = collection_tuning(0, false, curve);
+        let world = RacerWorld {
+            network,
+            extents: &file.extents,
+            intersections: &file.intersections,
+            tuning: &tuning,
+            thresholds: &tuning.thresholds,
+            collection: &collection,
+            level: 0.0,
+            endpoints: &file.endpoints,
+            roads: &file.roads,
+        };
+        let config = vita_vehicle::tests::canon_config();
+        for (street, rate) in [(false, 0.04f32), (true, 0.2)] {
+            let race = RaceView {
+                tick: 0,
+                dt: 1.0 / 60.0,
+                frame: 0,
+                slot: 0,
+                cars: 1,
+                stage: 4,
+                race_route: false,
+                modes: RaceModes::default(),
+                street,
+                countdown: -20.0,
+                track: 0,
+                backward: false,
+                start_gate: false,
+                track_gate: -1.0,
+            };
+            let at = |node: usize| {
+                let n = &route.nodes[node];
+                let heading = f32::from(n.direction[1]).atan2(f32::from(n.direction[0]));
+                racer_car(&VehicleState::at(0.0, heading, 800.0), &config, n.xy)
+            };
+            let mut racer = Racer::new(5, 1.0, 0x1234_5678);
+            assert!(racer.context_build(&world, &at(0), &race));
+            let tail = racer.route.collection.elements.last_mut().unwrap();
+            tail.extra[0] = 2.4;
+            let from = tail.coord;
+            assert!(racer.context_build(&world, &at(3), &race));
+            let elements = &racer.route.collection.elements;
+            let next = elements.iter().find(|e| e.coord > from).unwrap();
+            let wanted = 2.4 - rate * (next.coord - from);
+            assert!(
+                (next.extra[0] - wanted).abs() < 1e-3,
+                "street {street}: {} m on, {} of {wanted}",
+                next.coord - from,
+                next.extra[0]
+            );
+        }
+    }
+
     /// S9's core on the original's files: a skill-5 racer drives the canon
     /// 240SX (`vita_vehicle`'s fixture) from the speedway's (4705) longest
     /// route's first node, flat ground, 60 frames a second and two physics
@@ -1435,7 +1528,6 @@ mod tests {
         };
         let tuning = AiTuning::from_globalb(&globalb).expect("the tuning chunk");
         let network = &file.network;
-        let order: Vec<i32> = network.keys().copied().collect();
         let (_, route) = network.iter().max_by_key(|(_, s)| s.nodes.len()).unwrap();
         let start = route.nodes[0];
         let heading = (f64::from(start.direction[1])).atan2(f64::from(start.direction[0])) as f32;
@@ -1450,13 +1542,14 @@ mod tests {
         );
         let world = RacerWorld {
             network,
-            order: &order,
+            extents: &file.extents,
             intersections: &file.intersections,
             tuning: &tuning,
             thresholds: &tuning.thresholds,
             collection: &collection,
             level: 0.0,
             endpoints: &file.endpoints,
+            roads: &file.roads,
         };
         let config = vita_vehicle::tests::canon_config();
         let mut state = VehicleState::at(0.0, heading, 800.0);
@@ -1679,7 +1772,6 @@ mod tests {
         let globalb = game_file("nfsu2/GLOBAL/GLOBALB.BUN")?;
         let tuning = AiTuning::from_globalb(&globalb).expect("the tuning chunk");
         let network = &file.network;
-        let order: Vec<i32> = network.keys().copied().collect();
         let (start, reverse) = match start {
             Some((segment, at, reverse)) => (*network.get(&segment)?.nodes.get(at)?, reverse),
             None => {
@@ -1700,13 +1792,14 @@ mod tests {
         );
         let world = RacerWorld {
             network,
-            order: &order,
+            extents: &file.extents,
             intersections: &file.intersections,
             tuning: &tuning,
             thresholds: &tuning.thresholds,
             collection: &collection,
             level: 0.0,
             endpoints: &file.endpoints,
+            roads: &file.roads,
         };
         // Street X's record: the race mode's changes on it (`0x5B4DC0`'s
         // mode 10, `0x5A77C0`), as a racer's car is built for the race.

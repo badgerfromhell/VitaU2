@@ -58,10 +58,19 @@ impl CollisionSourceNames {
     /// (an original-collision face, or one from a region cooked before the
     /// table existed).
     pub fn lookup(&self, hash: u32) -> &str {
-        match self.entries.binary_search_by_key(&hash, |entry| entry.0) {
-            Ok(slot) => self.entries[slot].1.as_str(),
-            Err(_) => "unnamed",
-        }
+        self.find(hash).unwrap_or(Self::UNNAMED)
+    }
+
+    /// What [`Self::lookup`] calls a source it has no name for.
+    pub const UNNAMED: &'static str = "unnamed";
+
+    /// The name for `hash`, if this table has it.
+    pub fn find(&self, hash: u32) -> Option<&str> {
+        let slot = self
+            .entries
+            .binary_search_by_key(&hash, |entry| entry.0)
+            .ok()?;
+        Some(self.entries[slot].1.as_str())
     }
 
     /// Restores the sorted invariant after decoding an untrusted cooked file.

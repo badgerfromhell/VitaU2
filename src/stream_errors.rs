@@ -16,7 +16,16 @@
 pub fn is_allocation_failure(error: &str) -> bool {
     // Every site wraps a `try_reserve` failure, whose own Display text is
     // "memory allocation failed...", and every wrapper says "reserve failed".
-    error.contains("reserve failed") || error.contains("memory allocation failed")
+    // One that could not be refused says how much it asked
+    // (`worker_guard::refused`), and a reservation's own words are
+    // `heap_room::no_room`'s. A file read whole asks for its size and is
+    // refused in `io::Error`'s words, or with the system's own number for it.
+    error.contains("reserve failed")
+        || error.contains("memory allocation failed")
+        || (error.contains("memory allocation of ") && error.contains(" bytes failed"))
+        || error.contains("no room in memory for ")
+        || error.contains("out of memory")
+        || error.contains("(os error 12)")
 }
 
 #[cfg(test)]
@@ -39,6 +48,7 @@ mod tests {
             "physics memory reserve failed count=1 bytes=2 error=x",
             "physics memory reserve failed additional=1 total=2 bytes=3 error=x",
             "physics reference memory reserve failed count=1 bytes=2 error=x",
+            "record 1: physics index reserve failed count=1 bytes=2 error=x",
             "retained memory reserve failed kind=textured count=1 bytes=2 error=x",
             "retained memory reserve failed kind=colored count=1 bytes=2 error=x",
             "retained memory reserve failed kind=batches count=1 bytes=2 error=x",
@@ -48,9 +58,22 @@ mod tests {
             "cooked physics reserve failed: x",
             "cooked name reserve failed: x",
             "cooked reserve failed: x",
+            "panicked: memory allocation of 929392 bytes failed",
+            "no room in memory for 4096 KiB of the set",
+            "CIVIC geometry read failed: out of memory",
+            "MIATA texture read failed: Not enough space (os error 12)",
         ] {
             assert!(is_allocation_failure(message), "missed: {message}");
         }
+    }
+
+    /// `fs::read`'s own refusal, in the library's words today.
+    #[test]
+    fn a_file_the_heap_refuses_is_recognised() {
+        let refused = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+        assert!(is_allocation_failure(&format!("read failed: {refused}")));
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(!is_allocation_failure(&format!("read failed: {missing}")));
     }
 
     #[test]

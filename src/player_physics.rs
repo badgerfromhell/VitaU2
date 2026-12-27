@@ -8,7 +8,7 @@
 //! the player is Off by the Author's word, item 123).
 
 use crate::chassis_ground::{place_car_point, surface_height_near};
-use crate::region_geometry::{self, CollisionGrid, DriveSurfaceGrid, PhysicsTri};
+use crate::region_geometry::{self, CollisionGrid, DriveSurfaceGrid, PhysicsTri, Triangles};
 use crate::vecmath::closest_point_on_segment;
 use crate::{
     car_aero, car_driveline, car_surface, car_suspension, car_tyre, car_upgrades,
@@ -49,7 +49,7 @@ pub struct WheelQueryStats {
 
 pub fn drive_edge_is_open(
     triangle: &PhysicsTri,
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     drive_grid: &DriveSurfaceGrid,
     contact: [f32; 2],
     edge: [f32; 2],
@@ -146,7 +146,7 @@ pub fn resolve_chassis_collision(
     support_height: f32,
     grounded: bool,
     heading: f32,
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     drive_grid: &DriveSurfaceGrid,
     grid: &CollisionGrid,
     // Whether the circles meet the port's drawn walls (ours, `drawn_walls`);
@@ -579,7 +579,7 @@ pub fn car_vehicle_config(
 /// there is none; a wheel off the ground keeps what it had.
 pub fn wheel_surfaces(
     surface_grid: &region_geometry::SurfaceGrid,
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     position: [f32; 2],
     vehicle: &vita_vehicle::VehicleState,
     config: &vita_vehicle::VehicleConfig,
@@ -611,7 +611,7 @@ pub fn wheel_surfaces(
 /// suspension decides the contact.
 #[allow(clippy::too_many_arguments)]
 pub fn original_wheel_heights(
-    triangles: &[PhysicsTri],
+    triangles: &(impl Triangles + ?Sized),
     drive_surface_grid: &DriveSurfaceGrid,
     position: [f32; 2],
     vehicle: &vita_vehicle::VehicleState,
@@ -633,22 +633,7 @@ pub fn original_wheel_heights(
             vehicle.roll,
         );
         let point = [world_point[0], world_point[1]];
-        candidates.clear();
-        if let Some(indices) = drive_surface_grid
-            .cells
-            .get(&region_geometry::fine_cell(point))
-        {
-            candidates.extend_from_slice(indices);
-        }
-        if let Some(indices) = drive_surface_grid
-            .coarse_cells
-            .get(&region_geometry::coarse_cell(point))
-        {
-            candidates.extend_from_slice(indices);
-        }
-        candidates.extend_from_slice(&drive_surface_grid.global_triangles);
-        candidates.sort_unstable();
-        candidates.dedup();
+        drive_surface_grid.gather_at(point, &mut candidates);
         stats.candidate_tests = stats.candidate_tests.saturating_add(candidates.len());
         let hub = world_point[2] + wheel.radius.max(0.0);
         // Only the polygons of the section the drivable section holding the

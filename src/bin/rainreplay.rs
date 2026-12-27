@@ -7,8 +7,12 @@
 //! The camera stands behind the car along its heading (the chase view's
 //! place is not in the log); the car's velocity is its heading and speed.
 //!
+//! What a frame costs (item 62): its time and its heap calls, the frames
+//! under a cover (no particle drawn) apart from those in the open, and a
+//! digest of all it gave, for a before and an after.
+//!
 //! Usage: rainreplay <L4RA.BUN> <PathsFreeRoam.bin> <runlog.csv> [--fps N]
-//!                   [--from S] [--to S] [--repeat N]
+//!                   [--from S] [--to S] [--repeat N] [--always 0|1]
 
 #![allow(dead_code)]
 
@@ -59,11 +63,33 @@ mod world_texture_decode;
 #[path = "../world_tpk.rs"]
 mod world_tpk;
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::env;
 use std::fs;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// The heap, its calls counted.
+struct Counted;
+
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        System.dealloc(pointer, layout)
+    }
+}
+
+#[global_allocator]
+static HEAP: Counted = Counted;
 
 const USAGE: &str = "Usage: rainreplay <L4RA.BUN> <PathsFreeRoam.bin> <runlog.csv> \
-[--fps N] [--from S] [--to S] [--repeat N]";
+[--fps N] [--from S] [--to S] [--repeat N] [--always 0|1]";
 
 /// One logged sample: time, place, heading and speed.
 #[derive(Clone, Copy)]
@@ -115,6 +141,7 @@ fn main() {
     let mut from = 0.0f32;
     let mut to = f32::MAX;
     let mut repeat = 1u32;
+    let mut always = true;
     let mut i = 3;
     while i < args.len() {
         let value = args.get(i + 1).and_then(|v| v.parse::<f32>().ok());
@@ -123,6 +150,7 @@ fn main() {
             ("--from", Some(v)) => from = v,
             ("--to", Some(v)) => to = v,
             ("--repeat", Some(v)) => repeat = v as u32,
+            ("--always", Some(v)) => always = v != 0.0,
             _ => {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -154,13 +182,20 @@ fn main() {
         track[track.len() - 1].t
     );
     let settings = rain::Settings {
-        mode: rain::Mode::Always,
+        mode: if always {
+            rain::Mode::Always
+        } else {
+            rain::Mode::Weather
+        },
         ..rain::Settings::default()
     };
     let dt = 1.0 / fps;
     let mut rain_system = rain::Rain::new(resources, covers);
     let mut frames = 0u64;
     let (mut most_quads, mut most_drops) = (0usize, 0usize);
+    // In the open, under a cover, and dry: frames, nanoseconds, heap calls.
+    let mut costs = [[0u64; 3]; 3];
+    let mut digest = std::collections::hash_map::DefaultHasher::new();
     for pass in 0..repeat {
         let mut t = track[0].t;
         let mut k = 0usize;
@@ -191,6 +226,8 @@ fn main() {
                 p[0], p[1], p[2], 1.0,
             ];
             let eye = [p[0] - 6.0 * c, p[1] - 6.0 * s, p[2] + 2.0];
+            let calls = CALLS.load(Ordering::Relaxed);
+            let started = Instant::now();
             let out = rain_system.frame(&rain::Input {
                 dt,
                 driving: true,
@@ -206,7 +243,20 @@ fn main() {
                 speech_ready: true,
                 race_kind: 0,
             });
+            let spent = started.elapsed().as_nanos() as u64;
+            let calls = CALLS.load(Ordering::Relaxed) - calls;
             let quads = rain_system.vertices().len() / 6;
+            let kind = match (out.intensity > 0.5, quads) {
+                (true, 1..) => Some(0),
+                (true, 0) => Some(1),
+                (false, _) => (out.intensity == 0.0).then_some(2),
+            };
+            if let Some(kind) = kind {
+                for (sum, one) in costs[kind].iter_mut().zip([1, spent, calls]) {
+                    *sum += one;
+                }
+            }
+            format!("{out:?} {:?}", rain_system.vertices()).hash(&mut digest);
             most_quads = most_quads.max(quads);
             most_drops = most_drops.max(out.drops.len());
             frames += 1;
@@ -224,4 +274,16 @@ fn main() {
         }
     }
     println!("done: {frames} frames, no panic; most quads {most_quads}, most drops {most_drops}");
+    for (name, [count, ns, calls]) in ["rain in the open", "rain under a cover", "dry"]
+        .iter()
+        .zip(costs)
+    {
+        let each = count.max(1) as f64;
+        println!(
+            "{name}: {count} frames, {:.1} us and {:.0} heap calls a frame",
+            ns as f64 / each / 1000.0,
+            calls as f64 / each
+        );
+    }
+    println!("digest {:016x}", digest.finish());
 }

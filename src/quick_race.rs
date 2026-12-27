@@ -830,10 +830,11 @@ impl RaceSetup {
     }
 
     /// The port's race type for this kind (`career_race::Race::race_type`:
-    /// circuit 0, sprint 1, Street X 2, drag 4, drift 5); U.R.L. a circuit.
+    /// circuit 0, sprint 1, Street X 2, drag 4, drift 5); U.R.L. a circuit,
+    /// and so a LAN game's Outrun, a race with no route (`lan_outrun`).
     pub fn race_type(&self) -> Option<u8> {
         match self.kind {
-            kind::CIRCUIT | kind::URL => Some(0),
+            kind::CIRCUIT | kind::URL | kind::OUTRUN => Some(0),
             kind::SPRINT => Some(1),
             kind::STREET_X => Some(2),
             kind::DRAG => Some(4),

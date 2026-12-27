@@ -13,53 +13,9 @@ use crate::vecmath::{dot, normalize, triangle_normal};
 use crate::world_collision;
 use std::collections::HashMap;
 use std::mem;
+use std::ops::Index;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// The cells of `range`'s triangles each kept to the indices outside
-/// `range`, once each; how many of its triangles the grid holds.
-fn remove_range_from(
-    cells: &mut HashMap<(i32, i32), Vec<usize>>,
-    coarse_cells: &mut HashMap<(i32, i32), Vec<usize>>,
-    global: &mut Vec<usize>,
-    range: std::ops::Range<usize>,
-    triangles: &[PhysicsTri],
-    accepts: fn(&PhysicsTri) -> bool,
-) -> usize {
-    let mut fine = std::collections::HashSet::new();
-    let mut coarse = std::collections::HashSet::new();
-    let mut in_global = false;
-    let mut held = 0usize;
-    for triangle in triangles.get(range.clone()).unwrap_or(&[]) {
-        if !accepts(triangle) {
-            continue;
-        }
-        held += 1;
-        match grid_bin(&triangle.p) {
-            GridBin::Global => in_global = true,
-            bin @ GridBin::Fine { .. } => bin.for_each_cell(|cell| {
-                fine.insert(cell);
-            }),
-            bin @ GridBin::Coarse { .. } => bin.for_each_cell(|cell| {
-                coarse.insert(cell);
-            }),
-        }
-    }
-    let outside = |entry: &usize| !range.contains(entry);
-    for cell in fine {
-        if let Some(entries) = cells.get_mut(&cell) {
-            entries.retain(outside);
-        }
-    }
-    for cell in coarse {
-        if let Some(entries) = coarse_cells.get_mut(&cell) {
-            entries.retain(outside);
-        }
-    }
-    if in_global {
-        global.retain(outside);
-    }
-    held
-}
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct SourceTri {
@@ -210,16 +166,14 @@ pub struct PhysicsTri {
 }
 
 impl PhysicsTri {
-    /// A triangle that is in the array but part of nothing.
+    /// A triangle that is part of nothing.
     ///
-    /// The incremental merge keeps a record's slice of the triangle array for
-    /// as long as it is resident, so an eviction leaves a hole. A hole is
-    /// filled with these rather than left holding the evicted geometry,
-    /// because a wheel-contact history entry can still name an index inside
-    /// one and an inert triangle is ignored where a stale one would be driven
-    /// on. Degenerate as well as flagged off, so nothing that skips the flags
-    /// can find an area in it either.
-    pub fn inert() -> Self {
+    /// What a number stands for once its record has left
+    /// (`record_residency::ResidentTriangles`): a wheel-contact history entry
+    /// can still name one, and an inert triangle is ignored where a stale one
+    /// would be driven on. Degenerate as well as flagged off, so nothing that
+    /// skips the flags can find an area in it either.
+    pub const fn inert() -> Self {
         Self {
             p: [[0.0; 3]; 3],
             drive_surface: false,
@@ -236,6 +190,562 @@ impl PhysicsTri {
             barrier: 0,
         }
     }
+}
+
+/// Physics triangles by the index the grids hold: one list (a host test's, a
+/// probe's), or the resident records' own lists behind one numbering
+/// (`record_residency::ResidentTriangles`).
+pub trait Triangles: Index<usize, Output = PhysicsTri> + Sync {
+    fn get(&self, index: usize) -> Option<&PhysicsTri>;
+}
+
+impl Triangles for [PhysicsTri] {
+    fn get(&self, index: usize) -> Option<&PhysicsTri> {
+        <[PhysicsTri]>::get(self, index)
+    }
+}
+
+impl Triangles for Vec<PhysicsTri> {
+    fn get(&self, index: usize) -> Option<&PhysicsTri> {
+        self.as_slice().get(index)
+    }
+}
+
+impl<const N: usize> Triangles for [PhysicsTri; N] {
+    fn get(&self, index: usize) -> Option<&PhysicsTri> {
+        self.as_slice().get(index)
+    }
+}
+
+/// Which of a record's lists a [`RecordIndex`] is asked for: the four the
+/// grids below keep, by the same rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum List {
+    /// [`DriveSurfaceGrid::accepts`].
+    Ground,
+    /// [`CollisionGrid::accepts`].
+    Walls,
+    /// [`CollisionGrid::accepts_original`].
+    OriginalWalls,
+    /// [`SurfaceGrid::accepts`].
+    Surface,
+}
+
+impl List {
+    pub const ALL: [List; 4] = [
+        List::Ground,
+        List::Walls,
+        List::OriginalWalls,
+        List::Surface,
+    ];
+}
+
+/// One layer of cells (fine or coarse) of a [`RecordList`]: the rows from
+/// `y.0` to `y.1`, each three words from `rows` on in the index's block, its
+/// first cell's x, how many cells it has and where their starts are.
+#[derive(Clone, Copy, Debug)]
+struct Table {
+    x: (i32, i32),
+    y: (i32, i32),
+    rows: u32,
+}
+
+/// A table no cell is in.
+const NO_CELLS: Table = Table {
+    x: (i32::MAX, i32::MIN),
+    y: (i32::MAX, i32::MIN),
+    rows: 0,
+};
+const ROW_WORDS: usize = 3;
+
+impl Table {
+    /// How many rows it has.
+    fn height(&self) -> usize {
+        (i64::from(self.y.1) - i64::from(self.y.0) + 1).max(0) as usize
+    }
+}
+
+/// One list of one record: its cells, the triangles too large for either
+/// layer, and how many triangles it holds.
+#[derive(Clone, Copy, Debug)]
+struct RecordList {
+    fine: Table,
+    coarse: Table,
+    global: (u32, u32),
+    triangles: u32,
+}
+
+/// Where one record's physics triangles are, by cell: what the grids'
+/// `cells`, `coarse_cells` and `global_triangles` say of them, by the
+/// triangles' numbers within the record, binned by [`grid_bin`] and listed
+/// in their own order.
+///
+/// Made once when the record is loaded, on the loader's thread, and never
+/// changed: a grid over the resident records is a list of these
+/// ([`RecordCells`]), so a record coming or going costs neither a copy of
+/// its triangles nor a visit to a cell. All of it is one block of words,
+/// some 50 KB for a Bayview record, where the grids until 2026-12-26 kept a
+/// block of the heap for every cell of every record, twice over.
+#[derive(Debug)]
+pub struct RecordIndex {
+    words: Vec<u32>,
+    lists: [RecordList; List::ALL.len()],
+    /// What [`original_ground`] said when [`List::Ground`] was filled.
+    original_ground: bool,
+}
+
+/// A triangle in the making of a [`RecordIndex`]: the lists that take it, as
+/// bits by [`List`], its layer (fine 0, coarse 1, the global list 2) and the
+/// cells it covers there, which [`FAR_CELLS`] keeps within an `i16`.
+struct Binned {
+    triangle: u32,
+    x: (i16, i16),
+    y: (i16, i16),
+    lists: u8,
+    layer: u8,
+}
+
+impl Binned {
+    fn new(triangle: u32, lists: u8, bin: GridBin) -> Self {
+        let far = |cell: i32| !(-FAR_CELLS..=FAR_CELLS).contains(&cell);
+        let (layer, x, y) = match bin {
+            GridBin::Fine { x, y } => (0, x, y),
+            GridBin::Coarse { x, y } => (1, x, y),
+            GridBin::Global => (2, (0, 0), (0, 0)),
+        };
+        if [x.0, x.1, y.0, y.1].into_iter().any(far) {
+            return Self::new(triangle, lists, GridBin::Global);
+        }
+        Self {
+            triangle,
+            x: (x.0 as i16, x.1 as i16),
+            y: (y.0 as i16, y.1 as i16),
+            lists,
+            layer,
+        }
+    }
+
+    /// The numbers of the lists that take it.
+    fn lists(&self) -> impl Iterator<Item = usize> {
+        let lists = self.lists;
+        (0..List::ALL.len()).filter(move |list| lists & 1 << list != 0)
+    }
+
+    /// Its layer, fine 0 or coarse 1, and the cells it covers there; `None`
+    /// for one in the global list.
+    fn cells(&self) -> Option<(usize, (i32, i32), (i32, i32))> {
+        let wide = |cells: (i16, i16)| (i32::from(cells.0), i32::from(cells.1));
+        (self.layer < 2).then(|| (usize::from(self.layer), wide(self.x), wide(self.y)))
+    }
+}
+
+/// One layer of one list in the making: how far it reaches, how many
+/// entries its cells will hold, and its rows' place among all the layers'.
+#[derive(Clone, Copy)]
+struct Making {
+    table: Table,
+    entries: usize,
+    first_row: usize,
+}
+
+impl RecordIndex {
+    /// The index of `triangles`, or the allocation the heap refused.
+    ///
+    /// A counting sort over all the lists at once, four walks of the
+    /// triangles: how far each layer reaches, how far each of its rows, how
+    /// many triangles each cell holds, and the triangles into the cells. So
+    /// the block is asked for once, at its size.
+    pub fn build(triangles: &[PhysicsTri]) -> Result<Self, String> {
+        let original_ground = original_ground();
+        let mut binned = Vec::<Binned>::new();
+        reserve(&mut binned, triangles.len())?;
+        let nothing = Making {
+            table: NO_CELLS,
+            entries: 0,
+            first_row: 0,
+        };
+        let mut layers = [[nothing; 2]; List::ALL.len()];
+        let mut held = [0u32; List::ALL.len()];
+        let mut global = [0usize; List::ALL.len()];
+        for (at, triangle) in triangles.iter().enumerate() {
+            let mut lists = 0u8;
+            for list in List::ALL {
+                let taken = match list {
+                    List::Ground => DriveSurfaceGrid::accepts_as(triangle, original_ground),
+                    List::Walls => CollisionGrid::accepts(triangle),
+                    List::OriginalWalls => CollisionGrid::accepts_original(triangle),
+                    List::Surface => SurfaceGrid::accepts(triangle),
+                };
+                lists |= u8::from(taken) << list as u8;
+            }
+            if lists == 0 {
+                continue;
+            }
+            let taken = Binned::new(at as u32, lists, grid_bin(&triangle.p));
+            for list in taken.lists() {
+                held[list] += 1;
+                match taken.cells() {
+                    Some((layer, x, y)) => {
+                        let Making { table, entries, .. } = &mut layers[list][layer];
+                        table.x = (table.x.0.min(x.0), table.x.1.max(x.1));
+                        table.y = (table.y.0.min(y.0), table.y.1.max(y.1));
+                        *entries += (x.1 - x.0 + 1) as usize * (y.1 - y.0 + 1) as usize;
+                    }
+                    None => global[list] += 1,
+                }
+            }
+            binned.push(taken);
+        }
+
+        // Each row's first and last cell.
+        let mut count = 0;
+        for layer in layers.iter_mut().flatten() {
+            layer.first_row = count;
+            count += layer.table.height();
+        }
+        let mut rows = Vec::<(i32, i32)>::new();
+        reserve(&mut rows, count)?;
+        rows.resize(count, (i32::MAX, i32::MIN));
+        for taken in &binned {
+            let Some((layer, x, y)) = taken.cells() else {
+                continue;
+            };
+            for list in taken.lists() {
+                let Making {
+                    table, first_row, ..
+                } = &layers[list][layer];
+                let from = first_row + (y.0 - table.y.0) as usize;
+                for row in &mut rows[from..=from + (y.1 - y.0) as usize] {
+                    *row = (row.0.min(x.0), row.1.max(x.1));
+                }
+            }
+        }
+
+        // The whole block: a layer's rows, its cells' starts with the end of
+        // the last, its entries; then the list's global triangles.
+        let mut size = global.iter().sum::<usize>();
+        for layer in layers.iter().flatten().filter(|layer| layer.entries > 0) {
+            let rows = &rows[layer.first_row..layer.first_row + layer.table.height()];
+            size += rows.len() * ROW_WORDS + layer.entries + 1;
+            size += rows.iter().map(|&row| row_cells(row)).sum::<usize>();
+        }
+        let mut words = Vec::<u32>::new();
+        reserve(&mut words, size)?;
+        words.resize(size, 0);
+        let mut at = 0;
+        let lists = std::array::from_fn(|list| {
+            for layer in layers[list].iter_mut().filter(|layer| layer.entries > 0) {
+                let rows = &rows[layer.first_row..layer.first_row + layer.table.height()];
+                layer.table.rows = at as u32;
+                let mut start = at + rows.len() * ROW_WORDS;
+                for &row in rows {
+                    let cells = row_cells(row);
+                    let first = if cells == 0 { 0 } else { row.0 };
+                    words[at..at + ROW_WORDS].copy_from_slice(&[
+                        first as u32,
+                        cells as u32,
+                        start as u32,
+                    ]);
+                    at += ROW_WORDS;
+                    start += cells;
+                }
+                at = start + 1 + layer.entries;
+            }
+            let from = at as u32;
+            at += global[list];
+            RecordList {
+                fine: layers[list][0].table,
+                coarse: layers[list][1].table,
+                global: (from, at as u32),
+                triangles: held[list],
+            }
+        });
+        let mut out = Self {
+            words,
+            lists,
+            original_ground,
+        };
+        debug_assert_eq!(at, size);
+
+        // Each cell's count, at its start's word; then where it starts. The
+        // filling moves each start to its cell's end, which is the next
+        // one's start.
+        out.over(&binned, |words, cells, _| {
+            for count in &mut words[cells] {
+                *count += 1;
+            }
+        });
+        for layer in layers.iter().flatten().filter(|layer| layer.entries > 0) {
+            let (starts, entries) = out.starts(&layer.table);
+            let mut start = entries;
+            for count in &mut out.words[starts..entries - 1] {
+                start += std::mem::replace(count, start as u32) as usize;
+            }
+        }
+        out.over(&binned, |words, cells, triangle| {
+            for cell in cells {
+                let to = words[cell];
+                words[to as usize] = triangle;
+                words[cell] = to + 1;
+            }
+        });
+        for layer in layers.iter().flatten().filter(|layer| layer.entries > 0) {
+            let (starts, entries) = out.starts(&layer.table);
+            out.words.copy_within(starts..entries - 1, starts + 1);
+            out.words[starts] = entries as u32;
+        }
+        let mut to = out.lists.map(|list| list.global.0 as usize);
+        for taken in binned.iter().filter(|taken| taken.cells().is_none()) {
+            for list in taken.lists() {
+                out.words[to[list]] = taken.triangle;
+                to[list] += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Calls `visit` with the block, the words of the starts of a run of
+    /// cells, and the triangle that covers them, for every triangle and
+    /// every row of every layer that holds it, in the triangles' order.
+    fn over(
+        &mut self,
+        binned: &[Binned],
+        mut visit: impl FnMut(&mut [u32], std::ops::Range<usize>, u32),
+    ) {
+        for taken in binned {
+            let Some((layer, x, y)) = taken.cells() else {
+                continue;
+            };
+            for list in taken.lists() {
+                let table = match layer {
+                    0 => &self.lists[list].fine,
+                    _ => &self.lists[list].coarse,
+                };
+                let mut row = table.rows as usize + (y.0 - table.y.0) as usize * ROW_WORDS;
+                for _ in y.0..=y.1 {
+                    let first =
+                        self.words[row + 2] as usize + (x.0 - self.words[row] as i32) as usize;
+                    let cells = first..first + (x.1 - x.0) as usize + 1;
+                    visit(&mut self.words, cells, taken.triangle);
+                    row += ROW_WORDS;
+                }
+            }
+        }
+    }
+
+    /// Where a table that holds cells keeps their starts, and its entries:
+    /// after its rows, and after the word that ends the last cell.
+    fn starts(&self, table: &Table) -> (usize, usize) {
+        let last = table.rows as usize + (table.height() - 1) * ROW_WORDS;
+        (
+            table.rows as usize + table.height() * ROW_WORDS,
+            self.words[last + 2] as usize + self.words[last + 1] as usize + 1,
+        )
+    }
+
+    /// Whether [`List::Ground`] was filled as [`original_ground`] now says.
+    pub fn is_current(&self) -> bool {
+        self.original_ground == original_ground()
+    }
+
+    /// How many of the record's triangles `list` holds.
+    pub fn count(&self, list: List) -> usize {
+        self.lists[list as usize].triangles as usize
+    }
+
+    /// The bytes it holds.
+    pub fn bytes(&self) -> usize {
+        self.words.capacity() * mem::size_of::<u32>()
+    }
+
+    /// The entries of `table`'s cells from `x.0` to `x.1` in the row `y`.
+    fn row(&self, table: &Table, x: (i32, i32), y: i32) -> &[u32] {
+        let x = (x.0.max(table.x.0), x.1.min(table.x.1));
+        if y < table.y.0 || y > table.y.1 || x.0 > x.1 {
+            return &[];
+        }
+        let row = table.rows as usize + (y - table.y.0) as usize * ROW_WORDS;
+        let (first, count) = (self.words[row] as i32, self.words[row + 1] as i32);
+        let starts = self.words[row + 2] as usize;
+        let from = (x.0 - first).max(0);
+        let to = (x.1 - first).min(count - 1);
+        if from > to {
+            return &[];
+        }
+        let from = self.words[starts + from as usize] as usize;
+        let to = self.words[starts + to as usize + 1] as usize;
+        &self.words[from..to]
+    }
+}
+
+/// How far from the origin, in cells, a [`RecordIndex`]'s rows may run: 49
+/// km of fine cells, where the game's regions keep within five. A triangle
+/// past it, or with no place at all (a point that is not a number), is in
+/// the global list, which every query walks: one bad vertex may not ask for
+/// rows out to it. No shipped record has one.
+const FAR_CELLS: i32 = 4_096;
+
+/// How many cells a row holds from its first to its last.
+fn row_cells(row: (i32, i32)) -> usize {
+    if row.1 < row.0 {
+        0
+    } else {
+        (row.1 - row.0) as usize + 1
+    }
+}
+
+/// Room for `more` in `held`, or the refusal as an allocation failure
+/// (`stream_errors`).
+fn reserve<T>(held: &mut Vec<T>, more: usize) -> Result<(), String> {
+    held.try_reserve_exact(more).map_err(|error| {
+        format!(
+            "physics index reserve failed count={more} bytes={} error={error}",
+            more.saturating_mul(mem::size_of::<T>()),
+        )
+    })
+}
+
+/// One resident record's part of a grid.
+#[derive(Clone, Debug)]
+struct RecordPart {
+    /// The number of its first triangle in the world's.
+    base: usize,
+    list: RecordList,
+    index: Arc<RecordIndex>,
+}
+
+/// One list over the resident records: a grid of the merged world
+/// (`record_residency::MergedPhysics`), a record's part of it beside the
+/// next's.
+#[derive(Clone, Debug, Default)]
+pub struct RecordCells {
+    parts: Vec<RecordPart>,
+}
+
+impl RecordCells {
+    pub fn clear(&mut self) {
+        self.parts.clear();
+    }
+
+    /// `index`'s `list` as the triangles numbered from `base` on; a record
+    /// with none in the list is left out.
+    pub fn push(&mut self, base: usize, index: &Arc<RecordIndex>, list: List) {
+        if index.count(list) > 0 {
+            self.parts.push(RecordPart {
+                base,
+                list: index.lists[list as usize],
+                index: Arc::clone(index),
+            });
+        }
+    }
+
+    /// How many triangles the list holds over every record.
+    pub fn count(&self) -> usize {
+        self.parts
+            .iter()
+            .map(|part| part.list.triangles as usize)
+            .sum()
+    }
+
+    /// [`extend_over`] these records' cells.
+    fn extend_over(&self, low: [f32; 2], high: [f32; 2], out: &mut Vec<usize>) {
+        if self.parts.is_empty() {
+            return;
+        }
+        let (fine_low, fine_high) = (fine_cell(low), fine_cell(high));
+        let (coarse_low, coarse_high) = (coarse_cell(low), coarse_cell(high));
+        for part in &self.parts {
+            for (table, low, high) in [
+                (&part.list.fine, fine_low, fine_high),
+                (&part.list.coarse, coarse_low, coarse_high),
+            ] {
+                if low.0 > table.x.1 || high.0 < table.x.0 {
+                    continue;
+                }
+                for y in low.1.max(table.y.0)..=high.1.min(table.y.1) {
+                    let held = part.index.row(table, (low.0, high.0), y);
+                    out.extend(held.iter().map(|&at| part.base + at as usize));
+                }
+            }
+            out.extend(part.global());
+        }
+    }
+
+    /// The triangles in one cell of a layer, a record after another.
+    pub fn in_cell(&self, cell: (i32, i32), coarse: bool) -> impl Iterator<Item = usize> + '_ {
+        self.parts.iter().flat_map(move |part| {
+            let table = if coarse {
+                &part.list.coarse
+            } else {
+                &part.list.fine
+            };
+            part.index
+                .row(table, (cell.0, cell.0), cell.1)
+                .iter()
+                .map(move |&at| part.base + at as usize)
+        })
+    }
+
+    /// The triangles too large for either layer.
+    pub fn global(&self) -> impl Iterator<Item = usize> + '_ {
+        self.parts.iter().flat_map(RecordPart::global)
+    }
+
+    /// How many entries the cells and the global list hold (the probes'
+    /// measure, as [`CellLists::entries`]).
+    #[allow(dead_code)]
+    pub fn entries(&self) -> usize {
+        let everywhere = (i32::MIN, i32::MAX);
+        self.parts
+            .iter()
+            .map(|part| {
+                [&part.list.fine, &part.list.coarse]
+                    .into_iter()
+                    .flat_map(|table| {
+                        (table.y.0..=table.y.1)
+                            .map(move |y| part.index.row(table, everywhere, y).len())
+                    })
+                    .sum::<usize>()
+                    + (part.list.global.1 - part.list.global.0) as usize
+            })
+            .sum()
+    }
+}
+
+impl RecordPart {
+    fn global(&self) -> impl Iterator<Item = usize> + '_ {
+        let (from, to) = self.list.global;
+        self.index.words[from as usize..to as usize]
+            .iter()
+            .map(|&at| self.base + at as usize)
+    }
+}
+
+/// Every triangle a list holds at `point`: its fine cell's, its coarse
+/// cell's and the global ones, the lists filled a triangle at a time before
+/// the resident records' in each.
+fn listed_at<'a>(
+    cells: &'a HashMap<(i32, i32), Vec<usize>>,
+    coarse_cells: &'a HashMap<(i32, i32), Vec<usize>>,
+    global: &'a [usize],
+    records: &'a RecordCells,
+    point: [f32; 2],
+) -> impl Iterator<Item = usize> + 'a {
+    let (fine, coarse) = (fine_cell(point), coarse_cell(point));
+    let held = |cells: &'a HashMap<(i32, i32), Vec<usize>>, cell: (i32, i32)| {
+        cells
+            .get(&cell)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+    };
+    held(cells, fine)
+        .chain(records.in_cell(fine, false))
+        .chain(held(coarse_cells, coarse))
+        .chain(records.in_cell(coarse, true))
+        .chain(global.iter().copied())
+        .chain(records.global())
 }
 
 /// Neither grid stores a cell size. Both bin with [`fine_cell`] and
@@ -255,6 +765,9 @@ pub struct CollisionGrid {
     /// (`dynochassis`). The lists above are unchanged and still hold these
     /// too, for Everyone and Racers only and every other reader.
     pub original: CellLists,
+    /// The resident records' walls, for the merged world's grid; the lists
+    /// above are then empty.
+    pub records: RecordCells,
 }
 
 /// One index of triangles by cell: the fine cells', the coarse cells' and
@@ -264,6 +777,8 @@ pub struct CellLists {
     pub cells: HashMap<(i32, i32), Vec<usize>>,
     pub coarse_cells: HashMap<(i32, i32), Vec<usize>>,
     pub global_triangles: Vec<usize>,
+    /// The resident records' ([`CollisionGrid::records`]).
+    pub records: RecordCells,
 }
 
 /// `index` into the lists of the cells `bin` occupies.
@@ -282,31 +797,6 @@ fn place(
         bin @ GridBin::Coarse { .. } => {
             bin.for_each_cell(|cell| coarse_cells.entry(cell).or_default().push(index))
         }
-    }
-}
-
-/// `index` out of the lists of the cells `bin` occupies (`remove`'s, which
-/// the runtime leaves to `remove_range`).
-#[allow(dead_code)]
-fn unplace(
-    bin: GridBin,
-    index: usize,
-    cells: &mut HashMap<(i32, i32), Vec<usize>>,
-    coarse_cells: &mut HashMap<(i32, i32), Vec<usize>>,
-    global: &mut Vec<usize>,
-) {
-    match bin {
-        GridBin::Global => global.retain(|&held| held != index),
-        bin @ GridBin::Fine { .. } => bin.for_each_cell(|cell| {
-            if let Some(held) = cells.get_mut(&cell) {
-                held.retain(|&entry| entry != index);
-            }
-        }),
-        bin @ GridBin::Coarse { .. } => bin.for_each_cell(|cell| {
-            if let Some(held) = coarse_cells.get_mut(&cell) {
-                held.retain(|&entry| entry != index);
-            }
-        }),
     }
 }
 
@@ -353,6 +843,7 @@ impl CellLists {
             high,
             out,
         );
+        self.records.extend_over(low, high, out);
     }
 
     /// How many entries the lists hold, a triangle once per cell it is in
@@ -368,6 +859,7 @@ impl CellLists {
         self.cells.clear();
         self.coarse_cells.clear();
         self.global_triangles.clear();
+        self.records.clear();
     }
 }
 
@@ -376,8 +868,10 @@ pub struct DriveSurfaceGrid {
     pub cells: HashMap<(i32, i32), Vec<usize>>,
     pub coarse_cells: HashMap<(i32, i32), Vec<usize>>,
     pub global_triangles: Vec<usize>,
-    pub normals: Vec<[f32; 3]>,
     pub triangle_count: usize,
+    /// The resident records' ground, for the merged world's grid; the lists
+    /// above are then empty.
+    pub records: RecordCells,
 }
 
 /// How far an original collision polygon may sit from the rendered road and
@@ -452,10 +946,15 @@ pub fn coarse_cell(point: [f32; 2]) -> (i32, i32) {
 }
 
 fn cell_of(point: [f32; 2], size: f32) -> (i32, i32) {
-    (
-        (point[0] / size).floor() as i32,
-        (point[1] / size).floor() as i32,
-    )
+    (floor(point[0] / size), floor(point[1] / size))
+}
+
+/// `value.floor() as i32` without the call: the Vita's float unit has no
+/// rounding instruction, and every query and every triangle binned asks two
+/// to eight of these.
+fn floor(value: f32) -> i32 {
+    let whole = value as i32;
+    whole.saturating_sub(i32::from(value < whole as f32))
 }
 
 /// Where a triangle belongs in a grid.
@@ -472,7 +971,7 @@ pub enum GridBin {
 
 impl GridBin {
     /// Calls `visit` for every cell this bin occupies. `Global` visits none.
-    fn for_each_cell(self, mut visit: impl FnMut((i32, i32))) {
+    pub fn for_each_cell(self, mut visit: impl FnMut((i32, i32))) {
         let (x, y) = match self {
             GridBin::Fine { x, y } | GridBin::Coarse { x, y } => (x, y),
             GridBin::Global => return,
@@ -594,6 +1093,7 @@ impl CollisionGrid {
                 high,
                 out,
             );
+            self.records.extend_over(low, high, out);
         } else {
             self.original.extend_over(low, high, out);
         }
@@ -611,6 +1111,7 @@ impl CollisionGrid {
         self.global_triangles.clear();
         self.triangle_count = 0;
         self.original.clear();
+        self.records.clear();
     }
 
     /// Adds one triangle's index, already known to be accepted.
@@ -637,61 +1138,12 @@ impl CollisionGrid {
         }
         self.triangle_count += 1;
     }
-
-    /// Removes one triangle's index, visiting only the cells it occupies.
-    /// Takes every index in `range` out at once (the merge's eviction of a
-    /// record's span, `record_residency`): each cell its triangles occupy
-    /// kept to the indices outside `range` in one pass, where one `remove`
-    /// a triangle walked a cell once per triangle in it.
-    pub fn remove_range(&mut self, range: std::ops::Range<usize>, triangles: &[PhysicsTri]) {
-        let held = remove_range_from(
-            &mut self.cells,
-            &mut self.coarse_cells,
-            &mut self.global_triangles,
-            range.clone(),
-            triangles,
-            Self::accepts,
-        );
-        remove_range_from(
-            &mut self.original.cells,
-            &mut self.original.coarse_cells,
-            &mut self.original.global_triangles,
-            range,
-            triangles,
-            Self::accepts_original,
-        );
-        self.triangle_count = self.triangle_count.saturating_sub(held);
-    }
-
-    pub fn remove(&mut self, index: usize, triangle: &PhysicsTri) {
-        if !Self::accepts(triangle) {
-            return;
-        }
-        let bin = grid_bin(&triangle.p);
-        unplace(
-            bin,
-            index,
-            &mut self.cells,
-            &mut self.coarse_cells,
-            &mut self.global_triangles,
-        );
-        if triangle.original_collision {
-            unplace(
-                bin,
-                index,
-                &mut self.original.cells,
-                &mut self.original.coarse_cells,
-                &mut self.original.global_triangles,
-            );
-        }
-        self.triangle_count = self.triangle_count.saturating_sub(1);
-    }
 }
 
 /// The triangles the chassis contact may meet in the ground-plane box
-/// (`0x5E7100`'s list): the original's ground out of the surface grid and
-/// the walls out of the collision grid, sorted and without repeats, into
-/// `out`. With `drawn_walls` off, the collision grid's original polygons
+/// (`0x5E7100`'s list): the original's ground and its unflagged upright
+/// faces out of the surface grid and the walls out of the collision grid,
+/// sorted and without repeats, into `out`. With `drawn_walls` off, the collision grid's original polygons
 /// alone ([`CollisionGrid::original`]): every triangle the surface grid
 /// holds is the original's, so this is the whole list with the drawn
 /// walls taken out after (`drawn_walls::keep_original`, what the callers
@@ -714,6 +1166,7 @@ pub fn gather_contact(
         high,
         out,
     );
+    surface.records.extend_over(low, high, out);
     out.sort_unstable();
     out.dedup();
 }
@@ -735,7 +1188,7 @@ pub fn set_original_ground(on: bool) {
 
 /// `0x5E72E0` passes over a polygon whose flags' high byte has `0x02` or
 /// `0x08` (`+3 & 0x0A`): the extruded walls and barriers (`0x0200`, which the
-/// cook leaves out but for the solid walls, `0x1214`) and the upright
+/// cook leaves out but for the solid walls and the posts) and the upright
 /// skirts at the partitions (`0x0800`).
 pub const ORIGINAL_NOT_GROUND: u16 = 0x0A00;
 
@@ -752,27 +1205,84 @@ pub fn is_original_ground(triangle: &PhysicsTri) -> bool {
         && normalize(triangle_normal(&triangle.p))[2].abs() >= ORIGINAL_GROUND_MIN_UP
 }
 
+/// Whether a triangle is one of the original's upright faces it does not
+/// flag as a wall: the pillars under the freeway's deck, the dividers, a
+/// dock's edge, a kerb's riser. No wheel stands on one; a car's body meets
+/// it, as it meets every polygon of the original's (`0x5E0D30` lists them
+/// all, `0x5AE930` gates by reach alone and tests no slope).
+///
+/// The `0x0800` class (the decks' undersides and ends) is the original's too
+/// and is left out: its uprights stand in the planes of flagged walls, which
+/// stop the car already.
+pub fn is_original_face(triangle: &PhysicsTri) -> bool {
+    triangle.original_collision
+        && !triangle.body_collision
+        && triangle.collision_flags & ORIGINAL_NOT_GROUND == 0
+        && !is_original_ground(triangle)
+}
+
 impl DriveSurfaceGrid {
+    /// The triangles of one fine cell alone.
+    #[allow(dead_code)] // The Vita's wheels: the cells beside the one they are in.
+    pub fn in_fine_cell(&self, cell: (i32, i32)) -> impl Iterator<Item = usize> + '_ {
+        self.cells
+            .get(&cell)
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain(self.records.in_cell(cell, false))
+    }
+
     /// The drawn world's drive surfaces, or with [`original_ground`] the
     /// original's ground.
     pub fn accepts(triangle: &PhysicsTri) -> bool {
-        if original_ground() {
+        Self::accepts_as(triangle, original_ground())
+    }
+
+    /// [`Self::accepts`] with [`original_ground`] saying `original`.
+    fn accepts_as(triangle: &PhysicsTri, original: bool) -> bool {
+        if original {
             is_original_ground(triangle)
         } else {
             triangle.drive_surface
         }
     }
 
-    /// Empty, for a rebuild over the same triangles.
-    pub fn clear(&mut self) {
-        self.cells.clear();
-        self.coarse_cells.clear();
-        self.global_triangles.clear();
-        self.triangle_count = 0;
+    /// Every triangle of the grid at `point`: what every query of a height
+    /// under a point walks, the fine cell's first, then the coarse cell's
+    /// and the global ones, each once.
+    pub fn at(&self, point: [f32; 2]) -> impl Iterator<Item = usize> + '_ {
+        listed_at(
+            &self.cells,
+            &self.coarse_cells,
+            &self.global_triangles,
+            &self.records,
+            point,
+        )
     }
 
-    /// Adds one triangle's index and its normal. `normals` is indexed by
-    /// triangle, so the caller must have sized it already.
+    /// [`Self::at`]'s triangles alone in `out`, sorted and without repeats.
+    pub fn gather_at(&self, point: [f32; 2], out: &mut Vec<usize>) {
+        out.clear();
+        self.extend_over(point, point, out);
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    /// [`extend_over`] this grid.
+    pub fn extend_over(&self, low: [f32; 2], high: [f32; 2], out: &mut Vec<usize>) {
+        extend_over(
+            &self.cells,
+            &self.coarse_cells,
+            &self.global_triangles,
+            low,
+            high,
+            out,
+        );
+        self.records.extend_over(low, high, out);
+    }
+
+    /// Adds one triangle's index.
     pub fn insert(&mut self, index: usize, triangle: &PhysicsTri) {
         if !Self::accepts(triangle) {
             return;
@@ -783,9 +1293,6 @@ impl DriveSurfaceGrid {
     /// [`Self::insert`] without [`Self::accepts`]: for a grid of a ground
     /// chosen by the caller, as [`build_original_ground_grid`].
     fn insert_accepted(&mut self, index: usize, triangle: &PhysicsTri) {
-        if index < self.normals.len() {
-            self.normals[index] = normalize(triangle_normal(&triangle.p));
-        }
         match grid_bin(&triangle.p) {
             GridBin::Global => self.global_triangles.push(index),
             bin @ GridBin::Fine { .. } => {
@@ -798,65 +1305,16 @@ impl DriveSurfaceGrid {
         self.triangle_count += 1;
     }
 
-    /// Takes every index in `range` out at once (the merge's eviction of a
-    /// record's span, `record_residency`): each cell its triangles occupy
-    /// kept to the indices outside `range` in one pass, where one `remove`
-    /// a triangle walked a cell once per triangle in it.
-    pub fn remove_range(&mut self, range: std::ops::Range<usize>, triangles: &[PhysicsTri]) {
-        let held = remove_range_from(
-            &mut self.cells,
-            &mut self.coarse_cells,
-            &mut self.global_triangles,
-            range,
-            triangles,
-            Self::accepts,
-        );
-        self.triangle_count = self.triangle_count.saturating_sub(held);
-    }
-
-    pub fn remove(&mut self, index: usize, triangle: &PhysicsTri) {
-        if !Self::accepts(triangle) {
-            return;
-        }
-        match grid_bin(&triangle.p) {
-            GridBin::Global => self.global_triangles.retain(|&held| held != index),
-            bin @ GridBin::Fine { .. } => bin.for_each_cell(|cell| {
-                if let Some(held) = self.cells.get_mut(&cell) {
-                    held.retain(|&entry| entry != index);
-                }
-            }),
-            bin @ GridBin::Coarse { .. } => bin.for_each_cell(|cell| {
-                if let Some(held) = self.coarse_cells.get_mut(&cell) {
-                    held.retain(|&entry| entry != index);
-                }
-            }),
-        }
-        self.triangle_count = self.triangle_count.saturating_sub(1);
-    }
-
     /// The highest drive surface at `position` no higher than `ceiling`: the
     /// ground a loose prop lands on. See `props`.
     pub fn top_at(
         &self,
-        triangles: &[PhysicsTri],
+        triangles: &(impl Triangles + ?Sized),
         position: [f32; 2],
         ceiling: f32,
     ) -> Option<f32> {
-        let local = self
-            .cells
-            .get(&fine_cell(position))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let coarse = self
-            .coarse_cells
-            .get(&coarse_cell(position))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        local
-            .iter()
-            .chain(coarse)
-            .chain(&self.global_triangles)
-            .filter_map(|&index| triangles.get(index))
+        self.at(position)
+            .filter_map(|index| triangles.get(index))
             .filter_map(|triangle| surface_height::triangle_height_at_xy(&triangle.p, position))
             .filter(|&height| height <= ceiling)
             .max_by(f32::total_cmp)
@@ -866,22 +1324,32 @@ impl DriveSurfaceGrid {
 /// How far from a wheel's contact the original polygon it reads its surface
 /// off may lie, metres (ours: decoded right, the two agree to centimetres).
 pub const SURFACE_REACH: f32 = 0.75;
+/// The steepest polygon a wheel reads its surface off (ours, as
+/// [`ORIGINAL_GROUND_MIN_UP`]).
+pub const SURFACE_MIN_UP: f32 = 0.3;
 
-/// The original collision's ground, the polygons a wheel reads its surface
-/// off (`car_surface`, `0x5E72E0`): the up-facing original triangles, binned
-/// as the drive grid bins.
+/// The original collision's ground and unflagged upright faces, binned as the
+/// drive grid bins: what a wheel reads its surface off (`car_surface`,
+/// `0x5E72E0`) and, with the walls, what a car's body meets
+/// ([`gather_contact`]).
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceGrid {
     pub cells: HashMap<(i32, i32), Vec<usize>>,
     pub coarse_cells: HashMap<(i32, i32), Vec<usize>>,
     pub global_triangles: Vec<usize>,
+    /// The resident records', for the merged world's grid; the lists above
+    /// are then empty.
+    pub records: RecordCells,
 }
 
 impl SurfaceGrid {
+    /// Every polygon of the original's but the walls and the upright ones of
+    /// the `0x0800` class ([`is_original_face`]).
     pub fn accepts(triangle: &PhysicsTri) -> bool {
         triangle.original_collision
             && !triangle.body_collision
-            && normalize(triangle_normal(&triangle.p))[2].abs() >= 0.3
+            && (triangle.collision_flags & ORIGINAL_NOT_GROUND == 0
+                || normalize(triangle_normal(&triangle.p))[2].abs() >= SURFACE_MIN_UP)
     }
 
     pub fn insert(&mut self, index: usize, triangle: &PhysicsTri) {
@@ -899,83 +1367,39 @@ impl SurfaceGrid {
         }
     }
 
-    /// Takes every index in `range` out at once, as the grids above do.
-    pub fn remove_range(&mut self, range: std::ops::Range<usize>, triangles: &[PhysicsTri]) {
-        remove_range_from(
-            &mut self.cells,
-            &mut self.coarse_cells,
-            &mut self.global_triangles,
-            range,
-            triangles,
-            Self::accepts,
-        );
-    }
-
-    pub fn remove(&mut self, index: usize, triangle: &PhysicsTri) {
-        if !Self::accepts(triangle) {
-            return;
-        }
-        match grid_bin(&triangle.p) {
-            GridBin::Global => self.global_triangles.retain(|&held| held != index),
-            bin @ GridBin::Fine { .. } => bin.for_each_cell(|cell| {
-                if let Some(held) = self.cells.get_mut(&cell) {
-                    held.retain(|&entry| entry != index);
-                }
-            }),
-            bin @ GridBin::Coarse { .. } => bin.for_each_cell(|cell| {
-                if let Some(held) = self.coarse_cells.get_mut(&cell) {
-                    held.retain(|&entry| entry != index);
-                }
-            }),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.cells.clear();
-        self.coarse_cells.clear();
-        self.global_triangles.clear();
-    }
-
     /// The flags word of the original polygon under `position` whose height
     /// there is nearest `height`, within [`SURFACE_REACH`]; none without one.
-    /// Its low byte is the surface (`car_surface::of_flags`).
+    /// Its low byte is the surface (`car_surface::of_flags`). An upright face
+    /// is no wheel's surface.
     pub fn flags_at(
         &self,
-        triangles: &[PhysicsTri],
+        triangles: &(impl Triangles + ?Sized),
         position: [f32; 2],
         height: f32,
     ) -> Option<u16> {
-        let local = self
-            .cells
-            .get(&fine_cell(position))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let coarse = self
-            .coarse_cells
-            .get(&coarse_cell(position))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        local
-            .iter()
-            .chain(coarse)
-            .chain(&self.global_triangles)
-            .filter_map(|&index| triangles.get(index))
-            .filter_map(|triangle| {
-                let at = surface_height::triangle_height_at_xy(&triangle.p, position)?;
-                let off = (at - height).abs();
-                (off <= SURFACE_REACH).then_some((off, triangle.collision_flags))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, flags)| flags)
+        listed_at(
+            &self.cells,
+            &self.coarse_cells,
+            &self.global_triangles,
+            &self.records,
+            position,
+        )
+        .filter_map(|index| triangles.get(index))
+        .filter_map(|triangle| {
+            let at = surface_height::triangle_height_at_xy(&triangle.p, position)?;
+            let off = (at - height).abs();
+            let lies = || normalize(triangle_normal(&triangle.p))[2].abs() >= SURFACE_MIN_UP;
+            (off <= SURFACE_REACH && lies()).then_some((off, triangle.collision_flags))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, flags)| flags)
     }
 }
 
 /// Builds the collision grid over every triangle at once.
 ///
-/// One `insert` per triangle, so this and the incremental path cannot drift
-/// apart: `record_residency`'s equivalence tests compare an incrementally
-/// updated world against this function's output, and they would only ever
-/// catch a drift after it shipped.
+/// For the host's tests and probes: the runtime's grid is the resident
+/// records' own ([`RecordIndex`]), which the tests hold against this.
 pub fn build_collision_grid(triangles: &[PhysicsTri]) -> CollisionGrid {
     let mut grid = CollisionGrid::default();
     for (index, triangle) in triangles.iter().enumerate() {
@@ -1187,10 +1611,7 @@ pub fn build_physics_triangles(
 /// Builds the drive-surface grid over every triangle at once. See
 /// [`build_collision_grid`] for why this is a loop over `insert`.
 pub fn build_drive_surface_grid(triangles: &[PhysicsTri]) -> DriveSurfaceGrid {
-    let mut grid = DriveSurfaceGrid {
-        normals: vec![[0.0, 0.0, 1.0]; triangles.len()],
-        ..DriveSurfaceGrid::default()
-    };
+    let mut grid = DriveSurfaceGrid::default();
     for (index, triangle) in triangles.iter().enumerate() {
         grid.insert(index, triangle);
     }
@@ -1201,10 +1622,7 @@ pub fn build_drive_surface_grid(triangles: &[PhysicsTri]) -> DriveSurfaceGrid {
 /// whatever [`original_ground`] says: for host tests and harnesses, which
 /// run with the switch off, to stand a car on the ground the runtime uses.
 pub fn build_original_ground_grid(triangles: &[PhysicsTri]) -> DriveSurfaceGrid {
-    let mut grid = DriveSurfaceGrid {
-        normals: vec![[0.0, 0.0, 1.0]; triangles.len()],
-        ..DriveSurfaceGrid::default()
-    };
+    let mut grid = DriveSurfaceGrid::default();
     for (index, triangle) in triangles.iter().enumerate() {
         if is_original_ground(triangle) {
             grid.insert_accepted(index, triangle);
@@ -1235,52 +1653,84 @@ mod tests {
         }
     }
 
-    /// A record's span taken out at once leaves the grid as a triangle at a
-    /// time does, faster (1.5 times on the PC): twenty records of 6,000 triangles over
-    /// one block, one record out (the merge's eviction, runs 0236 to 0239's
-    /// merges a median 93 ms on the device).
+    /// The cells' own floor is the library's, over cell edges, halves,
+    /// what no `i32` holds and what is no number.
     #[test]
-    fn a_span_removed_at_once_matches_one_at_a_time() {
-        let mut triangles = Vec::new();
-        for record in 0..20u32 {
-            for k in 0..6_000u32 {
-                let x = ((k * 7 + record * 13) % 400) as f32;
-                let y = ((k * 11 + record * 5) % 400) as f32;
-                let mut triangle = flat(0.0, true, true);
-                triangle.p = [[x, y, 0.0], [x + 3.0, y, 0.0], [x, y + 3.0, 1.0]];
-                triangles.push(triangle);
+    fn the_cells_floor_is_the_librarys() {
+        let mut state = 99u32;
+        for k in 0..400_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            for value in [
+                f32::from_bits(state),
+                k as f32 * 0.25 - 50_000.0,
+                (state >> 8) as f32 / 1_024.0 - 8_192.0,
+            ] {
+                assert_eq!(floor(value), value.floor() as i32, "{value}");
             }
         }
-        let build = || {
-            let mut grid = DriveSurfaceGrid::default();
-            grid.normals.resize(triangles.len(), [0.0, 0.0, 1.0]);
-            let mut collision = CollisionGrid::default();
-            for (index, triangle) in triangles.iter().enumerate() {
-                grid.insert(index, triangle);
-                collision.insert(index, triangle);
-            }
-            (grid, collision)
+    }
+
+    /// A vertex far out or no number at all costs a record's index nothing,
+    /// and its triangle is still asked about; one with no triangles, or none
+    /// a list takes, is an index of nothing.
+    #[test]
+    fn a_stray_vertex_does_not_stretch_a_records_index() {
+        let triangle = |p: [[f32; 3]; 3]| PhysicsTri {
+            p,
+            body_collision: true,
+            ..PhysicsTri::inert()
         };
-        let span = 6_000 * 7..6_000 * 8;
-        let (mut one, mut one_collision) = build();
-        let started = std::time::Instant::now();
-        for index in span.clone() {
-            one.remove(index, &triangles[index]);
-            one_collision.remove(index, &triangles[index]);
+        let near = triangle([[1.0, 1.0, 0.0], [5.0, 1.0, 0.0], [1.0, 5.0, 0.0]]);
+        let plain = RecordIndex::build(std::slice::from_ref(&near))
+            .unwrap()
+            .bytes();
+        for far in [1.0e6, -3.0e8, f32::MAX, f32::INFINITY, f32::NAN] {
+            let stray = triangle([[far, far, 0.0]; 3]);
+            let index = Arc::new(RecordIndex::build(&[near.clone(), stray]).unwrap());
+            assert!(index.bytes() <= plain + 16, "{} for {far}", index.bytes());
+            let mut grid = CollisionGrid::default();
+            grid.records.push(1_000, &index, List::Walls);
+            let mut out = Vec::new();
+            grid.gather([2.0, 2.0], [3.0, 3.0], &mut out);
+            assert_eq!(out, [1_000, 1_001], "{far}");
         }
-        let singly = started.elapsed();
-        let (mut all, mut all_collision) = build();
-        let started = std::time::Instant::now();
-        all.remove_range(span.clone(), &triangles);
-        all_collision.remove_range(span, &triangles);
-        let at_once = started.elapsed();
-        println!("one at a time {singly:?}, at once {at_once:?}");
-        assert_eq!(one.cells, all.cells);
-        assert_eq!(one.coarse_cells, all.coarse_cells);
-        assert_eq!(one.global_triangles, all.global_triangles);
-        assert_eq!(one.triangle_count, all.triangle_count);
-        assert_eq!(one_collision.cells, all_collision.cells);
-        assert_eq!(one_collision.triangle_count, all_collision.triangle_count);
+        for none in [&[][..], &[PhysicsTri::inert()]] {
+            let index = Arc::new(RecordIndex::build(none).unwrap());
+            for list in List::ALL {
+                assert_eq!(index.count(list), 0);
+                let mut cells = RecordCells::default();
+                cells.push(0, &index, list);
+                assert_eq!(cells.entries(), 0);
+            }
+        }
+    }
+
+    /// The original's unflagged upright is the car's body's and no wheel's:
+    /// in the contact's list, not ground, and never the surface read where
+    /// it stands. An upright of the `0x0800` class is in neither.
+    #[test]
+    fn an_upright_face_is_the_bodys_and_no_wheels() {
+        let upright = |flags: u16| PhysicsTri {
+            p: [[0.0, 1.0, 0.0], [4.0, 1.0, 0.0], [0.0, 1.1, 2.0]],
+            original_collision: true,
+            collision_flags: flags,
+            ..PhysicsTri::inert()
+        };
+        let triangles = vec![upright(0x4101), upright(0x0801), upright(0x0008)];
+        assert_eq!(
+            triangles.iter().map(is_original_face).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert!(!triangles.iter().any(is_original_ground));
+        let mut grid = SurfaceGrid::default();
+        for (index, triangle) in triangles.iter().enumerate() {
+            grid.insert(index, triangle);
+        }
+        let mut contact = Vec::new();
+        let walls = CollisionGrid::default();
+        gather_contact(&walls, &grid, [0.0; 2], [2.0; 2], false, &mut contact);
+        assert_eq!(contact, [0, 2]);
+        assert_eq!(grid.flags_at(&triangles, [1.0, 1.02], 0.4), None);
     }
 
     /// A wheel reads the surface of the original polygon under it at its
@@ -1310,8 +1760,6 @@ mod tests {
         assert_eq!(grid.flags_at(&triangles, [1.0, 1.0], 6.1), Some(0x1001));
         assert_eq!(grid.flags_at(&triangles, [1.0, 1.0], 3.5), None);
         assert_eq!(grid.flags_at(&triangles, [9.0, 9.0], 1.0), None);
-        grid.remove(1, &triangles[1]);
-        assert_eq!(grid.flags_at(&triangles, [1.0, 1.0], 1.02), None);
     }
 
     fn wall(from: [f32; 2], to: [f32; 2]) -> PhysicsTri {
@@ -1424,7 +1872,6 @@ mod tests {
     fn the_drive_grid_indexes_only_drive_surfaces() {
         let triangles = vec![flat(1.0, true, false), flat(2.0, false, true)];
         let grid = build_drive_surface_grid(&triangles);
-        assert_eq!(grid.normals.len(), triangles.len());
         let indexed: usize =
             grid.cells.values().map(|cell| cell.len()).sum::<usize>() + grid.global_triangles.len();
         assert!(indexed >= 1, "the drive surface must be indexed somewhere");
@@ -1479,11 +1926,10 @@ mod tests {
 
     /// The original's lists (`CollisionGrid::original`) answer every box as
     /// the whole grid with the drawn walls taken out after did
-    /// (`drawn_walls::keep_original`), through inserts, a span's removal
-    /// and single removals, over fine, coarse and global triangles; the
-    /// whole grid's own answer is what it was; the contact's gather
-    /// (`gather_contact`) with the drawn walls is the old list and without
-    /// them the old list filtered.
+    /// (`drawn_walls::keep_original`), over fine, coarse and global
+    /// triangles; the whole grid's own answer is what it was; the contact's
+    /// gather (`gather_contact`) with the drawn walls is the old list and
+    /// without them the old list filtered.
     #[test]
     fn the_original_lists_answer_as_the_filtered_grid() {
         let mut triangles = Vec::new();
@@ -1520,17 +1966,6 @@ mod tests {
         }
         assert!(grid.original.global_triangles.len() > 2);
         assert!(!grid.original.coarse_cells.is_empty());
-        // A span out at once and a few one at a time, then blanked, as the
-        // merge's eviction leaves them.
-        grid.remove_range(1_000..1_600, &triangles);
-        surface.remove_range(1_000..1_600, &triangles);
-        for index in [5usize, 97, 98, 2_001] {
-            grid.remove(index, &triangles[index]);
-            surface.remove(index, &triangles[index]);
-        }
-        for index in (1_000..1_600).chain([5, 97, 98, 2_001]) {
-            triangles[index] = PhysicsTri::inert();
-        }
         let keep = |list: &[usize]| -> Vec<usize> {
             list.iter()
                 .copied()

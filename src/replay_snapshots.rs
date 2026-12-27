@@ -770,7 +770,7 @@ mod tests {
                 Some((self.0, [0.0, 0.0, 1.0]))
             }
         }
-        let file = Rc::new(crate::ai_route::parse_route_file(&routes).unwrap());
+        let file = std::sync::Arc::new(crate::ai_route::parse_route_file(&routes).unwrap());
         let track = crate::test_track::Track::from_markers(
             &crate::test_track::parse_markers(&markers),
             4001,
@@ -789,7 +789,7 @@ mod tests {
                 slot,
                 name,
                 Mode::Circuit,
-                Rc::clone(&file),
+                std::sync::Arc::clone(&file),
                 grid,
                 [0.9, 2.2],
                 &normalisers,
@@ -925,6 +925,8 @@ mod tests {
                 handbrake: i % 200 == 3,
                 nitrous: i % 120 > 100,
                 look_back: false,
+                hydraulics: [i % 150 > 130, false],
+                lean: if i % 150 > 130 { (i % 256) as u8 } else { 0x80 },
                 shift: [0, 1, 0, 2][(i % 4) as usize] * u8::from(i % 37 == 0),
                 reset: 0,
             };

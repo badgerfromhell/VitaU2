@@ -1359,7 +1359,7 @@ mod tests {
         };
         let exists = |name: &str| game_file(&format!("nfsu2/CARS/{name}/GEOMETRY.BIN")).is_some();
         let network = crate::traffic_lanes::Network::parse(&routes).unwrap();
-        let file = std::rc::Rc::new(crate::ai_route::parse_route_file(&routes).unwrap());
+        let file = std::sync::Arc::new(crate::ai_route::parse_route_file(&routes).unwrap());
         let ground = crate::ai_racer::route_surface::RouteSurface::of(&file);
         let normalisers = crate::car_ratings::Normalisers::parse(&globalb).unwrap();
         let player = [-235.0, -304.0, 22.3];
@@ -1389,7 +1389,7 @@ mod tests {
                 full: None,
             },
             crate::test_track::Mode::Circuit,
-            std::rc::Rc::clone(&file),
+            std::sync::Arc::clone(&file),
             (at.position, at.heading),
             pick.seed,
             entrant.role(1, 2, 1.0, false),

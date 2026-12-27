@@ -39,6 +39,9 @@ pub const TEMPORARY: &str = ".new";
 pub const BACKUP: &str = ".bak";
 /// A file a recovery put aside.
 pub const REFUSED: &str = ".refused";
+/// A file that did not read, with nothing to recover it from, put aside
+/// before the game writes its own ([`read_or_set_aside`]).
+pub const UNREAD: &str = ".unread";
 
 /// `path` with `suffix` after its whole name: `career.txt.bak`.
 pub fn beside(path: &Path, suffix: &str) -> PathBuf {
@@ -103,6 +106,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     result?;
     replace(&temporary, path)
+}
+
+/// Whether the save at `path` is on the card, itself or a copy a write that
+/// died between its two steps left alone ([`recover`] puts it back).
+pub fn is_there(path: &Path) -> bool {
+    Source::ALL
+        .into_iter()
+        .any(|source| source.path(path).is_file())
 }
 
 /// The save `contents` written to `path`, sealed, then its backup. The
@@ -290,6 +301,78 @@ pub fn any(_: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The check of a save its readers take as text (`fs::read_to_string`; the
+/// career's reader takes any bytes): one byte that is not UTF-8, and they
+/// read none of it, so its backup is the better copy.
+pub fn text(text: &str) -> Result<(), String> {
+    if text.contains(char::REPLACEMENT_CHARACTER) {
+        return Err("not UTF-8 text".to_string());
+    }
+    Ok(())
+}
+
+/// The text at `path`; `None` only when there is no such file.
+pub fn read_if_there(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{} does not read ({error})", path.display())),
+    }
+}
+
+/// The save at `path` read to be changed and written back; `None` when the
+/// card has none. An error when it is there and does not read, or when only
+/// a copy of it is (a write that died between its two steps, which the next
+/// start's [`recover`] finishes): taken as empty, the write after it would
+/// go over the file and its backup both, so its writer writes nothing.
+pub fn read_for_change(path: &Path) -> Result<Option<String>, String> {
+    let read = read_if_there(path)?;
+    if read.is_none() {
+        for source in [Source::Temporary, Source::Backup] {
+            if source.path(path).is_file() {
+                return Err(format!(
+                    "{} is missing, {} there for the next start",
+                    path.display(),
+                    source.label()
+                ));
+            }
+        }
+    }
+    Ok(read)
+}
+
+/// The file at `path` renamed to the first free `<file>.unread`,
+/// `<file>.unread-1` and so on: the name it has now.
+pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
+    let to = (0..)
+        .map(|n| match n {
+            0 => beside(path, UNREAD),
+            n => beside(path, &format!("{UNREAD}-{n}")),
+        })
+        .find(|to| !to.exists())
+        .expect("a free name");
+    fs::rename(path, &to)?;
+    Ok(to)
+}
+
+/// The text at `path` for a reader that goes on with its defaults when
+/// there is none, and later writes the whole file from what it holds (the
+/// settings, the test list's state): recovered first ([`recover`]), and a
+/// file that still does not read set aside, so that the defaults never go
+/// over what was not read. The run log's lines beside it.
+pub fn read_or_set_aside(path: &Path) -> (Option<String>, Vec<String>) {
+    let mut lines: Vec<String> = recover(path, &text).into_iter().collect();
+    let error = match read_if_there(path) {
+        Ok(text) => return (text, lines),
+        Err(error) => error,
+    };
+    lines.push(match set_aside(path) {
+        Ok(to) => format!("{error}: kept as {}", to.display()),
+        Err(refused) => format!("{error}, not set aside ({refused})"),
+    });
+    (None, lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +551,93 @@ mod tests {
         let choice = choose(&empty.join("career.txt"), &any);
         assert_eq!(choice.source, None);
         assert_eq!(recover(empty.join("career.txt"), &any), None);
+    }
+
+    /// What a writer that changes a save starts from: the file, or nothing
+    /// only when the card holds none of it.
+    #[test]
+    fn a_save_that_does_not_read_is_not_taken_as_none() {
+        let root = folder("for-change");
+        let path = root.join("records.txt");
+        assert_eq!(read_for_change(&path), Ok(None));
+        write(&path, "record=1\n").unwrap();
+        let read = read_for_change(&path).unwrap().unwrap();
+        assert!(read.starts_with("record=1\n"));
+        // Not text.
+        fs::write(&path, b"record=1 \xE9\n").unwrap();
+        assert!(read_for_change(&path).is_err());
+        assert!(read_if_there(&path).is_err());
+        // Something there that no read opens.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        assert!(read_for_change(&path).is_err());
+        // Missing with its backup there, and with a write's copy alone.
+        fs::remove_dir_all(&path).unwrap();
+        assert!(read_for_change(&path).is_err());
+        assert_eq!(read_if_there(&path), Ok(None));
+        fs::rename(beside(&path, BACKUP), beside(&path, TEMPORARY)).unwrap();
+        assert!(read_for_change(&path).is_err());
+        // The next start's recovery, and it reads again.
+        assert!(recover(&path, &text).is_some());
+        assert!(read_for_change(&path).unwrap().is_some());
+    }
+
+    /// A file its readers cannot take as text gives way to its backup and
+    /// is kept beside it.
+    #[test]
+    fn a_file_that_is_not_text_gives_way_to_its_backup() {
+        let root = folder("not-text");
+        let path = root.join("settings.txt");
+        write(&path, "units=1\n").unwrap();
+        assert_eq!(recover(&path, &text), None);
+        let edited = sealed(b"units=1\n# caf\xE9\n");
+        fs::write(&path, &edited).unwrap();
+        assert_eq!(choose(&path, &any).source, Some(Source::File));
+        let line = recover(&path, &text).unwrap();
+        assert!(line.contains("not UTF-8 text"), "{line}");
+        assert!(fs::read_to_string(&path).unwrap().starts_with("units=1\n"));
+        assert_eq!(fs::read(beside(&path, REFUSED)).unwrap(), edited);
+    }
+
+    /// The settings' read: a file that does not read and has no good copy
+    /// is kept beside the one written over its name, each one of them.
+    #[test]
+    fn what_did_not_read_is_kept_before_the_defaults_are_written() {
+        let root = folder("aside");
+        let path = root.join("settings.txt");
+        assert_eq!(read_or_set_aside(&path), (None, Vec::new()));
+        write(&path, "units=1\n").unwrap();
+        let (text, lines) = read_or_set_aside(&path);
+        assert!(text.unwrap().starts_with("units=1\n"));
+        assert!(lines.is_empty());
+        // Its backup is good: read, the file put aside by the recovery.
+        fs::write(&path, b"units=2 \xE9\n").unwrap();
+        let (text, lines) = read_or_set_aside(&path);
+        assert!(text.unwrap().starts_with("units=1\n"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // No backup, from a build before them.
+        let broken: [&[u8]; 2] = [b"units=2 \xE9\n", b"units=3 \xE9\n"];
+        for (n, bytes) in broken.into_iter().enumerate() {
+            let _ = fs::remove_file(beside(&path, BACKUP));
+            fs::write(&path, bytes).unwrap();
+            let (text, lines) = read_or_set_aside(&path);
+            assert_eq!(text, None);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(!path.exists());
+            write(&path, "units=0\n").unwrap();
+            let kept = [UNREAD.to_string(), format!("{UNREAD}-1")];
+            assert_eq!(fs::read(beside(&path, &kept[n])).unwrap(), bytes);
+        }
+        // Nothing that opens at all, its backup not text either.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        fs::write(beside(&path, BACKUP), b"\xFF").unwrap();
+        assert_eq!(read_or_set_aside(&path).0, None);
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read(beside(&path, &format!("{UNREAD}-2"))).unwrap(),
+            b"\xFF"
+        );
     }
 
     #[test]

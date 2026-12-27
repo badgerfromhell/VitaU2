@@ -607,16 +607,8 @@ mod tests {
             .filter(|part| !part.name.to_ascii_uppercase().contains("_DECAL_"))
             .filter_map(|part| parts.iter().position(|p| std::ptr::eq(p, *part)))
             .collect();
-        let triangles: Vec<usize> = parts.iter().map(|part| part.triangle_count()).collect();
         let skip = |index: usize| gizmo_nfs::group_of(&parts[index].name) == gizmo_nfs::Grp::Skip;
-        let chosen = select(
-            &stock,
-            &hashes,
-            &triangles,
-            &skip,
-            &catalogue,
-            &Fitted::default(),
-        );
+        let chosen = select(&stock, &hashes, &skip, &catalogue, &Fitted::default());
         let families = Families::build(db, owners, crate::car_parts_db::bstring_hash(name), &held);
         Some(Car {
             parts,

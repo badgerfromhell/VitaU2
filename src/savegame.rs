@@ -417,9 +417,13 @@ pub struct SaveGame {
     pub listed: Vec<u32>,
     /// The reputation each authored stage's races have earned (N21, the
     /// stage block's `+0xE0`; `0x541420` adds a first win's tier, D-Day's
-    /// not), by stage; empty for none. The races counted (`+0xE4`) come
-    /// from [`Self::won`].
+    /// not), by stage; empty for none. The races counted (`+0xE4`) are those
+    /// of [`Self::won`] but [`Self::reputation_uncounted`].
     pub reputation: Vec<f32>,
+    /// The first wins that called no reputation, by authored stage: the
+    /// crib's World Map's (`+0xD27`, `0x541420`), which `+0xE4` does not
+    /// count; empty for none.
+    pub reputation_uncounted: Vec<u32>,
     /// The sponsor signed at each stage (N37, N21: the stage block's `+0xE8`),
     /// the sponsor's name hash by stage, 0 for none; empty for none.
     pub sponsors: Vec<u32>,
@@ -441,6 +445,11 @@ pub struct SaveGame {
     /// The cash pickups collected (N77, O8: the career's flags at `+0x8768`
     /// that `0x528370` sets), by flag index.
     pub pickups: Vec<u8>,
+    /// The World Map's legend categories crossed out of the maps, in order
+    /// (item 71: the career's 16 bytes at `+0x8869`, one a key type, 0 for
+    /// one left out; `world_map::category_hidden`); empty for none, as a new
+    /// career has it (`0x5329F3`).
+    pub map_hidden: Vec<u8>,
     /// The retained messages (N14, `sms_manager`): the career wire's `0x1409`
     /// bytes, 256 rows of 20 bytes and the count, pending and notification
     /// words; empty for none. The file keeps only the rows in use.
@@ -495,6 +504,25 @@ pub struct SaveGame {
     /// refuses is counted and left `None`.
     pub name: Option<String>,
 }
+
+/// The World Map's legend categories (`world_map::CATEGORY`) as the file
+/// names them (`map_hidden=`).
+pub const MAP_CATEGORIES: [&str; 14] = [
+    "circuit",
+    "drag",
+    "street_x",
+    "drift",
+    "sprint",
+    "url",
+    "suv",
+    "graphics_shop",
+    "body_shop",
+    "performance_shop",
+    "car_lot",
+    "car_specialties",
+    "garage",
+    "special_events",
+];
 
 /// The career's garage slots (`0x516480`: five, `CAREER_SLOT_0` to `_4`).
 pub const GARAGE_SLOTS: usize = 5;
@@ -976,6 +1004,16 @@ pub fn write_with(save: &SaveGame, names: Option<&Names>) -> String {
                 .join(",")
         ));
     }
+    if save.reputation_uncounted.iter().any(|&races| races != 0) {
+        out.push_str(&format!(
+            "reputation_uncounted={}\n",
+            save.reputation_uncounted
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
     if save.outruns.iter().any(|&won| won != 0) {
         out.push_str(&format!(
             "outruns={}\n",
@@ -1021,6 +1059,16 @@ pub fn write_with(save: &SaveGame, names: Option<&Names>) -> String {
             save.pickups
                 .iter()
                 .map(|flag| format!("{flag:02X}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    if !save.map_hidden.is_empty() {
+        out.push_str(&format!(
+            "map_hidden={}\n",
+            save.map_hidden
+                .iter()
+                .filter_map(|&category| MAP_CATEGORIES.get(usize::from(category)).copied())
                 .collect::<Vec<_>>()
                 .join(",")
         ));
@@ -1384,6 +1432,15 @@ pub fn parse_checked(text: &str) -> (SaveGame, Vec<Problem>) {
                 save.reputation = totals.clone();
             }
             totals.is_some()
+        } else if key == "reputation_uncounted" {
+            let races = value
+                .split(',')
+                .map(|races| races.trim().parse::<u32>().ok())
+                .collect::<Option<Vec<u32>>>();
+            if let Some(races) = &races {
+                save.reputation_uncounted = races.clone();
+            }
+            races.is_some()
         } else if key == "outruns" {
             let won = value
                 .split(',')
@@ -1432,6 +1489,24 @@ pub fn parse_checked(text: &str) -> (SaveGame, Vec<Problem>) {
                 }
             }
             flags.is_some()
+        } else if key == "map_hidden" {
+            let hidden = value
+                .split(',')
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .map(|word| {
+                    MAP_CATEGORIES
+                        .iter()
+                        .position(|each| each.eq_ignore_ascii_case(word))
+                        .map(|at| at as u8)
+                })
+                .collect::<Option<Vec<u8>>>();
+            if let Some(hidden) = &hidden {
+                save.map_hidden.extend(hidden);
+                save.map_hidden.sort_unstable();
+                save.map_hidden.dedup();
+            }
+            hidden.is_some()
         } else if key == "shops_found" {
             let found = hash_list(value);
             if let Some(found) = &found {
@@ -1967,7 +2042,7 @@ fn car_field_known(field: &str) -> bool {
 }
 
 /// The keys of the file's own lines, whatever their values.
-const TOP_KEYS: [&str; 31] = [
+const TOP_KEYS: [&str; 33] = [
     "version",
     "name",
     "current",
@@ -1980,12 +2055,14 @@ const TOP_KEYS: [&str; 31] = [
     "listed",
     "registered",
     "reputation",
+    "reputation_uncounted",
     "outruns",
     "sponsors",
     "shops_seen",
     "shops_found",
     "tournament",
     "pickups",
+    "map_hidden",
     "messages",
     "message",
     "messages_pending",
@@ -2489,6 +2566,25 @@ mod tests {
         assert_eq!(back.pickups, save.pickups);
     }
 
+    /// The legend's categories left out survive the file by name, in any
+    /// order typed; none is no line, and an unknown one refuses it.
+    #[test]
+    fn the_maps_filter_round_trips() {
+        let save = SaveGame {
+            map_hidden: vec![0, 13],
+            ..SaveGame::default()
+        };
+        let text = write(&save);
+        assert!(text.contains("map_hidden=circuit,special_events"), "{text}");
+        let (back, refused) = parse(&text);
+        assert_eq!((back.map_hidden, refused), (vec![0, 13], 0));
+        assert!(!write(&SaveGame::default()).contains("map_hidden"));
+        let (typed, refused) = parse("version=2\nmap_hidden=Garage, drag,garage\n");
+        assert_eq!((typed.map_hidden, refused), (vec![1, 12], 0));
+        let (wrong, refused) = parse("version=2\nmap_hidden=drag,shops\n");
+        assert_eq!((wrong.map_hidden, refused), (Vec::new(), 1));
+    }
+
     /// The races entered (`+0x872C`) survive the file; a save from before
     /// the line counts its races won, and each engage one more from there
     /// (`0x541160`); a value that is not a count is refused.
@@ -2770,6 +2866,7 @@ car.240SX.custom=400:00000001
     fn option(label: &str, hash: u32) -> BodyOption {
         BodyOption {
             label: label.to_string(),
+            label_hash: None,
             hash,
             level: u8::from(label != "STOCK"),
             pieces: Vec::new(),

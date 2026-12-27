@@ -324,6 +324,18 @@ pub struct PathCar {
     pub speed: f32,
 }
 
+/// `v`'s length (its `hypot`) against `limit`: told by the squares where they
+/// are not within a part in 10^9 of each other, far more than either is out
+/// by (ours, item 62: fifty paths of twenty nodes in a step).
+fn length_to(v: [f64; 2], limit: f64) -> Option<std::cmp::Ordering> {
+    let (squared, limit_squared) = (v[0] * v[0] + v[1] * v[1], limit * limit);
+    if (squared - limit_squared).abs() > limit_squared * 1.0e-9 {
+        squared.partial_cmp(&limit_squared)
+    } else {
+        v[0].hypot(v[1]).partial_cmp(&limit)
+    }
+}
+
 /// A node offered to the path (`0x415B70`): a first one at least
 /// `APPEND_MIN` from the car and ahead of it (by the velocity, or the body
 /// under 1 m/s), or far enough behind; a later one `APPEND_MIN` from the
@@ -366,16 +378,15 @@ pub fn path_append(
             *first_flag = false;
         } else {
             let last = nodes[count - 1];
-            let d = (c(point[0]) - c(last[0])).hypot(c(point[1]) - c(last[1]));
-            accepted = d >= c(t::APPEND_MIN);
+            let delta = [c(point[0]) - c(last[0]), c(point[1]) - c(last[1])];
+            accepted = length_to(delta, c(t::APPEND_MIN)).is_some_and(std::cmp::Ordering::is_ge);
+            let close = length_to(delta, c(t::APPEND_BACK)).is_some_and(std::cmp::Ordering::is_lt);
             let previous = if count >= 2 {
                 Some(nodes[count - 2])
             } else {
                 car.map(|car| car.position)
             };
-            if let (true, true, true, Some(previous)) =
-                (accepted, turn_check, d < c(t::APPEND_BACK), previous)
-            {
+            if let (true, true, true, Some(previous)) = (accepted, turn_check, close, previous) {
                 let incoming = [
                     f32w(c(last[0]) - c(previous[0])),
                     f32w(c(last[1]) - c(previous[1])),

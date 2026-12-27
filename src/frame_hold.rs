@@ -29,7 +29,13 @@
 //! ([`Thing::CarCube`], timed: the car falls back to its reflection per
 //! vertex, still shining); the reflections (the road's and a shop's floor,
 //! and the car's per vertex with them); the car's shadow. What costs the most
-//! and is missed the least first; back in the reverse order.
+//! and is missed the least first; back in the reverse order. The Horizon Fog
+//! (item 215, [`Thing::HorizonFog`]) goes between the reflections and the
+//! shadow: one blended draw over the sky, cheaper than they are and in view
+//! wherever the sky is. The Light Trails (item 215, [`Thing::LightTrails`])
+//! go right after the smoke: the coronas are then drawn on the frame
+//! itself, as with the row off. Both are offered only while they are drawn
+//! ([`FrameHold::offer`]) and weighed by a trial, their cost the GPU's.
 //!
 //! **The race intros' crowd first** ([`Thing::Crowd`], a design ruling
 //! of 2026-11-09, fluid frames over the scene: run 0244's two actors cost
@@ -113,10 +119,14 @@ pub enum Thing {
     Crowd,
     /// The car's live cube (`car_envmap`): the car reflects per vertex.
     CarCube,
+    /// The city's glow in the sky (`horizon_fog`).
+    HorizonFog,
+    /// The coronas' trails (`light_trails`): drawn on the frame instead.
+    LightTrails,
 }
 
 /// The things, by [`Thing::index`].
-const THINGS: usize = 5;
+const THINGS: usize = 7;
 
 impl Thing {
     fn index(self) -> usize {
@@ -130,6 +140,8 @@ impl Thing {
             Thing::Shadow => "shadow",
             Thing::Crowd => "crowd",
             Thing::CarCube => "car cube",
+            Thing::HorizonFog => "horizon fog",
+            Thing::LightTrails => "light trails",
         }
     }
 }
@@ -148,6 +160,11 @@ pub struct FrameHold {
     shadow_shed: bool,
     crowd_shed: bool,
     cube_shed: bool,
+    fog_shed: bool,
+    trails_shed: bool,
+    /// Which of the things drawn only in places are wanted now
+    /// ([`FrameHold::offer`]).
+    offered: [bool; THINGS],
     /// What was shed and kept, in order, for the restores' reverse.
     kept: Vec<Thing>,
     trial: Option<Trial>,
@@ -176,6 +193,9 @@ impl Default for FrameHold {
             shadow_shed: false,
             crowd_shed: false,
             cube_shed: false,
+            fog_shed: false,
+            trails_shed: false,
+            offered: [false; THINGS],
             kept: Vec::new(),
             trial: None,
             futile: [0.0; THINGS],
@@ -200,6 +220,8 @@ impl FrameHold {
             + u8::from(self.shadow_shed)
             + u8::from(self.crowd_shed)
             + u8::from(self.cube_shed)
+            + u8::from(self.fog_shed)
+            + u8::from(self.trails_shed)
     }
 
     /// What the last change was.
@@ -257,6 +279,39 @@ impl FrameHold {
         !self.crowd_shed
     }
 
+    /// Whether the city's glow in the sky is.
+    pub fn horizon_fog(&self) -> bool {
+        !self.fog_shed
+    }
+
+    /// Whether the coronas leave trails.
+    pub fn light_trails(&self) -> bool {
+        !self.trails_shed
+    }
+
+    /// Whether a thing drawn only in places would be drawn now if nothing
+    /// were shed: with it not, shedding it saves nothing, so it is not
+    /// offered, and if it was shed it is given back at once.
+    pub fn offer(&mut self, thing: Thing, wanted: bool) {
+        self.offered[thing.index()] = wanted;
+        let shed = match thing {
+            Thing::HorizonFog => self.fog_shed,
+            Thing::LightTrails => self.trails_shed,
+            _ => false,
+        };
+        if wanted || !shed {
+            return;
+        }
+        self.set(thing, false);
+        self.kept.retain(|&kept| kept != thing);
+        if self.trial.is_some_and(|trial| trial.thing == thing) {
+            self.trial = None;
+            self.low = 0.0;
+            self.high = 0.0;
+        }
+        self.say(format!("{} back: not drawn here", thing.name()));
+    }
+
     /// A thing's own milliseconds a frame while it is drawn, smoothed by the
     /// caller; `None` where it is not timed, and its trial weighs it.
     pub fn set_own_cost(&mut self, thing: Thing, ms: Option<f32>) {
@@ -294,14 +349,16 @@ impl FrameHold {
     }
 
     /// The next thing to shed: an intro's crowd while it draws, the smoke's
-    /// steps, then the reflections, then the shadow, each unless shed
-    /// already or left alone.
+    /// steps, the coronas' trails, then the reflections, the sky's glow and
+    /// the shadow, each unless shed already or left alone.
     fn next(&self) -> Option<Thing> {
         [
             Thing::Crowd,
             Thing::Smoke,
+            Thing::LightTrails,
             Thing::CarCube,
             Thing::Reflections,
+            Thing::HorizonFog,
             Thing::Shadow,
         ]
         .into_iter()
@@ -311,6 +368,8 @@ impl FrameHold {
             Thing::Smoke => self.smoke < SMOKE_STEPS,
             Thing::CarCube => !self.cube_shed && self.own[Thing::CarCube.index()].is_some(),
             Thing::Reflections => !self.reflections_shed,
+            Thing::HorizonFog => !self.fog_shed && self.offered[Thing::HorizonFog.index()],
+            Thing::LightTrails => !self.trails_shed && self.offered[Thing::LightTrails.index()],
             Thing::Shadow => !self.shadow_shed,
         })
     }
@@ -323,6 +382,8 @@ impl FrameHold {
             (Thing::Shadow, shed) => self.shadow_shed = shed,
             (Thing::CarCube, shed) => self.cube_shed = shed,
             (Thing::Crowd, shed) => self.crowd_shed = shed,
+            (Thing::HorizonFog, shed) => self.fog_shed = shed,
+            (Thing::LightTrails, shed) => self.trails_shed = shed,
         }
     }
 
@@ -626,6 +687,48 @@ mod tests {
         let mut hold = FrameHold::default();
         hold.smoke = SMOKE_STEPS;
         assert_eq!(hold.next(), Some(Thing::Reflections));
+    }
+
+    /// The sky's glow goes after the reflections and before the shadow, only
+    /// where it is drawn, and comes back at once where it is not, on trial
+    /// or kept.
+    #[test]
+    fn the_skys_glow_goes_only_where_it_is_drawn() {
+        let mut hold = FrameHold::default();
+        hold.smoke = SMOKE_STEPS;
+        hold.set(Thing::Reflections, true);
+        assert_eq!(hold.next(), Some(Thing::Shadow));
+        hold.offer(Thing::HorizonFog, true);
+        assert_eq!(hold.next(), Some(Thing::HorizonFog));
+        for _ in 0..90 {
+            hold.step(50.0, 0.02, true);
+        }
+        assert!(!hold.horizon_fog() && hold.on_trial(), "{}", hold.note());
+        assert_eq!(hold.level(), SMOKE_STEPS + 2);
+        hold.offer(Thing::HorizonFog, false);
+        assert!(hold.horizon_fog() && !hold.on_trial());
+        assert_eq!(hold.next(), Some(Thing::Shadow));
+        // Kept, and given back out of the restores' order.
+        hold.offer(Thing::HorizonFog, true);
+        hold.set(Thing::HorizonFog, true);
+        hold.kept = vec![Thing::Reflections, Thing::HorizonFog];
+        hold.offer(Thing::HorizonFog, true);
+        assert!(!hold.horizon_fog());
+        hold.offer(Thing::HorizonFog, false);
+        assert!(hold.horizon_fog());
+        assert_eq!(hold.kept, [Thing::Reflections]);
+        // The coronas' trails: right after the smoke, while they are drawn.
+        let mut hold = FrameHold::default();
+        hold.set_own_cost(Thing::CarCube, Some(1.5));
+        hold.offer(Thing::LightTrails, true);
+        assert_eq!(hold.next(), Some(Thing::Smoke));
+        hold.smoke = SMOKE_STEPS;
+        assert_eq!(hold.next(), Some(Thing::LightTrails));
+        hold.set(Thing::LightTrails, true);
+        assert!(!hold.light_trails() && hold.next() == Some(Thing::CarCube));
+        assert_eq!(hold.level(), SMOKE_STEPS + 1);
+        hold.offer(Thing::LightTrails, false);
+        assert!(hold.light_trails());
     }
 
     /// An intro's crowd goes first while it draws and pays, comes back the

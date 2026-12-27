@@ -57,13 +57,46 @@ pub const LOBBY_SILENCE_MS: f64 = 50_000.0;
 /// KEEPALIVE every second (`0x7A0E48`). The stage 0 session is a game
 /// session: its default.
 pub const PEER_SILENCE_MS: f64 = 20_000.0;
+/// In the lobby and a room a silent peer goes sooner, so a console gone
+/// does not hold a seat (ours, the Author's 10 s; a join's timeout is the
+/// same, `net_session::JOIN_TIMEOUT_MS`).
+pub const ROOM_SILENCE_MS: f64 = 10_000.0;
+/// A console starting itself again for a race's load, or for the room
+/// after one, is silent 10 to 25 s: what either side waits then, and how
+/// long the console back first keeps asking (ours: the original keeps one
+/// process through the load).
+pub const RELAUNCH_SILENCE_MS: f64 = 30_000.0;
 /// A joiner's CLOCKSYNC while connected (`net_clock`'s cadence).
 pub const CLOCK_EVERY_MS: f64 = 1000.0;
 /// CONNECTs per second from one address, and their burst.
 const CONNECT_RATE: f64 = 4.0;
 const CONNECT_BURST: f64 = 8.0;
+/// A held slot's port: nothing comes from it, nothing goes to it. Its
+/// address stays, so its seat still counts as that address's
+/// ([`MAX_PER_ADDRESS`]).
+const NO_PORT: u16 = 0;
 /// Addresses the rate limit remembers.
 const RATE_ENTRIES: usize = 256;
+/// Joiners from one address at most: consoles behind one router share
+/// theirs, a game's five joiners at the most, each with two seats while it
+/// starts itself again, until its REJOIN. This machine's own (a test's) are
+/// not counted.
+const MAX_PER_ADDRESS: usize = 2 * (MAX_SLOTS - 1);
+/// Servers the list holds at most.
+const MAX_LISTED: usize = 64;
+/// A joiner's CARSPAM is taken stamped this far past the server's clock at
+/// most. The receivers refuse one past theirs + 0.4 s (`0x7A56B8`); taken
+/// here it would be its slot's newest, and every later car of that driver
+/// stale (ours).
+const STAMP_AHEAD_MS: f64 = 1000.0;
+/// What the server hears of one joiner, a second, and its burst: messages
+/// of any kind (a player sends about 70), and reliable ones delivered (a
+/// player a few, its car's description four). Past it the joiner's
+/// datagrams are dropped as though lost, so it resends them (ours).
+const HEARD_RATE: f64 = 1000.0;
+const HEARD_BURST: f64 = 2000.0;
+const ASKED_RATE: f64 = 20.0;
+const ASKED_BURST: f64 = 128.0;
 /// A cookie is good for its 10 s and the next.
 const COOKIE_MS: f64 = 10_000.0;
 
@@ -179,6 +212,37 @@ pub fn parse_address(text: &str) -> Option<Typed> {
     hostname.then(|| Typed::Name(host.to_string(), port))
 }
 
+/// An address as the run log has it, a file its player may hand on: one of
+/// the player's own network whole, a public one without its last two
+/// numbers (ours).
+pub fn logged(address: SocketAddrV4) -> String {
+    let ip = address.ip();
+    if ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+        return address.to_string();
+    }
+    let [a, b, ..] = ip.octets();
+    format!("{a}.{b}.x.x:{}", address.port())
+}
+
+/// The same of what was typed in the server name box: a server's name, or
+/// an address, a mistyped one too.
+pub fn logged_typed(text: &str) -> String {
+    match parse_address(text) {
+        Some(Typed::Address(to)) => logged(to),
+        Some(Typed::Name(..)) => "a host's name".to_string(),
+        None => {
+            let dotted = text
+                .split(|c: char| !c.is_ascii_digit() && c != '.')
+                .any(|part| part.split('.').filter(|n| !n.is_empty()).count() >= 4);
+            if dotted {
+                "an address not read".to_string()
+            } else {
+                format!("\"{text}\"")
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The finder: the server list's broadcast.
 
@@ -235,7 +299,7 @@ impl Finder {
         let Some(Find::Advert(a)) = net_wire::decode_find(bytes) else {
             return;
         };
-        if a.nonce != self.nonce {
+        if a.nonce != self.nonce || a.port == 0 {
             return;
         }
         let addr = SocketAddrV4::new(*from.ip(), a.port);
@@ -248,8 +312,10 @@ impl Finder {
             proto: a.proto,
             seen_ms: now_ms,
         };
+        let full = self.servers.len() >= MAX_LISTED;
         match self.servers.iter_mut().find(|s| s.addr == addr) {
             Some(known) => *known = listed,
+            None if full => {}
             None => self.servers.push(listed),
         }
     }
@@ -264,9 +330,48 @@ impl Finder {
 // ---------------------------------------------------------------------------
 // The LAN server.
 
+/// What the other side may still say now ([`HEARD_RATE`], [`ASKED_RATE`]).
+struct Budget {
+    heard: f64,
+    asked: f64,
+    at_ms: f64,
+}
+
+impl Budget {
+    fn new(now_ms: f64) -> Self {
+        Budget {
+            heard: HEARD_BURST,
+            asked: ASKED_BURST,
+            at_ms: now_ms,
+        }
+    }
+
+    fn open(&mut self, now_ms: f64) -> bool {
+        let seconds = ((now_ms - self.at_ms) / 1000.0).max(0.0);
+        self.at_ms = now_ms;
+        self.heard = (self.heard + seconds * HEARD_RATE).min(HEARD_BURST);
+        self.asked = (self.asked + seconds * ASKED_RATE).min(ASKED_BURST);
+        self.heard >= 1.0 && self.asked >= 1.0
+    }
+
+    /// A datagram's messages, one at the least, and the unreliable ones.
+    fn cost(messages: &[Framed]) -> (usize, usize) {
+        let unreliable = messages.iter().filter(|f| f.reliable.is_none()).count();
+        (messages.len().max(1), unreliable)
+    }
+
+    /// A datagram heard: the reliable messages it `delivered` (its own, or
+    /// ones its own let go) asked, the rest only heard.
+    fn spend(&mut self, heard: usize, delivered: usize, unreliable: usize) {
+        self.heard -= heard as f64;
+        self.asked -= delivered.saturating_sub(unreliable) as f64;
+    }
+}
+
 struct Peer {
     addr: SocketAddrV4,
     link: Link,
+    budget: Budget,
     name: String,
     nonce: u32,
     /// The newest CARSPAM's sim time heard from this slot (`+0x26C`).
@@ -275,6 +380,9 @@ struct Peer {
     driver: u8,
     /// The peers its cars go to, a bit a slot.
     relay: u32,
+    /// Its own silence allowed ([`Server::set_silence`]), else the
+    /// server's.
+    silence_ms: Option<f64>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -284,6 +392,8 @@ pub struct ServerStats {
     pub limited: u64,
     pub refused: u64,
     pub forged: u64,
+    /// Datagrams of a joiner past its budget.
+    pub flooded: u64,
 }
 
 pub struct Server {
@@ -318,6 +428,11 @@ pub struct Server {
 }
 
 impl Server {
+    /// Whether every peer has all the server sent it.
+    pub fn settled(&self) -> bool {
+        self.peers.iter().flatten().all(|p| p.link.unacked() == 0)
+    }
+
     /// `secret`: 16 unpredictable bytes from the caller.
     pub fn new(me: Identity, name: &str, port: u16, secret: [u8; 16]) -> Self {
         Server {
@@ -404,6 +519,15 @@ impl Server {
         }
     }
 
+    /// How long a joiner may be silent before it is dropped: what it is
+    /// doing decides (`net_session`: the room, a race, a console starting
+    /// itself again).
+    pub fn set_silence(&mut self, slot: u8, ms: f64) {
+        if let Some(Some(peer)) = self.peers.get_mut(slot as usize) {
+            peer.silence_ms = Some(ms);
+        }
+    }
+
     /// A message to a joiner, reliable or not; false when there is no such
     /// joiner or its reliable queue is full (it is dropped at the next
     /// poll).
@@ -425,6 +549,15 @@ impl Server {
             .get(slot as usize)
             .and_then(|p| p.as_ref())
             .map(|p| p.name.as_str())
+    }
+
+    /// A joiner's session key, which the server and it alone know: what it
+    /// proves itself with after its console starts again (`Rejoin`).
+    pub fn key(&self, slot: u8) -> Option<u32> {
+        self.peers
+            .get(slot as usize)
+            .and_then(|p| p.as_ref())
+            .map(|p| p.link.key)
     }
 
     /// A joiner's smoothed round trip, ms.
@@ -513,11 +646,32 @@ impl Server {
     /// A datagram on the server's port. Answers to a CONNECT go out at
     /// once; everything else at the next poll.
     pub fn on_datagram(&mut self, from: SocketAddrV4, bytes: &[u8], now_ms: f64) -> Vec<Outgoing> {
+        let key = net_wire::peek_key(bytes).filter(|_| from.port() != NO_PORT);
+        let Some(key) = key else {
+            self.stats.bad += 1;
+            return Vec::new();
+        };
+        // A joiner is its address and its key: anyone else's datagram, and
+        // a joiner's past its budget, goes unread.
+        let slot = self.peers.iter().position(|p| {
+            p.as_ref()
+                .is_some_and(|p| p.addr == from && p.link.key == key)
+        });
+        if key != 0 {
+            let Some(peer) = slot.and_then(|slot| self.peers[slot].as_mut()) else {
+                self.stats.forged += 1;
+                return Vec::new();
+            };
+            if !peer.budget.open(now_ms) {
+                self.stats.flooded += 1;
+                return Vec::new();
+            }
+        }
         let Some((header, messages)) = net_wire::decode_packet(bytes) else {
             self.stats.bad += 1;
             return Vec::new();
         };
-        if header.key == 0 {
+        let Some(slot) = slot else {
             let [Framed {
                 message: Message::Connect(c),
                 ..
@@ -527,21 +681,11 @@ impl Server {
                 return Vec::new();
             };
             return self.on_connect(from, bytes.len(), c.clone(), now_ms);
-        }
-        let Some(slot) = self
-            .peers
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.addr == from))
-        else {
-            self.stats.forged += 1;
-            return Vec::new();
         };
         let peer = self.peers[slot].as_mut().unwrap();
-        if peer.link.key != header.key {
-            self.stats.forged += 1;
-            return Vec::new();
-        }
+        let (heard, unreliable) = Budget::cost(&messages);
         let delivered = peer.link.receive(&header, messages, now_ms);
+        peer.budget.spend(heard, delivered.len(), unreliable);
         for message in delivered {
             match message {
                 Message::ClockSync { client_ms, .. } => {
@@ -557,6 +701,7 @@ impl Server {
                     let header = spam.header();
                     let peer = self.peers[slot].as_mut().unwrap();
                     if header.driver != peer.driver
+                        || f64::from(header.sim_time) * 1000.0 > now_ms + STAMP_AHEAD_MS
                         || peer.newest_car.is_some_and(|t| header.sim_time <= t)
                     {
                         continue;
@@ -649,20 +794,33 @@ impl Server {
             return vec![self.answer(from, refuse(Refusal::Started))];
         }
         let free = (1..MAX_PEERS).find(|&s| self.peers[s].is_none());
-        let (Some(slot), true) = (free, self.players() < self.max_players.min(MAX_PEERS)) else {
+        let theirs = self
+            .peers
+            .iter()
+            .flatten()
+            .filter(|p| p.addr.ip() == from.ip() && !from.ip().is_loopback())
+            .count();
+        let room = self.players() < self.max_players.min(MAX_PEERS) && theirs < MAX_PER_ADDRESS;
+        let (Some(slot), true) = (free, room) else {
             self.stats.refused += 1;
             return vec![self.answer(from, refuse(Refusal::Full))];
         };
-        // A slot left by someone else at this address is theirs no more.
+        // A slot left by someone else at this address is theirs no more;
+        // one whose console may be starting itself again is held, silent,
+        // for its REJOIN (`net_session`; the same port taken twice).
         if let Some(old) = self
             .peers
             .iter()
             .position(|p| p.as_ref().is_some_and(|p| p.addr == from))
         {
-            self.drop_peer(old, Leave::Quit);
+            let peer = self.peers[old].as_mut().unwrap();
+            if peer.silence_ms.is_some_and(|ms| ms >= RELAUNCH_SILENCE_MS) {
+                peer.addr.set_port(NO_PORT);
+            } else {
+                self.drop_peer(old, Leave::Quit);
+            }
         }
-        self.keys_made += 1;
-        let key = (net_wire::siphash24(&self.secret, &self.keys_made.to_le_bytes()) as u32) | 1;
+        let key = self.new_key(from, c.nonce, now_ms);
         let mut link = Link::new(key, 0, now_ms);
         let name = net_wire::wire_name(&c.name, PLAYER_NAME_LEN);
         let _ = link.send_reliable(Message::Welcome {
@@ -677,9 +835,11 @@ impl Server {
             link,
             name: name.clone(),
             nonce: c.nonce,
+            budget: Budget::new(now_ms),
             newest_car: None,
             driver: slot.min(MAX_SLOTS - 1) as u8,
             relay: u32::MAX,
+            silence_ms: None,
         });
         self.events.push(Event::Joined {
             slot: slot as u8,
@@ -687,6 +847,20 @@ impl Server {
         });
         self.send_room();
         Vec::new()
+    }
+
+    /// A joiner's key. The secret alone does not make it new: a hosting
+    /// console keeps its secret across its start for a race
+    /// (`net_session::Carry`) while the count begins again.
+    fn new_key(&mut self, from: SocketAddrV4, nonce: u32, now_ms: f64) -> u32 {
+        self.keys_made += 1;
+        let mut data = [0u8; 26];
+        data[..8].copy_from_slice(&self.keys_made.to_le_bytes());
+        data[8..16].copy_from_slice(&now_ms.to_le_bytes());
+        data[16..20].copy_from_slice(&nonce.to_le_bytes());
+        data[20..24].copy_from_slice(&from.ip().octets());
+        data[24..].copy_from_slice(&from.port().to_le_bytes());
+        (net_wire::siphash24(&self.secret, &data) as u32) | 1
     }
 
     fn send_room(&mut self) {
@@ -730,7 +904,9 @@ impl Server {
     pub fn poll(&mut self, now_ms: f64) -> Vec<Outgoing> {
         for slot in 1..MAX_PEERS {
             let gone = match &self.peers[slot] {
-                Some(p) if p.link.silent_ms(now_ms) > self.silence_ms => Some(Leave::Silent),
+                Some(p) if p.link.silent_ms(now_ms) > p.silence_ms.unwrap_or(self.silence_ms) => {
+                    Some(Leave::Silent)
+                }
                 Some(p) if p.link.unacked() >= crate::net_link::MAX_RELIABLE => Some(Leave::Stuck),
                 _ => None,
             };
@@ -775,6 +951,7 @@ impl Server {
         self.peers
             .iter_mut()
             .flatten()
+            .filter(|p| p.addr.port() != NO_PORT)
             .filter_map(|p| {
                 p.link
                     .poll(now_ms)
@@ -823,6 +1000,9 @@ pub struct Client {
     link: Option<Link>,
     pub state: ClientState,
     pub silence_ms: f64,
+    /// How long it asks before giving up, [`CONNECT_GIVE_UP_MS`]; a
+    /// console back before its host keeps asking [`RELAUNCH_SILENCE_MS`].
+    pub give_up_ms: f64,
     pub server_name: String,
     /// The server's build and data, from its refusal.
     pub server_runs: Option<(u32, u32)>,
@@ -831,10 +1011,18 @@ pub struct Client {
     own_spam: Option<RawSpam>,
     /// The newest sim time heard by driver number.
     newest_car: [Option<f32>; MAX_SLOTS],
+    /// What the server may still say: a joiner reads it at the pace the
+    /// server reads a joiner, a server's own being well under it.
+    budget: Budget,
     events: Vec<Event>,
 }
 
 impl Client {
+    /// Whether the server has all this client sent it.
+    pub fn settled(&self) -> bool {
+        self.link.as_ref().is_none_or(|link| link.unacked() == 0)
+    }
+
     /// `nonce`: unpredictable, nonzero, from the caller.
     pub fn new(me: Identity, server: SocketAddrV4, nonce: u32, now_ms: f64) -> Self {
         Client {
@@ -848,11 +1036,13 @@ impl Client {
             link: None,
             state: ClientState::Connecting,
             silence_ms: PEER_SILENCE_MS,
+            give_up_ms: CONNECT_GIVE_UP_MS,
             server_name: String::new(),
             server_runs: None,
             own_car: None,
             own_spam: None,
             newest_car: [None; MAX_SLOTS],
+            budget: Budget::new(now_ms),
             events: Vec::new(),
         }
     }
@@ -882,6 +1072,11 @@ impl Client {
         if let ClientState::Connected { .. } = self.state {
             self.own_spam = Some(spam);
         }
+    }
+
+    /// This joiner's session key, once connected ([`Server::key`]).
+    pub fn key(&self) -> Option<u32> {
+        self.link.as_ref().map(|l| l.key)
     }
 
     /// A message to the server, reliable or not; false when not connected
@@ -933,6 +1128,9 @@ impl Client {
                 ClientState::Refused(_) | ClientState::Lost | ClientState::Closed
             )
         {
+            return Vec::new();
+        }
+        if !self.budget.open(now_ms) {
             return Vec::new();
         }
         let Some((header, messages)) = net_wire::decode_packet(bytes) else {
@@ -992,7 +1190,10 @@ impl Client {
         if link.key != header.key {
             return Vec::new();
         }
-        for message in link.receive(&header, messages, now_ms) {
+        let (heard, unreliable) = Budget::cost(&messages);
+        let delivered = link.receive(&header, messages, now_ms);
+        self.budget.spend(heard, delivered.len(), unreliable);
+        for message in delivered {
             match message {
                 Message::Room(members) => self.events.push(Event::Room(members)),
                 Message::ClientLeft { slot, reason } => {
@@ -1041,7 +1242,7 @@ impl Client {
     pub fn poll(&mut self, now_ms: f64) -> Vec<Outgoing> {
         match self.state {
             ClientState::Connecting => {
-                if now_ms - self.started_ms > CONNECT_GIVE_UP_MS {
+                if now_ms - self.started_ms > self.give_up_ms {
                     self.state = ClientState::Lost;
                     self.events.push(Event::Lost);
                     return Vec::new();
@@ -1604,5 +1805,242 @@ mod tests {
         }
         assert_eq!(client.state, ClientState::Lost);
         assert_eq!(sent, 21);
+    }
+
+    /// The run log has no public address whole, typed right or wrong.
+    #[test]
+    fn a_public_address_is_logged_in_part() {
+        assert_eq!(logged(addr(5, 9900)), "192.168.1.5:9900");
+        assert_eq!(
+            logged_typed("127.0.0.1:39901"),
+            "127.0.0.1:39901".to_string()
+        );
+        assert_eq!(logged_typed("81.2.3.4:9950"), "81.2.x.x:9950");
+        assert_eq!(logged_typed("81.2.3.4"), "81.2.x.x:9900");
+        assert_eq!(logged_typed("81.2.3.4:99x"), "an address not read");
+        assert_eq!(logged_typed("my.ddns.net:9900"), "a host's name");
+        assert_eq!(logged_typed("Bayview 2"), "\"Bayview 2\"");
+    }
+
+    /// A server with one joiner in it, and that joiner's key.
+    fn joined(nonce: u32, secret: [u8; 16], now: f64) -> (Server, Client, SocketAddrV4) {
+        let mut server = Server::new(me("Host"), "Garage", SERVER_PORT, secret);
+        let (at, host) = (addr(50, 50_000), addr(10, SERVER_PORT));
+        let mut client = Client::new(me("A"), host, nonce, now);
+        for step in 0..10 {
+            let now = now + f64::from(step) * 300.0;
+            for o in client.poll(now) {
+                for back in server.on_datagram(at, &o.bytes, now) {
+                    for o in client.on_datagram(host, &back.bytes, now) {
+                        server.on_datagram(at, &o.bytes, now);
+                    }
+                }
+            }
+            for o in server.poll(now) {
+                client.on_datagram(host, &o.bytes, now);
+            }
+        }
+        assert_eq!(client.state, ClientState::Connected { slot: 1 });
+        (server, client, at)
+    }
+
+    /// A datagram of a joiner's own making.
+    fn made(client: &Client, seq: u16, messages: &[Framed]) -> Vec<u8> {
+        let header = Header {
+            key: client.link.as_ref().unwrap().key,
+            slot: 1,
+            seq,
+            ..Header::default()
+        };
+        net_wire::encode_packet(&header, messages, 0)
+    }
+
+    /// A CARSPAM stamped far ahead is refused: taken, it would be the
+    /// newest for ever, and its driver number's cars all stale after it.
+    #[test]
+    fn a_stamp_far_ahead_does_not_lock_its_driver_out() {
+        let (mut server, client, at) = joined(5, [7; 16], 0.0);
+        server.set_route(1, 1, u32::MAX);
+        server.take_events();
+        let stamped = |sim_time: f32| {
+            let mut spam = car(1, 0, 1.0).to_spam(0.0);
+            spam.sim_time = sim_time;
+            [Framed {
+                reliable: None,
+                message: Message::CarSpam(RawSpam::encode(&spam, false).unwrap()),
+            }]
+        };
+        server.on_datagram(at, &made(&client, 500, &stamped(f32::MAX)), 5000.0);
+        server.on_datagram(at, &made(&client, 501, &stamped(4.9)), 5000.0);
+        let cars: Vec<f32> = server
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Car { spam, .. } => Some(spam.header().sim_time),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cars, vec![4.9]);
+    }
+
+    /// The server list holds so many servers, whatever answers its query,
+    /// and none at port 0.
+    #[test]
+    fn the_server_list_is_bounded() {
+        let mut finder = Finder::new(77);
+        for port in 0..5000u16 {
+            let advert = net_wire::encode_find(&Find::Advert(Advert {
+                proto: PROTO,
+                nonce: 77,
+                build: 91,
+                port,
+                players: 1,
+                games: 0,
+                name: "X".into(),
+            }));
+            finder.on_advert(addr(9, 9999), &advert, 1.0);
+        }
+        let servers = finder.servers(2.0);
+        assert!(servers.len() <= 64, "{}", servers.len());
+        assert!(servers.iter().all(|s| s.addr.port() != 0));
+    }
+
+    /// The hosting console's secret outlives its start for a race
+    /// (`net_session::Carry`): the keys it gives after are still new.
+    #[test]
+    fn a_server_started_again_gives_new_keys() {
+        let key = |c: &Client| c.link.as_ref().unwrap().key;
+        let first = joined(5, [7; 16], 0.0);
+        let again = joined(6, [7; 16], 0.0);
+        assert_ne!(key(&first.1), key(&again.1));
+    }
+
+    /// A joiner sending as fast as it can is heard at a player's pace, and
+    /// is not answered without end.
+    #[test]
+    fn a_flooding_joiner_is_heard_at_a_player_s_pace() {
+        let (mut server, client, at) = joined(5, [7; 16], 0.0);
+        server.take_events();
+        let mut id = 0u16;
+        for i in 0..1000u16 {
+            let messages: Vec<Framed> = (0..32)
+                .map(|n| {
+                    if n % 2 == 0 {
+                        id += 1;
+                        Framed {
+                            reliable: Some(id - 1),
+                            message: Message::Ready { ready: true },
+                        }
+                    } else {
+                        Framed {
+                            reliable: None,
+                            message: Message::ClockSync {
+                                client_ms: 0,
+                                host_ms: 0,
+                            },
+                        }
+                    }
+                })
+                .collect();
+            server.on_datagram(at, &made(&client, 500 + i, &messages), 5000.0);
+        }
+        let heard = server
+            .take_events()
+            .iter()
+            .filter(|e| matches!(e, Event::Message { .. }))
+            .count();
+        assert!(heard > 0 && heard <= 200, "{heard}");
+        assert!(server.players() == 2);
+    }
+
+    /// The same of a joiner whose server floods it.
+    #[test]
+    fn a_flooding_server_is_heard_at_a_server_s_pace() {
+        let (_, mut client, _) = joined(5, [7; 16], 0.0);
+        client.take_events();
+        let host = addr(10, SERVER_PORT);
+        let first = client.link.as_ref().unwrap().packets_received as u16;
+        for i in 0..1000u16 {
+            let messages: Vec<Framed> = (0..32)
+                .map(|_| Framed {
+                    reliable: None,
+                    message: Message::LeaveGame,
+                })
+                .collect();
+            let bytes = made(&client, 500 + first + i, &messages);
+            client.on_datagram(host, &bytes, 5000.0);
+        }
+        let heard = client.take_events().len();
+        assert!(heard > 0 && heard <= 2100, "{heard}");
+    }
+
+    /// A datagram from nobody known is dropped on its key alone.
+    #[test]
+    fn a_stranger_s_datagram_is_not_read() {
+        let (mut server, client, _) = joined(5, [7; 16], 0.0);
+        let mut bytes = made(&client, 9, &[]);
+        bytes.extend_from_slice(&[0xFF; 900]);
+        let before = server.stats;
+        server.on_datagram(addr(66, 6), &bytes, 5000.0);
+        assert_eq!(server.stats.forged, before.forged + 1);
+        assert_eq!(server.stats.bad, before.bad);
+    }
+
+    /// A console at `at`, joined with `nonce`, in the server's silence of a
+    /// race's load.
+    fn relaunching(server: &mut Server, at: SocketAddrV4, nonce: u32, now: &mut f64) {
+        let host = addr(10, SERVER_PORT);
+        let mut client = Client::new(me("A"), host, nonce, *now);
+        for _ in 0..8 {
+            *now += 300.0;
+            for o in client.poll(*now) {
+                for back in server.on_datagram(at, &o.bytes, *now) {
+                    for o in client.on_datagram(host, &back.bytes, *now) {
+                        server.on_datagram(at, &o.bytes, *now);
+                    }
+                }
+            }
+        }
+        for event in server.take_events() {
+            if let Event::Joined { slot, .. } = event {
+                server.set_silence(slot, RELAUNCH_SILENCE_MS);
+            }
+        }
+    }
+
+    /// One address cannot take every place in the server: not from many
+    /// ports, nor from one, where each console that starts itself again
+    /// leaves a held seat behind.
+    #[test]
+    fn one_address_takes_a_part_of_the_server() {
+        for ports in [15u16, 1] {
+            let mut server = Server::new(me("Host"), "Garage", SERVER_PORT, [1; 16]);
+            server.max_players = MAX_PEERS;
+            let mut now = 0.0;
+            for i in 0..15u16 {
+                let at = addr(50, 50_000 + i % ports);
+                relaunching(&mut server, at, 100 + u32::from(i), &mut now);
+            }
+            assert_eq!(server.players(), 1 + MAX_PER_ADDRESS, "{ports} ports");
+        }
+    }
+
+    /// Five consoles behind one router, a game's joiners, start themselves
+    /// again together: each has two seats until its REJOIN.
+    #[test]
+    fn a_router_s_five_consoles_start_again_together() {
+        let mut server = Server::new(me("Host"), "Garage", SERVER_PORT, [1; 16]);
+        server.max_players = MAX_PEERS;
+        let mut now = 0.0;
+        for i in 0..10u16 {
+            relaunching(
+                &mut server,
+                addr(50, 50_000 + i),
+                100 + u32::from(i),
+                &mut now,
+            );
+        }
+        assert_eq!(server.players(), 1 + 10);
+        assert_eq!(server.stats.refused, 0);
     }
 }

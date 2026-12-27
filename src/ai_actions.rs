@@ -1014,7 +1014,14 @@ fn predict_on(
     let mut elapsed = 0.0;
     let mut result = none;
     let mut frames = 0;
-    while ia < count_a && ib < count_b && elapsed <= horizon {
+    // A span's box stands while the car is on it.
+    let mut boxes = (ia < count_a && ib < count_b).then(|| {
+        (
+            box_at(&point_a, ia, a0.axis, a0.extent),
+            box_at(&point_b, ib, b0.axis, b0.extent),
+        )
+    });
+    while let Some((box_a, box_b)) = boxes.as_mut().filter(|_| elapsed <= horizon) {
         let da = sub2(point_a(ia), a);
         let db = sub2(point_b(ib), b);
         let la = f(da[0].hypot(da[1]));
@@ -1023,12 +1030,7 @@ fn predict_on(
         let step = f(ta.min(lb / sb));
         let va = normalize(da, sa);
         let vb = normalize(db, sb);
-        let (collision, _) = swept(
-            &box_at(&point_a, ia, a0.axis, a0.extent),
-            &box_at(&point_b, ib, b0.axis, b0.extent),
-            sub2(b, a),
-            sub2(vb, va),
-        );
+        let (collision, _) = swept(box_a, box_b, sub2(b, a), sub2(vb, va));
         frames += 1;
         if 0.0 <= collision && collision <= step {
             result = f(elapsed + collision);
@@ -1048,8 +1050,16 @@ fn predict_on(
         sb = f(step * f(b0.accel) + sb).max(eps);
         if (ta - step).abs() <= eps {
             ia += 1;
+            if ia >= count_a {
+                break;
+            }
+            *box_a = box_at(&point_a, ia, a0.axis, a0.extent);
         } else {
             ib += 1;
+            if ib >= count_b {
+                break;
+            }
+            *box_b = box_at(&point_b, ib, b0.axis, b0.extent);
         }
         elapsed = f(elapsed + step);
         if frames > 40 {
@@ -1232,6 +1242,7 @@ pub fn wrapper(name: u32, obj: &Predicted) -> Option<Vec<[f32; 3]>> {
     })
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObstructionSetup<'a> {
     /// The two paths, borrowed unless a wrapper replaced one (ours, item
@@ -1244,90 +1255,127 @@ pub struct ObstructionSetup<'a> {
     pub other_dot: f64,
 }
 
+/// One car's side of the obstruction's prelude ([`obstruction_setup`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObstructionSide<'a> {
+    pub path: std::borrow::Cow<'a, [[f32; 3]]>,
+    /// The wrappers run: the fast car's, the reversing car's.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub calls: [Option<u32>; 2],
+    pub speed: f64,
+    pub scale: f64,
+}
+
+fn reversing_action(action: Option<i32>) -> bool {
+    matches!(action.unwrap_or(0x16), 9 | 0x16 | 0x0D)
+}
+
+fn obstruction_side<'a>(
+    path: &'a [[f32; 3]],
+    car: &Predicted,
+    // The wrapper of a fast car and whether this is one, then a reversing
+    // car's and whether this is one with its path empty or not.
+    (fast, is_fast): (u32, bool),
+    (back, goes_back): (u32, impl Fn(bool) -> bool),
+    speed: f64,
+    mut scale: f64,
+) -> ObstructionSide<'a> {
+    let mut path = std::borrow::Cow::Borrowed(path);
+    let mut calls = [None; 2];
+    if is_fast {
+        if let Some(points) = wrapper(fast, car) {
+            path = std::borrow::Cow::Owned(points);
+        }
+        calls[0] = Some(fast);
+    }
+    let mut speed = speed;
+    if goes_back(path.is_empty()) {
+        if let Some(points) = wrapper(back, car) {
+            path = std::borrow::Cow::Owned(points);
+        }
+        calls[1] = Some(back);
+        speed = f(speed.abs());
+        scale = c(t::PREDICT_REVERSE_SCALE);
+    }
+    speed = speed.max(c(t::EPSILON));
+    if speed < c(t::PREDICT_SLOW) {
+        scale = c(t::PREDICT_SLOW_SCALE);
+    }
+    ObstructionSide {
+        path,
+        calls,
+        speed,
+        scale,
+    }
+}
+
+/// The planning car's side: a fast type-3 car's path predicted inertially, a
+/// reversing car's straight, its speed and its scale.
+pub fn own_side<'a>(own: &Predicted, path: &'a [[f32; 3]]) -> ObstructionSide<'a> {
+    let fast = own.descriptor == 3 && c(own.signed_speed) > c(t::REVERSING);
+    let back = |empty| own.signed_speed < 0.0 && (reversing_action(own.action) || empty);
+    let scale = if own.controller_kind == 4 {
+        1.0
+    } else {
+        c(t::PREDICT_SCALE)
+    };
+    let (fast, back) = ((0x42_59C0, fast), (0x42_5910, back));
+    obstruction_side(path, own, fast, back, c(own.speed430), scale)
+}
+
+/// The other car's side, met by a car of the controller kind `own_kind`: the
+/// same whatever path is planned.
+pub fn other_side<'a>(
+    own_kind: i32,
+    other: &Predicted,
+    path: &'a [[f32; 3]],
+) -> ObstructionSide<'a> {
+    let fast = other.car && other.descriptor == 3 && c(other.signed_speed) > c(t::REVERSING);
+    let allowed = other.car && other.controller.is_some() && matches!(other.controller_kind, 2..=4);
+    let backward = other_dot(other) < 0.0 && matches!(other.descriptor, 2 | 3) && allowed;
+    let back = |empty| backward && (reversing_action(other.action) || empty);
+    let v = other.velocity.map(c);
+    let speed = f(v.iter().map(|x| f(*x) * f(*x)).sum::<f64>().sqrt());
+    let scale = match other.descriptor {
+        1 if other.car => c(t::PREDICT_KIND1_SCALE),
+        3 if other.car && own_kind != 4 => c(t::PREDICT_KIND3_SCALE),
+        _ => c(t::PREDICT_SCALE),
+    };
+    let (fast, back) = ((0x42_5A40, fast), (0x42_5980, back));
+    obstruction_side(path, other, fast, back, speed, scale)
+}
+
+fn other_dot(other: &Predicted) -> f64 {
+    other
+        .velocity
+        .iter()
+        .zip(other.direction)
+        .map(|(x, y)| c(*x) * c(y))
+        .sum()
+}
+
 /// The obstruction's prelude (`0x4275E0`): a fast type-3 car's path
 /// predicted inertially, a reversing car's straight, the two speeds and
 /// their scales by the cars' kinds.
+#[cfg(test)]
 pub fn obstruction_setup<'a>(
     own: &Predicted,
     other: &Predicted,
     path_a: &'a [[f32; 3]],
     path_b: &'a [[f32; 3]],
 ) -> ObstructionSetup<'a> {
-    use std::borrow::Cow;
-    let mut a = Cow::Borrowed(path_a);
-    let mut b = Cow::Borrowed(path_b);
-    let mut calls = Vec::new();
-    let reversing = c(t::REVERSING);
-    if own.descriptor == 3 && c(own.signed_speed) > reversing {
-        if let Some(path) = wrapper(0x42_59C0, own) {
-            a = Cow::Owned(path);
-        }
-        calls.push(0x42_59C0);
-    }
-    if other.car && other.descriptor == 3 && c(other.signed_speed) > reversing {
-        if let Some(path) = wrapper(0x42_5A40, other) {
-            b = Cow::Owned(path);
-        }
-        calls.push(0x42_5A40);
-    }
-    let mut sa = c(own.speed430);
-    let v = other.velocity.map(c);
-    let mut sb = f(v.iter().map(|x| f(*x) * f(*x)).sum::<f64>().sqrt());
-    let mut scale_a = c(t::PREDICT_SCALE);
-    let mut scale_b = c(t::PREDICT_SCALE);
-    if other.car && other.descriptor == 1 {
-        scale_b = c(t::PREDICT_KIND1_SCALE);
-    }
-    if own.controller_kind == 4 {
-        scale_a = 1.0;
-    } else if other.car && other.descriptor == 3 {
-        scale_b = c(t::PREDICT_KIND3_SCALE);
-    }
-    let reversing_action = |action: Option<i32>| matches!(action.unwrap_or(0x16), 9 | 0x16 | 0x0D);
-    if own.signed_speed < 0.0 && (reversing_action(own.action) || a.is_empty()) {
-        if let Some(path) = wrapper(0x42_5910, own) {
-            a = Cow::Owned(path);
-        }
-        calls.push(0x42_5910);
-        sa = f(sa.abs());
-        scale_a = c(t::PREDICT_REVERSE_SCALE);
-    }
-    let dot: f64 = other
-        .velocity
-        .iter()
-        .zip(other.direction)
-        .map(|(x, y)| c(*x) * c(y))
-        .sum();
-    let allowed = other.car && other.controller.is_some() && matches!(other.controller_kind, 2..=4);
-    if dot < 0.0
-        && other.car
-        && matches!(other.descriptor, 2 | 3)
-        && allowed
-        && (reversing_action(other.action) || b.is_empty())
-    {
-        if let Some(path) = wrapper(0x42_5980, other) {
-            b = Cow::Owned(path);
-        }
-        calls.push(0x42_5980);
-        sb = f(sb.abs());
-        scale_b = c(t::PREDICT_REVERSE_SCALE);
-    }
-    let eps = c(t::EPSILON);
-    sa = sa.max(eps);
-    sb = sb.max(eps);
-    if sa < c(t::PREDICT_SLOW) {
-        scale_a = c(t::PREDICT_SLOW_SCALE);
-    }
-    if sb < c(t::PREDICT_SLOW) {
-        scale_b = c(t::PREDICT_SLOW_SCALE);
-    }
+    let a = own_side(own, path_a);
+    let b = other_side(own.controller_kind, other, path_b);
     ObstructionSetup {
-        path_a: a,
-        path_b: b,
-        calls,
-        speeds: [sa, sb],
-        scales: [scale_a, scale_b],
-        other_dot: dot,
+        calls: [a.calls[0], b.calls[0], a.calls[1], b.calls[1]]
+            .into_iter()
+            .flatten()
+            .collect(),
+        path_a: a.path,
+        path_b: b.path,
+        speeds: [a.speed, b.speed],
+        scales: [a.scale, b.scale],
+        other_dot: other_dot(other),
     }
 }
 

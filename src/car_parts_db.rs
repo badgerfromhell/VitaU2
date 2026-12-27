@@ -390,6 +390,15 @@ fn find_container(bytes: &[u8], start: usize, end: usize, depth: u32) -> Option<
     None
 }
 
+/// `items` in a block of their `count`: collected through `filter_map`, which
+/// cannot say how many it gives, a table asked the heap for each doubling on
+/// the way and kept up to twice its size.
+fn exactly<T>(count: usize, items: impl Iterator<Item = T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(count);
+    out.extend(items);
+    out
+}
+
 impl PartsDatabase {
     /// Parses the database out of `GLOBALB.BUN`, or the decompressed
     /// `GlobalB.lzc`, which is the same bytes.
@@ -410,17 +419,19 @@ impl PartsDatabase {
                 CHUNK_NAMES => db.names = body.to_vec(),
                 CHUNK_ATTRIBUTES => {
                     let count = (size / ATTRIBUTE_SIZE).min(MAX_RECORDS);
-                    db.attributes = (0..count)
-                        .filter_map(|i| {
+                    db.attributes = exactly(
+                        count,
+                        (0..count).filter_map(|i| {
                             let at = i * ATTRIBUTE_SIZE;
                             Some((le_u32(body, at)?, le_u32(body, at + 4)?))
-                        })
-                        .collect();
+                        }),
+                    );
                 }
                 CHUNK_PARTS => {
                     let count = (size / PART_SIZE).min(MAX_RECORDS);
-                    db.parts = (0..count)
-                        .filter_map(|i| {
+                    db.parts = exactly(
+                        count,
+                        (0..count).filter_map(|i| {
                             let at = i * PART_SIZE;
                             Some(Part {
                                 hash: le_u32(body, at)?,
@@ -432,13 +443,14 @@ impl PartsDatabase {
                                 group: le_u16(body, at + 10)?,
                                 model: le_u16(body, at + 12)?,
                             })
-                        })
-                        .collect();
+                        }),
+                    );
                 }
                 CHUNK_MODELS => {
                     let count = (size / MODEL_ROW_SIZE).min(MAX_RECORDS);
-                    db.models = (0..count)
-                        .filter_map(|i| {
+                    db.models = exactly(
+                        count,
+                        (0..count).filter_map(|i| {
                             let at = i * MODEL_ROW_SIZE;
                             let mut slots = [0u32; 8];
                             for (n, slot) in slots.iter_mut().enumerate() {
@@ -450,16 +462,16 @@ impl PartsDatabase {
                                 primary: [slots[0], slots[1], slots[2], slots[3]],
                                 secondary: [slots[4], slots[5], slots[6], slots[7]],
                             })
-                        })
-                        .collect();
+                        }),
+                    );
                 }
                 CHUNK_CARS => {
                     let count = (size / 4).min(MAX_RECORDS);
-                    db.cars = (0..count).filter_map(|i| le_u32(body, i * 4)).collect();
+                    db.cars = exactly(count, (0..count).filter_map(|i| le_u32(body, i * 4)));
                 }
                 CHUNK_GROUPS => {
                     let count = (size / 2).min(MAX_RECORDS);
-                    db.groups = (0..count).filter_map(|i| le_u16(body, i * 2)).collect();
+                    db.groups = exactly(count, (0..count).filter_map(|i| le_u16(body, i * 2)));
                 }
                 _ => {}
             }

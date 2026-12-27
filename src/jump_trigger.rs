@@ -226,6 +226,34 @@ pub fn predict(
     stop_at_first_landing: bool,
     seed: (f32, f32),
 ) -> Prediction {
+    let mut samples = Vec::new();
+    let walked = walk(
+        speed,
+        horizon,
+        origin,
+        velocity,
+        geometry,
+        terrain,
+        stop_at_first_landing,
+        seed,
+        &mut |sample| samples.push(sample),
+    );
+    Prediction { samples, ..walked }
+}
+
+/// [`predict`] with each sample handed to `each` and none kept: no heap.
+#[allow(clippy::too_many_arguments)]
+pub fn walk(
+    speed: f32,
+    horizon: f32,
+    origin: V3,
+    velocity: V3,
+    geometry: Geometry,
+    terrain: &dyn Terrain,
+    stop_at_first_landing: bool,
+    seed: (f32, f32),
+    each: &mut dyn FnMut(Sample),
+) -> Prediction {
     let count = ((f64::from(speed) / SAMPLE_DIVISOR) * f64::from(horizon)) as i64;
     if count < 1 {
         return Prediction {
@@ -261,7 +289,6 @@ pub fn predict(
         0.0,
         f(-(gravity + if clear <= 0.0 { f64::from(decel) } else { 0.0 })),
     ];
-    let mut samples = Vec::new();
     let mut i = 1i64;
     while i < count {
         let t = i as f64 * f64::from(step);
@@ -291,7 +318,7 @@ pub fn predict(
             if stop_at_first_landing && air > 0.0 {
                 air = dt;
                 row.action = Action::StopFirstLanding;
-                samples.push(row);
+                each(row);
                 break;
             }
             p = [q[0], q[1], f(height)];
@@ -301,7 +328,7 @@ pub fn predict(
             row.action = Action::Contact;
             row.velocity_after = Some(v);
         }
-        samples.push(row);
+        each(row);
         i += 1;
     }
     Prediction {
@@ -309,7 +336,7 @@ pub fn predict(
         average: f64::from(total) / i as f64,
         maximum,
         airtime: air,
-        samples,
+        samples: Vec::new(),
         early: false,
         step,
         initial_clearance: clear,

@@ -46,7 +46,10 @@ impl Framebuffer {
                 SCREEN_FB_SIZE as u32,
                 ::core::ptr::null_mut(),
             );
-            sceKernelGetMemBlockBase(block_uid, &mut base);
+            // Refused, no screen: the base stays null and nothing is written.
+            if block_uid >= 0 {
+                sceKernelGetMemBlockBase(block_uid, &mut base);
+            }
             block_uid
         };
         Framebuffer {
@@ -56,6 +59,9 @@ impl Framebuffer {
     }
 
     pub fn set_display(&mut self) {
+        if self.buf.is_null() {
+            return;
+        }
         // Sets buffer as current display frame
         let frame = SceDisplayFrameBuf {
             size: size_of::<SceDisplayFrameBuf>() as u32,
@@ -79,6 +85,9 @@ impl Framebuffer {
     }
 
     pub fn set(&mut self, index: usize, value: u32) {
+        if self.buf.is_null() {
+            return;
+        }
         if index > SCREEN_PIXEL_COUNT {
             panic!("Invalid framebuffer index");
         }
